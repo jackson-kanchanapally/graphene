@@ -181,6 +181,106 @@ fn matches_feature(feature: Option<&str>, f: &Option<String>, flow: &Option<Stri
     }
 }
 
+/// A document rendered in place of the configured test report: release notes, a QA sign-off, a test summary…
+#[derive(Default)]
+pub struct DocOptions<'a> {
+    /// Markdown: an optional `# Title`, then `## Section` blocks (text before the first `##` becomes "Overview").
+    pub markdown: Option<&'a str>,
+    /// Overrides the Markdown title and `report.pdf.title`.
+    pub title: Option<&'a str>,
+    /// Report sections, in order. The document's own sections render at `custom`.
+    pub sections: Option<Vec<String>>,
+}
+
+/// Sections shown with a document when none are given: the document, then the test status and known issues behind it.
+const DOC_SECTIONS: &[&str] = &["cover", "custom", "summary", "findings"];
+
+/// Split Markdown into a title and `(heading, body)` sections, with light cleanup for the PDF.
+fn parse_doc(md: &str) -> (Option<String>, Vec<(String, String)>) {
+    let mut title = None;
+    let mut sections: Vec<(String, Vec<String>)> = vec![];
+    for line in md.lines() {
+        let trimmed = line.trim_end();
+        if let Some(h) = trimmed.strip_prefix("# ") {
+            if title.is_none() && sections.is_empty() {
+                title = Some(h.trim().to_string());
+                continue;
+            }
+        }
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            sections.push((h.trim().to_string(), vec![]));
+            continue;
+        }
+        let text = trimmed.trim_start_matches("### ").trim_start_matches("#### ").replace("**", "").replace('`', "");
+        let indent = text.len() - text.trim_start().len();
+        let text = match text.trim_start().strip_prefix("- ").or_else(|| text.trim_start().strip_prefix("* ")) {
+            // Non-breaking spaces survive line wrapping; nested bullets get a dash.
+            Some(rest) if indent > 0 => format!("{}– {rest}", "\u{a0}".repeat(indent * 2)),
+            Some(rest) => format!("• {rest}"),
+            None => text,
+        };
+        if sections.is_empty() {
+            if text.trim().is_empty() {
+                continue;
+            }
+            sections.push(("Overview".into(), vec![]));
+        }
+        sections.last_mut().unwrap().1.push(text);
+    }
+    let sections = sections
+        .into_iter()
+        .map(|(h, body)| (h, body.join("\n").trim_matches('\n').to_string()))
+        .filter(|(h, body)| !(h == "Overview" && body.is_empty()))
+        .collect();
+    (title, sections)
+}
+
+/// A copy of `cfg` whose `report.pdf` renders `doc`.
+pub fn with_doc(cfg: &Config, doc: &DocOptions) -> Config {
+    let mut cfg = cfg.clone();
+    let pc = &mut cfg.report.pdf;
+    let mut title = doc.title.map(str::to_string);
+    if let Some(md) = doc.markdown {
+        let (md_title, sections) = parse_doc(md);
+        title = title.or(md_title);
+        pc.custom_sections = sections.into_iter().map(|(title, body)| crate::config::CustomSection { title, body }).collect();
+        pc.sections = DOC_SECTIONS.iter().map(|s| s.to_string()).collect();
+    }
+    if let Some(s) = &doc.sections {
+        pc.sections = s.clone();
+    }
+    if let Some(t) = title {
+        pc.filename = format!("{t}.pdf");
+        pc.title = t;
+    }
+    cfg
+}
+
+/// The newest run folder under the output directory, preferring the newest that recorded `feature`.
+pub fn latest_run(cfg: &Config, feature: Option<&str>) -> Result<PathBuf> {
+    let root = cfg.output_root();
+    let mut runs: Vec<PathBuf> = std::fs::read_dir(&root)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.join("run.json").is_file()).collect())
+        .unwrap_or_default();
+    runs.sort();
+    runs.reverse();
+    if runs.is_empty() {
+        bail!("no test runs in {}; run a test first (e.g. `graphine test \"…\"`)", root.display());
+    }
+    if let Some(want) = feature {
+        for dir in &runs {
+            let Ok(data) = RunData::load(dir) else { continue };
+            let hit = data.steps.iter().any(|s| matches_feature(Some(want), &s.feature, &s.flow))
+                || data.findings.iter().any(|f| matches_feature(Some(want), &f.feature, &f.flow));
+            if hit {
+                return Ok(dir.clone());
+            }
+        }
+        bail!("no test run in {} recorded `{want}`; test it first (e.g. `graphine test \"…\" --feature \"{want}\"`)", root.display());
+    }
+    Ok(runs.remove(0))
+}
+
 /// Build the PDF and return its path.
 pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<PathBuf> {
     let pc: &PdfConfig = &cfg.report.pdf;
@@ -721,4 +821,34 @@ fn render_finding(l: &mut Layout, f: &Finding, pc: &PdfConfig) {
         l.pdf.rect(MARGIN, bar_top, 3.0, (end - bar_top).max(16.0), Some(color), None);
     }
     l.y += 12.0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_markdown_doc() {
+        let md = "# Checkout — Release Notes\n\nVersion 2.4 adds Apple Pay.\n\n## What's new\n- **Pay** with Apple Pay\n  - from the cart\n\n## Known issues\nNone.\n";
+        let (title, sections) = parse_doc(md);
+        assert_eq!(title.as_deref(), Some("Checkout — Release Notes"));
+        let heads: Vec<&str> = sections.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(heads, ["Overview", "What's new", "Known issues"]);
+        assert_eq!(sections[1].1, "• Pay with Apple Pay\n\u{a0}\u{a0}\u{a0}\u{a0}– from the cart");
+    }
+
+    #[test]
+    fn doc_overrides_report_layout() {
+        let cfg = Config::default();
+        let doc = DocOptions { markdown: Some("# Release Notes\n## Highlights\nFaster."), ..Default::default() };
+        let pc = with_doc(&cfg, &doc).report.pdf;
+        assert_eq!(pc.title, "Release Notes");
+        assert_eq!(pc.sections, DOC_SECTIONS);
+        assert_eq!(pc.custom_sections[0].title, "Highlights");
+        assert_eq!(pc.filename, "Release Notes.pdf");
+
+        let pc = with_doc(&cfg, &DocOptions { sections: Some(vec!["cover".into()]), ..Default::default() }).report.pdf;
+        assert_eq!(pc.sections, ["cover"]);
+        assert_eq!(pc.title, cfg.report.pdf.title, "no doc keeps the configured report");
+    }
 }

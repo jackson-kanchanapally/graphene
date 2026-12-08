@@ -22,7 +22,7 @@ use crate::ui::Selector;
 
 const INSTRUCTIONS: &str = "graphine tests Android/iOS apps on a real device or emulator/simulator. \
 Typical use: graphine_start → (graphine_test_scenario for a described scenario | graphine_run_flow for YAML flows | graphine_explore for testing without test cases | graphine_screen + graphine_act + graphine_assert to drive manually) → graphine_finish (writes findings.md, fix prompts, backend logs, optional PDF). \
-While driving manually, look at every screenshot critically and call graphine_report_issue for visual or functional defects graphine cannot detect itself. \
+While driving manually, read the element lists critically and call graphine_report_issue for defects graphine cannot detect itself. Screenshots come back only when a step fails or graphine finds an issue; ask for one (screenshot: true) when you need to see the layout. \
 Elements are referenced by the numbers shown in the latest screen listing.";
 
 pub struct Server {
@@ -52,29 +52,31 @@ fn tools() -> Value {
                 "device": {"type": "string", "description": "Device serial/UDID or name"},
                 "app": {"type": "string", "description": "Package name / bundle id (default from graphine.yaml)"},
                 "launch": {"type": "boolean", "description": "Launch the app (default true)"},
+                "screenshots": {"type": "string", "enum": ["on_issue", "every_step", "off"], "description": "Which steps get a screenshot in the run folder and reports. Default on_issue (failed steps and steps with findings). Use every_step only when the user asks for screenshots of the flow."},
                 "clear_state": {"type": "boolean", "description": "Clear app data before launch (Android)"}
             }),
             &[]
         ),
         tool(
             "graphine_screen",
-            "Describe the current screen: numbered element list (use the numbers with graphine_act) plus a screenshot, and any new automatic findings.",
+            "Describe the current screen: numbered element list (use the numbers with graphine_act) and any new automatic findings. Add screenshot: true to see the screen when the list is not enough (layout, images, visual bugs).",
             json!({
-                "screenshot": {"type": "boolean", "description": "Include a screenshot (default true)"}
+                "screenshot": {"type": "boolean", "description": "Include a screenshot (default false)"}
             }),
             &[]
         ),
         tool(
             "graphine_act",
-            "Perform one action as a recorded test step (screenshot evidence, crash/UI/API checks). Returns the result and the new screen.",
+            "Perform one action as a recorded test step (crash/UI/API checks; screenshot evidence when the step fails or finds an issue). Returns the result and the new screen's element list, with a screenshot only when something went wrong. For a PIN or password use `keypad` (on-screen PIN pads, also ones hidden from accessibility) or `type` with `text: \"${VAR}\"`: graphine reads the value from its environment and masks it everywhere, so never ask the user to paste a PIN into the chat.",
             json!({
-                "action": {"type": "string", "enum": ["tap", "long_press", "type", "scroll", "scroll_to", "swipe", "back", "home", "enter", "wait", "launch", "stop", "open_link"]},
+                "action": {"type": "string", "enum": ["tap", "long_press", "type", "keypad", "scroll", "scroll_to", "swipe", "back", "home", "enter", "wait", "launch", "stop", "open_link"]},
                 "element": {"type": "integer", "description": "Element number from the latest screen listing"},
                 "target": {"type": "string", "description": "Alternative to element: visible text, content description or resource id"},
-                "text": {"type": "string", "description": "Text to type, URL for open_link, or milliseconds for wait"},
+                "text": {"type": "string", "description": "Text to type, keys for keypad, URL for open_link, or milliseconds for wait. `${VAR}` is replaced from graphine's environment (e.g. \"${APP_PIN}\")"},
+                "secret": {"type": "boolean", "description": "type: mask the text in step names and reports (automatic for keypad and for variables named like PIN, PASSWORD, OTP, TOKEN)"},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "scroll: content direction to reveal (down = further down). swipe: finger direction."},
                 "clear": {"type": "boolean", "description": "type: clear the field first (default true when element/target given)"},
-                "screenshot": {"type": "boolean", "description": "Return a screenshot of the resulting screen (default true)"}
+                "screenshot": {"type": "boolean", "description": "Return a screenshot of the resulting screen (default: only when the step failed or found an issue)"}
             }),
             &["action"]
         ),
@@ -105,9 +107,9 @@ fn tools() -> Value {
         ),
         tool(
             "graphine_network",
-            "Recent API calls captured during the session.",
+            "Recent API calls captured during the session, with why each failed one failed (the server's message and code, and what the request sent for the fields involved).",
             json!({
-                "failed_only": {"type": "boolean", "description": "Only status 0/4xx/5xx (default true)"},
+                "failed_only": {"type": "boolean", "description": "Only failed calls: no response, 4xx/5xx, or a success status whose body reports a failure (default true). Each comes with graphine's diagnosis from the bodies."},
                 "limit": {"type": "integer"}
             }),
             &[]
@@ -153,13 +155,16 @@ fn tools() -> Value {
         ),
         tool(
             "graphine_report",
-            "Build a PDF report for an existing run folder.",
+            "Build a PDF from a finished run: the test report, or a document such as release notes, a QA sign-off or a test summary. For a document, write it in Markdown (`# Title`, then `## Section` blocks) from the run's findings and pass it as `doc`; the PDF adds the run's test status and known issues after it.",
             json!({
-                "run_dir": {"type": "string"},
-                "feature": {"type": "string"},
+                "run_dir": {"type": "string", "description": "Run folder (default: the newest run; with feature, the newest that tested it)"},
+                "feature": {"type": "string", "description": "Limit the PDF to this feature"},
+                "doc": {"type": "string", "description": "Markdown document to render, e.g. release notes"},
+                "title": {"type": "string", "description": "PDF title (overrides the doc's # Title)"},
+                "sections": {"type": "array", "items": {"type": "string"}, "description": "Sections in order: cover, summary, environment, custom (the doc), test_steps, findings, backend_issues, fix_prompts, screenshots, sign_off. Default with a doc: cover, custom, summary, findings"},
                 "out": {"type": "string"}
             }),
-            &["run_dir"]
+            &[]
         )
     ])
 }
@@ -183,7 +188,7 @@ fn prompt_text(name: &str, args: &Value) -> Option<String> {
             "Use the graphine MCP tools to test this on the connected device:\n\n{}\n\n\
              1. graphine_start with a short name and the feature.\n\
              2. graphine_test_scenario with the scenario. If it returns a plan, drive each step with graphine_screen / graphine_act and verify outcomes with graphine_assert.\n\
-             3. Inspect every screenshot critically; report anything wrong with graphine_report_issue (owner=backend only when an API failure explains it).\n\
+             3. Check each result critically (screenshots come with failures and findings); report anything wrong with graphine_report_issue (owner=backend only when an API failure explains it).\n\
              4. graphine_finish{}.\n\
              5. Summarise: pass/fail, issues by severity, which are backend (with log paths) and which have fix prompts.",
             a("scenario"),
@@ -216,8 +221,12 @@ impl Server {
         }
         let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let platform = s("platform").map(|p| p.parse::<Platform>()).transpose()?;
+        let mut cfg = self.cfg.clone();
+        if let Some(m) = args.get("screenshots").filter(|v| !v.is_null()) {
+            cfg.evidence.screenshots = serde_json::from_value(m.clone()).context("screenshots must be every_step, on_issue or off")?;
+        }
         let mut sess = Session::start(
-            self.cfg.clone(),
+            cfg,
             StartOptions {
                 name: s("name").unwrap_or_else(|| "mcp session".into()),
                 feature: s("feature"),
@@ -273,9 +282,9 @@ impl Server {
         let mut content = vec![json!({"type": "text", "text": text})];
         if with_shot {
             if let Ok(png) = s.screenshot_png() {
-                if let Ok(small) = crate::evidence::png_for_llm(&png, 1280) {
+                if let Ok(small) = crate::evidence::jpeg_for_llm(&png) {
                     content.push(
-                        json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(small)}),
+                        json!({"type": "image", "mimeType": "image/jpeg", "data": base64::engine::general_purpose::STANDARD.encode(small)}),
                     );
                 }
             }
@@ -323,13 +332,20 @@ impl Server {
             "graphine_start" => {
                 let msg = self.start(args)?;
                 let mut c = vec![json!({"type": "text", "text": msg})];
-                c.extend(self.screen_content(true)?);
+                c.extend(self.screen_content(false)?);
                 Ok(c)
             }
-            "graphine_screen" => self.screen_content(args.get("screenshot").and_then(Value::as_bool).unwrap_or(true)),
+            "graphine_screen" => self.screen_content(args.get("screenshot").and_then(Value::as_bool).unwrap_or(false)),
             "graphine_act" => {
                 let act = s_arg("action").context("action is required")?;
-                let txt = s_arg("text").unwrap_or_default();
+                let raw = s_arg("text").unwrap_or_default();
+                // Stop before recording a step: a missing PIN is a setup problem, not an app issue.
+                if let Some(name) = crate::util::missing_vars(&raw, &Default::default()).first() {
+                    bail!("{}", crate::util::missing_var_help(name));
+                }
+                // `${VAR}` comes from graphine's environment, so secrets never pass through the conversation.
+                let secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false) || crate::util::mentions_secret_var(&raw);
+                let txt = crate::util::expand_vars(&raw, &Default::default());
                 let sel = Self::selector(args);
                 let dir = s_arg("direction").unwrap_or_else(|| "down".into());
                 let need = |sel: Option<Selector>| sel.context("element or target is required for this action");
@@ -341,7 +357,9 @@ impl Server {
                         target: sel,
                         text: txt,
                         enter: false,
+                        secret,
                     },
+                    "keypad" => Action::Keypad(txt),
                     "scroll" => Action::Swipe(match dir.as_str() {
                         "up" => Dir::Down,
                         "left" => Dir::Right,
@@ -367,14 +385,19 @@ impl Server {
                 let label = match (&sel_label(s, args), &action) {
                     (Some(l), Action::Tap(_)) => Some(format!("Tap \"{l}\"")),
                     (Some(l), Action::LongPress(_)) => Some(format!("Long-press \"{l}\"")),
-                    (Some(l), Action::Input { text, .. }) => Some(format!("Type \"{}\" into \"{l}\"", crate::util::truncate(text, 40))),
+                    (Some(l), Action::Input { text, secret, .. }) => {
+                        let shown = if *secret { crate::flow::MASK.to_string() } else { crate::util::truncate(text, 40) };
+                        Some(format!("Type \"{shown}\" into \"{l}\""))
+                    }
                     _ => None,
                 };
                 let out = s.perform_labeled(&action, label);
+                // A picture only when something went wrong, or when asked for.
+                let shot = args.get("screenshot").and_then(Value::as_bool).unwrap_or(!out.ok || !out.new_findings.is_empty());
                 let mut c = vec![
                     json!({"type": "text", "text": format!("Step {}: {} → {}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default())}),
                 ];
-                c.extend(self.screen_content(args.get("screenshot").and_then(Value::as_bool).unwrap_or(true))?);
+                c.extend(self.screen_content(shot)?);
                 Ok(c)
             }
             "graphine_assert" => {
@@ -437,16 +460,19 @@ impl Server {
                 let mut lines: Vec<String> = all
                     .iter()
                     .rev()
-                    .filter(|e| !failed_only || e.status == 0 || e.status >= 400)
+                    .map(|e| (e, crate::network::diagnose::diagnose(e)))
+                    .filter(|(e, d)| !failed_only || e.status == 0 || e.status >= 400 || d.body_error)
                     .take(limit)
-                    .map(|e| {
+                    .map(|(e, d)| {
+                        let why = d.explain();
                         format!(
-                            "{} {} → {} ({} ms){}",
+                            "{} {} → {} ({} ms){}{}",
                             e.method,
                             e.url,
                             if e.status == 0 { "no response".to_string() } else { e.status.to_string() },
                             e.duration_ms,
-                            e.error.as_ref().map(|x| format!(" {x}")).unwrap_or_default()
+                            e.error.as_ref().map(|x| format!(" {x}")).unwrap_or_default(),
+                            if why.is_empty() { String::new() } else { format!("\n    {}", why.replace('\n', "\n    ")) }
                         )
                     })
                     .collect();
@@ -466,7 +492,7 @@ impl Server {
                     let mut c = vec![
                         json!({"type": "text", "text": format!("Scenario \"{}\" {} ({} mode, {} steps){}\n\n{sum}", r.name, if r.passed { "PASSED" } else { "FAILED" }, r.mode, r.steps, r.failed_step.map(|f| format!("\nFailed at: {f}")).unwrap_or_default())}),
                     ];
-                    c.extend(self.screen_content(true)?);
+                    c.extend(self.screen_content(!r.passed)?);
                     return Ok(c);
                 }
                 s.set_flow(Some(name.clone()), feature);
@@ -561,14 +587,26 @@ impl Server {
                 text(msg)
             }
             "graphine_report" => {
-                let dir = PathBuf::from(s_arg("run_dir").context("run_dir required")?);
+                let feature = args.get("feature").and_then(Value::as_str);
+                let dir = match s_arg("run_dir") {
+                    Some(d) => PathBuf::from(d),
+                    None => crate::report::latest_run(&self.cfg, feature)?,
+                };
                 let data = crate::session::RunData::load(&dir)?;
                 let out = s_arg("out").map(PathBuf::from);
-                let p = crate::report::build(
+                let sections = args
+                    .get("sections")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+                let cfg = crate::report::with_doc(
                     &self.cfg,
-                    crate::report::ReportInput { data: &data, run_dir: &dir, feature: args.get("feature").and_then(Value::as_str) },
-                    out.as_deref(),
-                )?;
+                    &crate::report::DocOptions {
+                        markdown: args.get("doc").and_then(Value::as_str),
+                        title: args.get("title").and_then(Value::as_str),
+                        sections,
+                    },
+                );
+                let p = crate::report::build(&cfg, crate::report::ReportInput { data: &data, run_dir: &dir, feature }, out.as_deref())?;
                 text(format!("PDF written: {}", p.display()))
             }
             o => bail!("unknown tool {o}"),

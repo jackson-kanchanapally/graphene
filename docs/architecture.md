@@ -20,8 +20,8 @@
 
 For every action:
 1. Execute it, waiting for elements with polling rather than fixed sleeps.
-2. Wait until the hierarchy is stable (two identical reads, or `settle_ms`).
-3. Take a screenshot (annotated, encoded as JPEG on a background thread).
+2. Wait until the hierarchy, positions included, has stopped changing (see `timeouts.stable_ms`, at most `settle_ms`).
+3. Take a screenshot (annotated, encoded as JPEG on a background thread) if the step failed or `evidence.screenshots` is `every_step`; a step that gets a finding takes one then.
 4. Poll captured API calls, triage them and record findings with logs.
 5. Collect crash/ANR reports and check whether the app is still alive and in front.
 6. Run UI checks once per distinct screen.
@@ -40,6 +40,6 @@ Element coordinates must use the same units as `tap()`. Return `screenshot_scale
 
 ## Design constraints
 
-- A single static binary with no runtime and no on-device agent.
+- A single static binary with no runtime, and no test app to install on the device. On Android, graphine pushes a 4 KB helper to `/data/local/tmp` and runs it only during a session, for fast screen reads (`src/device/android-helper/`); everything else is plain `adb`. On iOS it uses `simctl` and idb.
 - No telemetry, and no network calls except the ones the user configured.
 - TLS uses `ring`, so no C toolchain is needed for most builds. The PDF writer is in-house (standard fonts, JPEG images).

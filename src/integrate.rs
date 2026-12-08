@@ -8,6 +8,9 @@ pub const HARNESSES: &[&str] = &["claude", "codex", "opencode", "cursor", "gemin
 
 const SKILL: &str = include_str!("../integrations/SKILL.md");
 const AGENTS_SECTION: &str = include_str!("../integrations/AGENTS.section.md");
+/// Plain text only: it goes into TOML and YAML unescaped.
+const COMMAND_DESCRIPTION: &str =
+    "Test the mobile app or make a PDF with graphine (test, pdf, explore, run, bug, findings, fix, devices, help)";
 const CONFIG_TEMPLATE: &str = include_str!("../graphine.example.yaml");
 const EXAMPLE_FLOW: &str = include_str!("../examples/flows/login.yaml");
 const EXAMPLE_SCENARIO: &str = include_str!("../examples/scenarios/checkout.md");
@@ -18,6 +21,30 @@ fn command() -> String {
         return "graphine".into();
     }
     std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "graphine".into())
+}
+
+/// The skill's instructions (without frontmatter) behind the typed request, so every harness gets the same verbs.
+fn command_prompt(args: &str) -> String {
+    let body = SKILL.splitn(3, "---\n").nth(2).unwrap_or(SKILL).trim_start();
+    format!("The user typed: /graphine {args}\n\n{body}")
+}
+
+/// Gemini CLI custom command (`.gemini/commands/graphine.toml`).
+fn gemini_command() -> String {
+    let prompt = command_prompt("{{args}}");
+    // A TOML literal string keeps the prompt verbatim (no escapes).
+    debug_assert!(!prompt.contains("'''"));
+    format!("description = \"{COMMAND_DESCRIPTION}\"\nprompt = '''\n{prompt}'''\n")
+}
+
+/// OpenCode custom command (`.opencode/commands/graphine.md`).
+fn opencode_command() -> String {
+    format!("---\ndescription: {COMMAND_DESCRIPTION}\n---\n\n{}", command_prompt("$ARGUMENTS"))
+}
+
+/// Cursor command (`.cursor/commands/graphine.md`): plain Markdown, no frontmatter or placeholders.
+fn cursor_command() -> String {
+    format!("# graphine\n\n{}", command_prompt("(the text after /graphine in the message)"))
 }
 
 fn write_new(path: &Path, content: &str, force: bool, log: &mut Vec<String>) -> Result<()> {
@@ -153,9 +180,15 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
     }
     if want("cursor") {
         merge_json(&root.join(".cursor/mcp.json"), "mcpServers", server.clone(), &mut log)?;
+        write_new(&root.join(".cursor/commands/graphine.md"), &cursor_command(), force, &mut log)?;
     }
     if want("gemini") {
         merge_json(&root.join(".gemini/settings.json"), "mcpServers", server.clone(), &mut log)?;
+        write_new(&root.join(".gemini/commands/graphine.toml"), &gemini_command(), force, &mut log)?;
+    }
+    // Shared Agent Skills folder: `$graphine` in Codex, `/graphine` in Antigravity; Gemini CLI also discovers it.
+    if want("codex") || want("agents") || want("antigravity") {
+        write_new(&root.join(".agents/skills/graphine/SKILL.md"), SKILL, force, &mut log)?;
     }
     if want("opencode") {
         let p = root.join("opencode.json");
@@ -166,6 +199,7 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
             v["$schema"] = json!("https://opencode.ai/config.json");
             std::fs::write(&p, serde_json::to_string_pretty(&v)? + "\n")?;
         }
+        write_new(&root.join(".opencode/commands/graphine.md"), &opencode_command(), force, &mut log)?;
     }
     if want("codex") {
         let p = root.join(".codex/config.toml");
@@ -188,9 +222,38 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
     }
     if harnesses.iter().any(|h| h == "antigravity") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        // Antigravity app/IDE.
         merge_json(&home.join(".gemini/antigravity/mcp_config.json"), "mcpServers", server.clone(), &mut log)?;
+        // Antigravity CLI: its own MCP config, plus a global skill so `/graphine` works in any folder.
+        merge_json(&home.join(".gemini/config/mcp_config.json"), "mcpServers", server.clone(), &mut log)?;
+        write_new(&home.join(".gemini/config/skills/graphine/SKILL.md"), SKILL, force, &mut log)?;
     } else if all {
-        log.push("  note      Antigravity uses a global MCP config; run `graphine init --harness antigravity` to add graphine to ~/.gemini/antigravity/mcp_config.json".to_string());
+        log.push("  note      Antigravity uses global config; run `graphine init --harness antigravity` to add graphine (MCP + /graphine) for the Antigravity app and CLI".to_string());
     }
     Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_writes_slash_commands_for_every_harness() {
+        let root = std::env::temp_dir().join(format!("graphine-init-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        init(&root, &[], false).unwrap();
+
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|_| panic!("{p} was not written"));
+        assert!(read(".claude/skills/graphine/SKILL.md").starts_with("---\nname: graphine"));
+        assert!(read(".agents/skills/graphine/SKILL.md").starts_with("---\nname: graphine"));
+        let gemini = read(".gemini/commands/graphine.toml");
+        assert!(gemini.starts_with("description = ") && gemini.contains("prompt = '''") && gemini.contains("{{args}}"));
+        let opencode = read(".opencode/commands/graphine.md");
+        assert!(opencode.starts_with("---\ndescription: ") && opencode.contains("$ARGUMENTS"));
+        let cursor = read(".cursor/commands/graphine.md");
+        assert!(!cursor.starts_with("---") && !cursor.contains("{{"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

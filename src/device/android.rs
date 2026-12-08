@@ -1,4 +1,6 @@
-//! Android driver built on plain `adb` (no on-device agent to install).
+//! Android driver built on `adb`. Nothing is installed on the device: screen reads go through a small helper that
+//! is pushed to `/data/local/tmp` and runs only while a session does (see android-helper/), with
+//! `uiautomator dump` as the fallback.
 
 use anyhow::{Context, Result, bail};
 use std::process::Command;
@@ -60,6 +62,103 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
     Ok(v)
 }
 
+/// On-device hierarchy server (see android-helper/HierarchyServer.java), prebuilt with android-helper/build.sh.
+const HIERARCHY_JAR: &[u8] = include_bytes!("android-helper/graphine-hierarchy.jar");
+const HIERARCHY_CLASS: &str = "dev.graphine.HierarchyServer";
+
+/// A long-lived UiAutomation connection on the device that dumps the hierarchy on request: ~10-100 ms a read
+/// instead of ~2.5 s for `uiautomator dump` (a new process that also waits a second for the UI to be idle).
+struct HierarchyServer {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl HierarchyServer {
+    fn start(adb: &str, serial: &str) -> Option<Self> {
+        use std::io::BufRead;
+        if std::env::var("GRAPHINE_HIERARCHY_SERVER").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(HIERARCHY_JAR, &mut h);
+        let remote = format!("/data/local/tmp/graphine-hierarchy-{:016x}.jar", std::hash::Hasher::finish(&h));
+        let adb_cmd = || {
+            let mut c = Command::new(adb);
+            c.arg("-s").arg(serial);
+            c
+        };
+        // Only one UiAutomation connection can exist: stop a server left by another graphine run.
+        let present = adb_cmd()
+            .args(["shell", &format!("pkill -f '[d]ev.graphine.HierarchyServer'; ls {remote}")])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !present {
+            let local = std::env::temp_dir().join(format!("graphine-hierarchy-{}.jar", std::process::id()));
+            std::fs::write(&local, HIERARCHY_JAR).ok()?;
+            let pushed = adb_cmd().arg("push").arg(&local).arg(&remote).output().is_ok_and(|o| o.status.success());
+            let _ = std::fs::remove_file(&local);
+            if !pushed {
+                return None;
+            }
+        }
+        let mut child = adb_cmd()
+            .arg("shell")
+            .arg(format!("CLASSPATH=/system/framework/uiautomator.jar:{remote} exec app_process /system/bin {HIERARCHY_CLASS}"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let (stdin, out) = (child.stdin.take(), child.stdout.take()?);
+        // Read on a thread, so a device that stops answering cannot hang a test.
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut server = Self { child, stdin, lines };
+        match server.lines.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(l) if l.trim() == "READY" => Some(server),
+            _ => {
+                server.stop();
+                None
+            }
+        }
+    }
+
+    /// One dump: `Ok(xml)`, `Err(Some(msg))` when the device answered with an error, `Err(None)` when the server
+    /// itself failed (then it must not be used again).
+    fn dump(&mut self) -> std::result::Result<String, Option<String>> {
+        use std::io::Write;
+        let stdin = self.stdin.as_mut().ok_or(None)?;
+        stdin.write_all(b"dump\n").and_then(|_| stdin.flush()).map_err(|_| None)?;
+        let line = self.lines.recv_timeout(std::time::Duration::from_secs(15)).map_err(|_| None)?;
+        match line.strip_prefix("ERR ") {
+            Some(msg) => Err(Some(msg.to_string())),
+            None if line.starts_with("<?xml") => Ok(line),
+            None => Err(None),
+        }
+    }
+
+    /// Stopping the local `adb shell` ends the server on the device, which releases UiAutomation.
+    fn stop(&mut self) {
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for HierarchyServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub struct Android {
     info: DeviceInfo,
     adb: String,
@@ -67,11 +166,28 @@ pub struct Android {
     density: Option<f32>,
     proxy_port: Option<u16>,
     anr_seen: usize,
+    /// `None` until first used; `Some(None)` when it is unavailable and `uiautomator dump` is used instead.
+    hierarchy_server: Option<Option<HierarchyServer>>,
 }
 
 impl Android {
     pub fn new(info: DeviceInfo) -> Result<Self> {
-        Ok(Self { info, adb: adb_bin(), size: None, density: None, proxy_port: None, anr_seen: 0 })
+        Ok(Self { info, adb: adb_bin(), size: None, density: None, proxy_port: None, anr_seen: 0, hierarchy_server: None })
+    }
+
+    /// The hierarchy XML from the on-device server, or `None` to fall back to `uiautomator dump`.
+    fn server_xml(&mut self) -> Option<Result<String>> {
+        let (adb, serial) = (self.adb.clone(), self.info.id.clone());
+        let server = self.hierarchy_server.get_or_insert_with(|| HierarchyServer::start(&adb, &serial)).as_mut()?;
+        match server.dump() {
+            Ok(xml) => Some(Ok(xml)),
+            Err(Some(msg)) => Some(Err(anyhow::anyhow!("reading the screen failed: {msg}"))),
+            Err(None) => {
+                // Gone (device restarted, another UiAutomation client took over, …): stop it for good.
+                self.hierarchy_server = Some(None);
+                None
+            }
+        }
     }
 
     fn raw(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -222,7 +338,11 @@ impl Device for Android {
     }
 
     fn hierarchy(&mut self) -> Result<Vec<Element>> {
-        parse_hierarchy(&self.dump_xml()?)
+        let xml = match self.server_xml() {
+            Some(xml) => xml?,
+            None => self.dump_xml()?,
+        };
+        parse_hierarchy(&xml)
     }
 
     fn screenshot(&mut self) -> Result<Vec<u8>> {

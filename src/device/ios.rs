@@ -1,6 +1,6 @@
 //! iOS driver. Simulators use `xcrun simctl` for app lifecycle and
 //! screenshots; UI inspection and input go through Meta's `idb`
-//! (`brew install facebook/fb/idb-companion && pip3 install fb-idb`),
+//! (`brew install facebook/fb/idb-companion && pipx install fb-idb`),
 //! which also covers physical devices.
 
 use anyhow::{Context, Result, bail};
@@ -10,9 +10,112 @@ use std::process::Command;
 use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect};
 use crate::util;
 
-const IDB_HINT: &str = "iOS UI automation needs idb: `brew tap facebook/fb && brew install idb-companion && pip3 install fb-idb`";
+pub const IDB_INSTALL: &str = "brew tap facebook/fb && brew install idb-companion && pipx install fb-idb";
+const IDB_HINT: &str =
+    "iOS UI automation needs idb and idb_companion: `brew tap facebook/fb && brew install idb-companion && pipx install fb-idb`";
 
-pub fn list() -> Result<Vec<DeviceInfo>> {
+/// Where idb looks for idb_companion when not told; Homebrew on Apple Silicon installs to /opt/homebrew/bin instead.
+const IDB_DEFAULT_COMPANION: &str = "/usr/local/bin/idb_companion";
+
+/// idb_companion on PATH or in a Homebrew prefix (GUI-launched harnesses may not have /opt/homebrew/bin on PATH).
+pub fn idb_companion() -> Option<std::path::PathBuf> {
+    util::which("idb_companion")
+        .or_else(|| ["/opt/homebrew/bin/idb_companion", IDB_DEFAULT_COMPANION].iter().map(std::path::PathBuf::from).find(|p| p.is_file()))
+}
+
+/// idb's global flags: point it at its companion when that is not at idb's default path.
+fn idb_global_args() -> Vec<String> {
+    match idb_companion().filter(|p| p.as_os_str() != IDB_DEFAULT_COMPANION) {
+        Some(p) => vec!["--companion-path".into(), p.display().to_string()],
+        None => vec![],
+    }
+}
+
+/// A ready `idb` command, global flags first.
+fn idb_command() -> Command {
+    let mut c = Command::new("idb");
+    c.args(idb_global_args());
+    c
+}
+
+const IDB_SERVER: &str = include_str!("idb_server.py");
+
+/// One long-lived Python process that runs idb commands (see idb_server.py): ~0.05 s a command instead of ~0.25 s.
+struct IdbServer {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl IdbServer {
+    /// The Python interpreter the installed `idb` script runs with (pipx `exec` header or a plain shebang).
+    fn python() -> Option<std::path::PathBuf> {
+        let script = std::fs::canonicalize(util::which("idb")?).ok()?;
+        let text = std::fs::read_to_string(&script).ok()?;
+        let head: Vec<&str> = text.lines().take(3).collect();
+        let candidate = match head.iter().find_map(|l| l.split("exec' \"").nth(1)) {
+            Some(rest) => rest.split('"').next()?.to_string(),
+            None => head.first()?.strip_prefix("#!")?.split_whitespace().next()?.to_string(),
+        };
+        let p = std::path::PathBuf::from(candidate);
+        (p.is_file() && p.file_name()?.to_string_lossy().starts_with("python")).then_some(p)
+    }
+
+    fn start() -> Option<Self> {
+        use std::io::BufRead;
+        if std::env::var("GRAPHINE_IDB_SERVER").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let python = Self::python()?;
+        let script = std::env::temp_dir().join(format!("graphine-idb-server-{}.py", env!("CARGO_PKG_VERSION")));
+        if std::fs::read_to_string(&script).ok().as_deref() != Some(IDB_SERVER) {
+            std::fs::write(&script, IDB_SERVER).ok()?;
+        }
+        let mut child = Command::new(python)
+            .arg("-I")
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let (Some(stdin), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            return None;
+        };
+        let mut stdout = std::io::BufReader::new(out);
+        let mut ready = String::new();
+        if stdout.read_line(&mut ready).unwrap_or(0) == 0 || !ready.contains("ready") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        Some(Self { child, stdin, stdout })
+    }
+
+    /// Run one idb command line: `(exit code, stdout, stderr)`, or `None` if the server itself failed.
+    fn run(&mut self, args: &[String]) -> Option<(i64, String, String)> {
+        use std::io::{BufRead, Write};
+        writeln!(self.stdin, "{}", serde_json::json!({ "args": args })).ok()?;
+        self.stdin.flush().ok()?;
+        let mut line = String::new();
+        if self.stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let v: Value = serde_json::from_str(&line).ok()?;
+        Some((v["code"].as_i64()?, v["out"].as_str()?.to_string(), v["err"].as_str()?.to_string()))
+    }
+}
+
+impl Drop for IdbServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Booted simulators, plus physical devices when `physical` (that idb query takes ~5 s).
+pub fn list(physical: bool) -> Result<Vec<DeviceInfo>> {
     let mut v = vec![];
     if cfg!(target_os = "macos") && util::which("xcrun").is_some() {
         if let Ok(out) = util::run_str("xcrun", &["simctl", "list", "devices", "booted", "-j"]) {
@@ -37,8 +140,9 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
         }
     }
     // Physical devices via idb.
-    if util::which("idb").is_some() {
-        if let Ok(out) = util::run_str("idb", &["list-targets", "--json"]) {
+    if physical && util::which("idb").is_some() {
+        let out = idb_command().args(["list-targets", "--json"]).output().ok().filter(|o| o.status.success());
+        if let Some(out) = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()) {
             for line in out.lines() {
                 let Ok(t) = serde_json::from_str::<Value>(line) else { continue };
                 if t["type"].as_str() == Some("device") && t["state"].as_str() == Some("Booted") {
@@ -63,6 +167,10 @@ pub struct Ios {
     crash_since: std::time::SystemTime,
     reported: std::collections::HashSet<String>,
     proxy_on: bool,
+    /// Simulator process id of the app from the last `simctl launch`, for a cheap liveness check.
+    app_pid: Option<(String, u32)>,
+    /// Started on first use; `Some(None)` once it could not start or died, so the CLI is used from then on.
+    idb_server: Option<Option<IdbServer>>,
 }
 
 impl Ios {
@@ -74,6 +182,8 @@ impl Ios {
             crash_since: std::time::SystemTime::now(),
             reported: Default::default(),
             proxy_on: false,
+            app_pid: None,
+            idb_server: None,
         })
     }
 
@@ -87,11 +197,22 @@ impl Ios {
         util::run_str("xcrun", &a)
     }
 
-    fn idb(&self, args: &[&str]) -> Result<String> {
-        if util::which("idb").is_none() {
+    fn idb(&mut self, args: &[&str]) -> Result<String> {
+        if util::which("idb").is_none() || idb_companion().is_none() {
             bail!("{IDB_HINT}");
         }
-        let out = Command::new("idb").args(args).arg("--udid").arg(&self.info.id).output().context("failed to run idb")?;
+        let server = self.idb_server.get_or_insert_with(IdbServer::start);
+        if let Some(srv) = server {
+            let mut full = idb_global_args();
+            full.extend(args.iter().map(|a| a.to_string()));
+            full.extend(["--udid".to_string(), self.info.id.clone()]);
+            match srv.run(&full) {
+                Some((0, out, _)) => return Ok(out),
+                Some((_, _, err)) => bail!("idb {} failed: {}", args.join(" "), err.trim()),
+                None => *server = None, // the server died: use the CLI from now on
+            }
+        }
+        let out = idb_command().args(args).arg("--udid").arg(&self.info.id).output().context("failed to run idb")?;
         if !out.status.success() {
             bail!("idb {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -221,16 +342,19 @@ impl Device for Ios {
     }
 
     fn hierarchy(&mut self) -> Result<Vec<Element>> {
-        parse_describe_all(&self.idb(&["ui", "describe-all", "--json", "--nested=false"]).or_else(|_| self.idb(&["ui", "describe-all"]))?)
+        // The default (flat) format is what the parser expects; one idb call per read.
+        parse_describe_all(&self.idb(&["ui", "describe-all", "--json"])?)
     }
 
     fn screenshot(&mut self) -> Result<Vec<u8>> {
         let path = std::env::temp_dir().join(format!("graphine-ios-{}.png", std::process::id()));
         let p = path.to_string_lossy().to_string();
-        if self.sim() {
+        // idb is about twice as fast as `simctl io screenshot` (same pixels); simctl stays as the simulator fallback.
+        if let Err(e) = self.idb(&["screenshot", &p]) {
+            if !self.sim() {
+                return Err(e);
+            }
             self.simctl(&["io", &self.info.id.clone(), "screenshot", "--type=png", &p])?;
-        } else {
-            self.idb(&["screenshot", &p])?;
         }
         let bytes = std::fs::read(&path)?;
         let _ = std::fs::remove_file(&path);
@@ -287,7 +411,10 @@ impl Device for Ios {
                 // provide app_path for that. Here we at least terminate first.
                 let _ = self.simctl(&["terminate", &self.info.id.clone(), app]);
             }
-            self.simctl(&["launch", &self.info.id.clone(), app]).map(|_| ())
+            // Prints "<bundle id>: <pid>".
+            let out = self.simctl(&["launch", &self.info.id.clone(), app])?;
+            self.app_pid = out.trim().rsplit(':').next().and_then(|p| p.trim().parse().ok()).map(|pid| (app.to_string(), pid));
+            Ok(())
         } else {
             self.idb(&["launch", app]).map(|_| ())
         }
@@ -316,6 +443,11 @@ impl Device for Ios {
 
     fn is_running(&mut self, app: &str) -> Result<bool> {
         if self.sim() {
+            // Simulator apps are host processes: checking the pid from launch takes milliseconds, launchctl ~1 s.
+            if let Some((_, pid)) = self.app_pid.as_ref().filter(|(a, _)| a == app) {
+                let alive = Command::new("ps").args(["-p", &pid.to_string()]).output().map(|o| o.status.success()).unwrap_or(true);
+                return Ok(alive);
+            }
             let out = self.simctl(&["spawn", &self.info.id.clone(), "launchctl", "list"])?;
             Ok(out.contains(&format!("UIKitApplication:{app}")))
         } else {

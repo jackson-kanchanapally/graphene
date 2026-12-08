@@ -4,6 +4,7 @@
 //! logcat output (Android, zero setup). Every exchange is classified to
 //! decide whether a failure belongs to the client or the backend.
 
+pub mod diagnose;
 pub mod logcat;
 #[cfg(feature = "proxy")]
 pub mod proxy;
@@ -71,6 +72,8 @@ pub struct ApiVerdict {
     pub owner: Owner,
     pub title: String,
     pub reason: String,
+    /// What the request and response bodies say about the failure.
+    pub diagnosis: diagnose::Diagnosis,
 }
 
 pub fn is_relevant(ex: &Exchange, cfg: &NetworkConfig) -> bool {
@@ -81,14 +84,25 @@ pub fn is_relevant(ex: &Exchange, cfg: &NetworkConfig) -> bool {
     cfg.backend_hosts.is_empty() || cfg.backend_hosts.iter().any(|h| host.ends_with(&h.to_lowercase()))
 }
 
-/// Decide whether an exchange is a problem, and whose.
+/// Decide whether an exchange is a problem, and whose, reading the bodies for the reason.
 pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
     if !is_relevant(ex, cfg) {
         return None;
     }
+    let d = diagnose::diagnose(ex);
+    let mut verdict = by_status(ex, cfg, &d)?;
+    // The server's own words make the title specific.
+    if let Some(m) = &d.message {
+        verdict.title = format!("{}: \"{}\"", verdict.title, crate::util::truncate(m, 70));
+    }
+    verdict.diagnosis = d;
+    Some(verdict)
+}
+
+fn by_status(ex: &Exchange, cfg: &NetworkConfig, d: &diagnose::Diagnosis) -> Option<ApiVerdict> {
     let ep = format!("{} {}", ex.method, ex.path().split('?').next().unwrap_or("/"));
     let v = |cat, sev, owner, title: String, reason: &str| {
-        Some(ApiVerdict { category: cat, severity: sev, owner, title, reason: reason.into() })
+        Some(ApiVerdict { category: cat, severity: sev, owner, title, reason: reason.into(), diagnosis: Default::default() })
     };
     let ctype = ex.header(&ex.resp_headers, "content-type").unwrap_or_default();
     let has_auth = ex.header(&ex.req_headers, "authorization").is_some() || ex.header(&ex.req_headers, "cookie").is_some();
@@ -117,6 +131,13 @@ pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
                 )
             }
         }
+        s if s >= 500 && d.bad_input() && !d.server_fault() => v(
+            Category::Api,
+            Severity::High,
+            Owner::Client,
+            format!("Server error {s} on incomplete request: {ep}"),
+            "The error names a field the app did not send (or sent empty), so the app built the request wrong. The server should also answer 4xx instead of 5xx for this.",
+        ),
         s if s >= 500 => v(
             Category::Api,
             if s == 501 { Severity::Medium } else { Severity::High },
@@ -166,6 +187,13 @@ pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
             format!("Wrong HTTP method (405): {ep}"),
             "The app uses an HTTP method the endpoint does not accept.",
         ),
+        400 | 409 | 422 if d.server_fault() && !d.bad_input() => v(
+            Category::Api,
+            Severity::High,
+            Owner::Backend,
+            format!("Request failed on the server ({}): {ep}", ex.status),
+            "The status is 4xx, but the server's message describes a failure on its side, not a problem with the request.",
+        ),
         400 | 409 | 413 | 415 | 422 => v(
             Category::Api,
             Severity::Medium,
@@ -175,6 +203,22 @@ pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
         ),
         s if (400..500).contains(&s) => {
             v(Category::Api, Severity::Medium, Owner::Unknown, format!("Client error {s}: {ep}"), "Unexpected 4xx response.")
+        }
+        s if (200..300).contains(&s) && d.body_error => {
+            let owner = if d.server_fault() {
+                Owner::Backend
+            } else if d.bad_input() {
+                Owner::Client
+            } else {
+                Owner::Unknown
+            };
+            v(
+                Category::Api,
+                Severity::Medium,
+                owner,
+                format!("API reported a failure ({s}): {ep}"),
+                "The HTTP status is success, but the response body reports a failure. If this was expected (a negative test), ignore it; otherwise the screen may show success for a failed operation.",
+            )
         }
         s if (200..300).contains(&s) => {
             let body = ex.resp_body.trim();
@@ -235,7 +279,7 @@ pub fn request_text(ex: &Exchange, cfg: &NetworkConfig) -> String {
         let _ = writeln!(s, "{k}: {v}");
     }
     if !ex.req_body.is_empty() {
-        let _ = write!(s, "\n{}\n", pretty(&ex.req_body));
+        let _ = write!(s, "\n{}\n", pretty(&diagnose::mask_body(&ex.req_body)));
     }
     s
 }
@@ -250,7 +294,7 @@ pub fn response_text(ex: &Exchange, cfg: &NetworkConfig) -> String {
         let _ = writeln!(s, "{k}: {v}");
     }
     if !ex.resp_body.is_empty() {
-        let _ = write!(s, "\n{}\n", pretty(&ex.resp_body));
+        let _ = write!(s, "\n{}\n", pretty(&diagnose::mask_body(&ex.resp_body)));
     }
     s
 }
@@ -273,7 +317,7 @@ fn curl(ex: &Exchange, cfg: &NetworkConfig) -> String {
         let _ = write!(s, " \\\n  -H {}", q(&format!("{k}: {v}")));
     }
     if !ex.req_body.is_empty() {
-        let _ = write!(s, " \\\n  --data-raw {}", q(&ex.req_body));
+        let _ = write!(s, " \\\n  --data-raw {}", q(&diagnose::mask_body(&ex.req_body)));
     }
     s.push('\n');
     s
@@ -298,6 +342,15 @@ pub fn save_evidence(
     let mut red = ex.clone();
     red.req_headers = redact(&ex.req_headers, cfg);
     red.resp_headers = redact(&ex.resp_headers, cfg);
+    red.req_body = diagnose::mask_body(&ex.req_body);
+    red.resp_body = diagnose::mask_body(&ex.resp_body);
+    let why = diagnose::diagnose(ex).explain();
+    if !why.is_empty() {
+        std::fs::write(
+            dir.join("why.txt"),
+            format!("{} {} → {}\n\n{why}\n", ex.method, ex.url, if ex.status == 0 { "no response".into() } else { ex.status.to_string() }),
+        )?;
+    }
     std::fs::write(dir.join("exchange.json"), serde_json::to_vec_pretty(&red)?)?;
     Ok(BackendEvidence {
         method: ex.method.clone(),
@@ -436,6 +489,43 @@ mod tests {
         let mut ignored = ex(500, "/collect");
         ignored.url = "https://www.google-analytics.com/collect".into();
         assert!(classify(&ignored, &cfg).is_none());
+    }
+
+    #[test]
+    fn reads_bodies_to_explain_failures() {
+        let cfg = NetworkConfig::default();
+        let with = |status, req: &str, resp: &str| {
+            let mut e = ex(status, "/orders");
+            e.req_body = req.into();
+            e.resp_body = resp.into();
+            classify(&e, &cfg)
+        };
+        // A 200 whose body says it failed is still a failure, with the server's words in the title.
+        let v = with(200, r#"{"amount": 10}"#, r#"{"status": "FAILURE", "message": "Daily limit reached"}"#).unwrap();
+        assert!(v.title.ends_with("\"Daily limit reached\""), "{}", v.title);
+        assert!(with(200, "{}", r#"{"status": "SUCCESS"}"#).is_none());
+        // 4xx whose message blames the server belongs to the backend.
+        assert_eq!(with(400, "{}", r#"{"message": "Internal error while saving"}"#).unwrap().owner, Owner::Backend);
+        // 5xx caused by a field the app never sent belongs to the client.
+        let v = with(500, r#"{"name": "A"}"#, r#"{"errors": [{"field": "deliveryAddress", "message": "is required"}]}"#).unwrap();
+        assert_eq!(v.owner, Owner::Client);
+        assert!(v.diagnosis.explain().contains("did not include deliveryAddress"));
+    }
+
+    #[test]
+    fn saved_evidence_explains_and_masks() {
+        let cfg = NetworkConfig::default();
+        let mut e = ex(422, "/pay");
+        e.req_body = r#"{"amount": 6000, "pin": "123456"}"#.into();
+        e.resp_body = r#"{"code": "LIMIT", "message": "amount must not exceed 5000"}"#.into();
+        let dir = std::env::temp_dir().join(format!("graphine-evidence-test-{}", std::process::id()));
+        save_evidence(&dir, "GF-001", &e, &cfg, 400).unwrap();
+        let why = std::fs::read_to_string(dir.join("api/GF-001/why.txt")).unwrap();
+        assert!(why.contains("amount must not exceed 5000") && why.contains("amount = 6000"), "{why}");
+        for f in ["request.http", "curl.sh", "exchange.json"] {
+            assert!(!std::fs::read_to_string(dir.join("api/GF-001").join(f)).unwrap().contains("123456"), "{f} shows the PIN");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

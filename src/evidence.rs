@@ -76,7 +76,10 @@ pub fn draw_box(img: &mut RgbImage, r: Rect, color: Rgb<u8>, thickness: i32) {
 /// Load an image file (PNG/JPEG) and return (jpeg bytes, width, height),
 /// downscaled to `max_edge`. Used by the PDF writer and MCP.
 pub fn to_jpeg(path: &Path, max_edge: u32, quality: u8) -> Result<(Vec<u8>, u32, u32)> {
-    let img = image::open(path)?;
+    encode_jpeg(image::open(path)?, max_edge, quality)
+}
+
+fn encode_jpeg(img: image::DynamicImage, max_edge: u32, quality: u8) -> Result<(Vec<u8>, u32, u32)> {
     let rgba = img.to_rgba8();
     // Flatten transparency onto white.
     let (w, h) = rgba.dimensions();
@@ -99,13 +102,11 @@ pub fn to_jpeg(path: &Path, max_edge: u32, quality: u8) -> Result<(Vec<u8>, u32,
     Ok((buf, w, h))
 }
 
-/// Downscale PNG bytes for sending to an LLM / MCP client.
-pub fn png_for_llm(png: &[u8], max_edge: u32) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(png)?;
-    let (w, h) = (img.width(), img.height());
-    let long = w.max(h);
-    let img = if long > max_edge { img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle) } else { img };
-    let mut buf = std::io::Cursor::new(vec![]);
-    img.to_rgb8().write_to(&mut buf, image::ImageFormat::Png)?;
-    Ok(buf.into_inner())
+/// Long edge of screenshots sent to a model. Small enough to keep image tokens (and model time) low, big enough
+/// to read normal UI text.
+pub const LLM_EDGE: u32 = 1024;
+
+/// A screenshot (PNG bytes) as a downscaled JPEG for an LLM / MCP client: ~40 KB instead of ~350 KB of PNG.
+pub fn jpeg_for_llm(png: &[u8]) -> Result<Vec<u8>> {
+    Ok(encode_jpeg(image::load_from_memory(png)?, LLM_EDGE, 80)?.0)
 }

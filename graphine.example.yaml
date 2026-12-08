@@ -25,9 +25,10 @@ output_dir: test-findings
 timeouts:
   element_ms: 8000      # wait for an element to appear
   settle_ms: 2000       # wait for the screen to stop changing after an action
+  stable_ms: 500        # the screen must stay unchanged this long to count as settled
 
 evidence:
-  screenshots: every_step   # every_step | on_failure | off
+  screenshots: on_issue     # on_issue (failed steps and findings) | every_step | off
   annotate: true            # draw a box around the tapped element
 
 network:

@@ -31,6 +31,7 @@ Not decrypted (add these hosts to `passthrough_hosts`): certificate-pinned hosts
 | Observation | Owner | Severity |
 |---|---|---|
 | 5xx | backend | high |
+| 5xx whose error names a field the app did not send (or sent empty) | client | high |
 | No response / timeout | backend | high |
 | DNS, TLS or cleartext error | client | high |
 | 401/403 without auth header | client | high |
@@ -39,10 +40,22 @@ Not decrypted (add these hosts to `passthrough_hosts`): certificate-pinned hosts
 | 404 otherwise | backend | medium |
 | 405 | client | medium |
 | 400/409/413/415/422 | client (invalid payload) | medium |
+| 400/409/422 whose message describes a server failure ("internal error", "exception", "try again later") | backend | high |
 | 429 | backend | medium |
 | 2xx, JSON content-type, unparsable body / HTML | backend | high |
+| 2xx whose body reports a failure (`success: false`, `status: "FAILURE"`, a non-empty `error`/`errors`, an `errorCode` other than 0) | backend if the message blames the server, client if it names a missing field, else unknown | medium |
 | 2xx slower than `slow_ms` | backend (performance) | low |
 
 Correlation: when a step fails or the UI shows an error message while a backend failure happened in the same or the previous step, that finding is also attributed to the backend and links the API finding (`related`).
 
-Backend findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh` and `exchange.json`. Headers in `redact_headers` are masked; bodies are kept, so use test accounts.
+## Why it failed
+
+For every failed call graphine reads both bodies and writes what it found into the finding ("Why it failed"), `api/GF-xxx/why.txt` and `graphine_network`:
+
+- **What the server said:** the error message and code from the response body. That can be JSON, including nested `error` objects and `errors[]` lists, an HTML error page (its title) or plain text. Hints from `WWW-Authenticate` and `Retry-After` are added too.
+- **What the app sent:** the request fields that the error names, from structured validation errors (`errors[].field`, `param`, `loc`, Rails-style `{"errors": {"email": [...]}}`) or field names in the message, with the value the app sent or "did not include".
+- **Whose fault:** that analysis refines the owner, as in the table above.
+
+The finding's title ends with the server's message, e.g. `Request rejected (422): POST /orders: "amount must not exceed 5000"`.
+
+API findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh`, `exchange.json` and `why.txt`. Headers in `redact_headers` are masked, and so are the values of body fields named like secrets (`pin`, `password`, `otp`, `cvv`, `token`, `secret`, `key`, …). Other body values are kept, so use test accounts.

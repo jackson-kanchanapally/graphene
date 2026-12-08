@@ -123,7 +123,7 @@ pub fn explore(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                             sample.clone()
                         };
                         s.perform_labeled(
-                            &Action::Input { target: Some(point), text: text.clone(), clear: false, enter: false },
+                            &Action::Input { target: Some(point), text: text.clone(), clear: false, enter: false, secret: false },
                             Some(format!(
                                 "Type \"{}\" into \"{}\"",
                                 if e.password { "••••" } else { &text },

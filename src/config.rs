@@ -93,19 +93,27 @@ pub struct Timeouts {
     /// Poll interval while waiting.
     pub poll_ms: u64,
     pub launch_ms: u64,
+    /// How long the screen must stay unchanged to count as settled (longer than a screen transition). 30% of
+    /// it once the screen has reacted to the action and nothing is mid-transition.
+    pub stable_ms: u64,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
-        Self { element_ms: 8000, settle_ms: 2000, poll_ms: 200, launch_ms: 15000 }
+        Self { element_ms: 8000, settle_ms: 2000, poll_ms: 50, launch_ms: 15000, stable_ms: 500 }
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+/// When steps get a screenshot. A `screenshot` step always takes one.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenshotMode {
+    /// Every step (slower; when the user wants a picture of each screen).
     EveryStep,
-    OnFailure,
+    /// Only steps that fail or where graphine finds an issue.
+    #[serde(alias = "on_failure")]
+    OnIssue,
+    /// None, except `screenshot` steps and findings.
     Off,
 }
 
@@ -119,7 +127,7 @@ pub struct EvidenceConfig {
 
 impl Default for EvidenceConfig {
     fn default() -> Self {
-        Self { screenshots: ScreenshotMode::EveryStep, annotate: true }
+        Self { screenshots: ScreenshotMode::OnIssue, annotate: true }
     }
 }
 
@@ -459,6 +467,15 @@ fn find_config() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshots_default_to_issues_only() {
+        assert_eq!(Config::default().evidence.screenshots, ScreenshotMode::OnIssue);
+        let old: EvidenceConfig = serde_yaml::from_str("screenshots: on_failure").unwrap();
+        assert_eq!(old.screenshots, ScreenshotMode::OnIssue, "the old name still works");
+        let all: EvidenceConfig = serde_yaml::from_str("screenshots: every_step").unwrap();
+        assert_eq!(all.screenshots, ScreenshotMode::EveryStep);
+    }
 
     #[test]
     fn empty_config_parses_with_defaults() {

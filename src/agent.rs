@@ -131,15 +131,15 @@ fn http_post(url: &str, headers: &[(&str, String)], body: &Value) -> Result<(u16
 }
 
 /// One decision from the model.
-fn decide(cfg: &AiConfig, prompt: &str, png: Option<&[u8]>) -> Result<Value> {
+fn decide(cfg: &AiConfig, prompt: &str, jpeg: Option<&[u8]>) -> Result<Value> {
     let (cred, bearer) = api_key(cfg).context(
         "no AI credentials: run `ant auth login` or set ANTHROPIC_API_KEY (or configure ai.provider/ai.base_url for another model)",
     )?;
-    let img_b64 = png.map(|p| base64::engine::general_purpose::STANDARD.encode(p));
+    let img_b64 = jpeg.map(|p| base64::engine::general_purpose::STANDARD.encode(p));
     if cfg.provider == "anthropic" {
         let mut content = vec![];
         if let Some(b) = &img_b64 {
-            content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b}}));
+            content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b}}));
         }
         content.push(json!({"type": "text", "text": prompt}));
         let mut output_config = json!({"format": {"type": "json_schema", "schema": schema()}});
@@ -184,7 +184,7 @@ fn decide(cfg: &AiConfig, prompt: &str, png: Option<&[u8]>) -> Result<Value> {
     } else {
         let mut content = vec![json!({"type": "text", "text": prompt})];
         if let Some(b) = &img_b64 {
-            content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b}")}}));
+            content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b}")}}));
         }
         let body = json!({
             "model": cfg.model,
@@ -221,7 +221,7 @@ fn to_action(d: &Value) -> Option<Action> {
     Some(match d["action"].as_str()? {
         "tap" => Action::Tap(sel()),
         "long_press" => Action::LongPress(sel()),
-        "type" => Action::Input { target: (el >= 0).then(sel), text, clear: el >= 0, enter: false },
+        "type" => Action::Input { target: (el >= 0).then(sel), text, clear: el >= 0, enter: false, secret: false },
         "scroll" => Action::Swipe(match d["direction"].as_str().unwrap_or("down") {
             "up" => Dir::Down,
             "left" => Dir::Right,
@@ -252,7 +252,7 @@ pub fn run(s: &mut Session, scenario: &str, plan_hint: Option<&str>) -> Result<A
 
     for turn in 1..=cfg.max_steps {
         let screen = s.describe_screen().unwrap_or_else(|e| format!("(could not read screen: {e})"));
-        let png = if cfg.screenshots { s.screenshot_png().ok().and_then(|p| crate::evidence::png_for_llm(&p, 1280).ok()) } else { None };
+        let jpeg = if cfg.screenshots { s.screenshot_png().ok().and_then(|p| crate::evidence::jpeg_for_llm(&p).ok()) } else { None };
         let new_f: Vec<String> = s.findings.items[last_findings..]
             .iter()
             .map(|f| format!("- {} [{}|{}] {}", f.id, f.severity.as_str(), f.owner.as_str(), f.title))
@@ -284,7 +284,7 @@ pub fn run(s: &mut Session, scenario: &str, plan_hint: Option<&str>) -> Result<A
         }
         prompt.push_str(&format!("\n# Current screen\n{screen}\nDecide the single next action."));
 
-        let d = decide(&cfg, &prompt, png.as_deref())?;
+        let d = decide(&cfg, &prompt, jpeg.as_deref())?;
         let reasoning = d["reasoning"].as_str().unwrap_or("").to_string();
         let verdict = d["verdict"].as_str().unwrap_or("in_progress").to_string();
         let act = d["action"].as_str().unwrap_or("").to_string();

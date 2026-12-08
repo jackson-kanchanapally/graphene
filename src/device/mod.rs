@@ -6,6 +6,7 @@
 
 pub mod android;
 pub mod ios;
+pub mod ocr;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -214,8 +215,12 @@ pub trait Device: Send {
 
 /// All attached devices / booted simulators.
 pub fn list_devices() -> Vec<DeviceInfo> {
+    list(true)
+}
+
+fn list(ios_physical: bool) -> Vec<DeviceInfo> {
     let mut v = android::list().unwrap_or_default();
-    v.extend(ios::list().unwrap_or_default());
+    v.extend(ios::list(ios_physical).unwrap_or_default());
     v
 }
 
@@ -223,21 +228,29 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 pub fn connect(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<Box<dyn Device>> {
     let platform = platform.or(cfg.platform);
     let wanted = device.map(str::to_string).or_else(|| cfg.device.clone());
-    let devices = list_devices();
+    let matches = |devices: &[DeviceInfo]| {
+        devices
+            .iter()
+            .filter(|d| platform.is_none_or(|p| d.platform == p))
+            .filter(|d| wanted.as_ref().is_none_or(|w| &d.id == w || d.name.eq_ignore_ascii_case(w)))
+            .find(|d| {
+                // Without an explicit platform, prefer one the app is configured for.
+                platform.is_some() || cfg.app_id(d.platform).is_some() || cfg.app.android.is_none() && cfg.app.ios.is_none()
+            })
+            .cloned()
+    };
+    // Physical iPhones are only looked up (slow) when no emulator or simulator matches.
+    let mut devices = list(false);
+    let mut pick = matches(&devices);
+    if pick.is_none() && platform != Some(Platform::Android) {
+        devices = list(true);
+        pick = matches(&devices);
+    }
     if devices.is_empty() {
         bail!(
             "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). Run `graphine doctor` for details."
         );
     }
-    let pick = devices
-        .iter()
-        .filter(|d| platform.is_none_or(|p| d.platform == p))
-        .filter(|d| wanted.as_ref().is_none_or(|w| &d.id == w || d.name.eq_ignore_ascii_case(w)))
-        .find(|d| {
-            // Without an explicit platform, prefer one the app is configured for.
-            platform.is_some() || cfg.app_id(d.platform).is_some() || cfg.app.android.is_none() && cfg.app.ios.is_none()
-        })
-        .cloned();
     let Some(info) = pick else {
         let list: Vec<String> = devices.iter().map(|d| format!("{} ({}, {})", d.id, d.platform, d.name)).collect();
         bail!("no matching device for platform={platform:?} device={wanted:?}. Available: {}", list.join(", "));

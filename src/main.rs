@@ -73,6 +73,9 @@ struct RunOpts {
     /// Disable API capture
     #[arg(long)]
     no_network: bool,
+    /// When steps get a screenshot (default from graphine.yaml: on-issue)
+    #[arg(long, value_enum)]
+    screenshots: Option<config::ScreenshotMode>,
 }
 
 #[derive(Subcommand)]
@@ -140,13 +143,25 @@ enum Cmd {
         #[arg(long)]
         screenshot: Option<PathBuf>,
     },
-    /// Build a PDF report for a run folder
+    /// Build a PDF: the test report, or a document such as release notes (--doc)
+    #[command(visible_alias = "pdf")]
     Report {
-        run_dir: PathBuf,
+        /// Run folder (default: the newest run, for --feature the newest that tested it)
+        run_dir: Option<PathBuf>,
         #[arg(long, short = 'f')]
         feature: Option<String>,
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
+        /// Markdown document to render (`# Title`, `## Section`…), e.g. release notes; `-` reads stdin
+        #[arg(long)]
+        doc: Option<PathBuf>,
+        /// PDF title (overrides the document's `# Title` and report.pdf.title)
+        #[arg(long)]
+        title: Option<String>,
+        /// Comma-separated sections: cover, summary, environment, custom (the document), test_steps,
+        /// findings, backend_issues, fix_prompts, screenshots, sign_off
+        #[arg(long, value_delimiter = ',')]
+        sections: Option<Vec<String>>,
     },
     /// Show / install the local CA used to decrypt HTTPS API traffic
     Ca {
@@ -185,8 +200,12 @@ fn main() {
 }
 
 fn start(cfg: &Config, o: &RunOpts, default_name: &str, mode: &str) -> Result<Session> {
+    let mut cfg = cfg.clone();
+    if let Some(m) = o.screenshots {
+        cfg.evidence.screenshots = m;
+    }
     let mut s = Session::start(
-        cfg.clone(),
+        cfg,
         StartOptions {
             name: o.name.clone().or_else(|| o.feature.clone()).unwrap_or_else(|| default_name.into()),
             feature: o.feature.clone(),
@@ -389,8 +408,25 @@ fn real_main(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Report { run_dir, feature, out } => {
+        Cmd::Report { run_dir, feature, out, doc, title, sections } => {
+            let run_dir = match run_dir {
+                Some(d) => d,
+                None => report::latest_run(&cfg, feature.as_deref())?,
+            };
             let data = RunData::load(&run_dir)?;
+            let markdown = match &doc {
+                Some(p) if p.as_os_str() == "-" => Some(std::io::read_to_string(std::io::stdin())?),
+                Some(p) => Some(std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display()))?),
+                None => None,
+            };
+            let cfg = report::with_doc(
+                &cfg,
+                &report::DocOptions {
+                    markdown: markdown.as_deref(),
+                    title: title.as_deref(),
+                    sections: sections.map(|s| s.iter().map(|x| x.trim().to_string()).collect()),
+                },
+            );
             let p =
                 report::build(&cfg, report::ReportInput { data: &data, run_dir: &run_dir, feature: feature.as_deref() }, out.as_deref())?;
             println!("{}", p.display());
@@ -465,12 +501,14 @@ fn doctor(cfg: &Config) -> Result<i32> {
     println!("{} adb (Android){}", ok(adb), if adb { "" } else { " — install Android platform-tools" });
     let xcrun = util::which("xcrun").is_some();
     println!("{} xcrun simctl (iOS simulators){}", ok(xcrun), if xcrun { "" } else { " — macOS + Xcode only" });
-    let idb = util::which("idb").is_some();
-    println!(
-        "{} idb (iOS UI automation){}",
-        ok(idb),
-        if idb { "" } else { " — brew tap facebook/fb && brew install idb-companion && pip3 install fb-idb" }
-    );
+    let (idb, companion) = (util::which("idb").is_some(), device::ios::idb_companion().is_some());
+    let missing = match (idb, companion) {
+        (true, true) => String::new(),
+        (true, false) => " — idb_companion missing: brew tap facebook/fb && brew install idb-companion".into(),
+        (false, true) => " — idb client missing: pipx install fb-idb".into(),
+        (false, false) => format!(" — {}", device::ios::IDB_INSTALL),
+    };
+    println!("{} idb + idb_companion (iOS UI automation){missing}", ok(idb && companion));
     let devices = device::list_devices();
     println!(
         "{} devices: {}",

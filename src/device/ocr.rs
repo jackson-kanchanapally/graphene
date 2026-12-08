@@ -1,0 +1,191 @@
+//! Text recognition on screenshots (macOS Vision), for UI that the accessibility
+//! tree does not expose: secure PIN pads, games, canvases, some cross-platform UIs.
+//!
+//! The Swift helper is compiled once with the Xcode command line tools and cached.
+
+use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use super::Rect;
+
+const SOURCE: &str = include_str!("ocr.swift");
+
+/// Path of the compiled helper, building it once per process (concurrent callers wait for the same build).
+fn helper() -> Result<PathBuf> {
+    static HELPER: std::sync::OnceLock<std::result::Result<PathBuf, String>> = std::sync::OnceLock::new();
+    HELPER.get_or_init(|| build().map_err(|e| format!("{e:#}"))).clone().map_err(anyhow::Error::msg)
+}
+
+/// Build the helper in the background and run it once, so the first real read is fast. Vision loads its model
+/// the first time a new executable recognises text (~30-50 s); after that a read takes ~0.25 s. Done once per
+/// machine: a marker file records that this build has been warmed up.
+pub fn warm_up() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    std::thread::spawn(|| {
+        let Ok(bin) = helper() else { return };
+        let marker = bin.with_extension("warm");
+        if marker.exists() {
+            return;
+        }
+        let png = std::env::temp_dir().join(format!("graphine-ocr-warm-{}.png", std::process::id()));
+        if image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255])).save(&png).is_ok()
+            && std::process::Command::new(&bin).arg(&png).output().is_ok_and(|o| o.status.success())
+        {
+            let _ = std::fs::write(&marker, "");
+        }
+        let _ = std::fs::remove_file(&png);
+    });
+}
+
+fn build() -> Result<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        bail!("text recognition needs macOS (Vision)");
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(SOURCE, &mut h);
+    let home = std::env::var_os("HOME").context("HOME not set")?;
+    let dir = PathBuf::from(home).join("Library/Caches/graphine");
+    let bin = dir.join(format!("ocr-{:016x}", std::hash::Hasher::finish(&h)));
+    if bin.is_file() {
+        return Ok(bin);
+    }
+    std::fs::create_dir_all(&dir)?;
+    // Build under per-process names and rename into place, so concurrent graphine runs cannot clash.
+    let pid = std::process::id();
+    let src = dir.join(format!("ocr-{pid}.swift"));
+    let tmp = dir.join(format!("ocr-{pid}.tmp"));
+    std::fs::write(&src, SOURCE)?;
+    let out = std::process::Command::new("xcrun").args(["swiftc", "-O", "-o"]).arg(&tmp).arg(&src).output();
+    let _ = std::fs::remove_file(&src);
+    let out = out.context("text recognition needs the Xcode command line tools (`xcode-select --install`)")?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("building the text recognition helper failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    std::fs::rename(&tmp, &bin)?;
+    Ok(bin)
+}
+
+/// Every text line in a PNG screenshot with its bounds in pixels.
+pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
+    let bin = helper()?;
+    let path = std::env::temp_dir().join(format!("graphine-ocr-{}.png", std::process::id()));
+    std::fs::write(&path, png)?;
+    let out = std::process::Command::new(&bin).arg(&path).output();
+    let _ = std::fs::remove_file(&path);
+    let out = out.context("running text recognition")?;
+    if !out.status.success() {
+        bail!("text recognition failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let text = f.next()?.trim().to_string();
+            let n: Vec<i32> = f.filter_map(|x| x.trim().parse::<f64>().ok().map(|v| v.round() as i32)).collect();
+            (n.len() == 4 && !text.is_empty()).then(|| (text, Rect { x1: n[0], y1: n[1], x2: n[2], y2: n[3] }))
+        })
+        .collect())
+}
+
+/// Centres of the digit keys of a phone-style keypad (1 2 3 / 4 5 6 / 7 8 9 / · 0 ·) from the digits that were
+/// recognised. Text recognition often misses lone digits, so missing keys are placed from their row and
+/// column. Only done when the recognised digits really sit on that grid: a shuffled keypad gets no guesses.
+pub fn keypad_digits(found: &[(String, Rect)]) -> HashMap<char, (i32, i32)> {
+    let grid = |d: char| -> (usize, usize) {
+        match d {
+            '0' => (3, 1),
+            d => {
+                let n = d as usize - '1' as usize;
+                (n / 3, n % 3)
+            }
+        }
+    };
+    let digits: HashMap<char, (i32, i32)> = found
+        .iter()
+        .filter_map(|(t, r)| {
+            let mut cs = t.chars();
+            match (cs.next(), cs.next()) {
+                (Some(c), None) if c.is_ascii_digit() => Some((c, r.center())),
+                _ => None,
+            }
+        })
+        .collect();
+    if digits.len() < 6 {
+        return digits;
+    }
+    let mean = |v: Vec<i32>| (!v.is_empty()).then(|| v.iter().sum::<i32>() / v.len() as i32);
+    let mut cols: Vec<Option<i32>> =
+        (0..3).map(|c| mean(digits.iter().filter(|(d, _)| grid(**d).1 == c).map(|(_, p)| p.0).collect())).collect();
+    let mut rows: Vec<Option<i32>> =
+        (0..4).map(|r| mean(digits.iter().filter(|(d, _)| grid(**d).0 == r).map(|(_, p)| p.1).collect())).collect();
+    // Fill a missing column or row from the spacing of the others.
+    let fill = |v: &mut Vec<Option<i32>>| {
+        let known: Vec<(usize, i32)> = v.iter().enumerate().filter_map(|(i, x)| x.map(|x| (i, x))).collect();
+        if known.len() < 2 {
+            return false;
+        }
+        let ((i0, a), (i1, b)) = (known[0], known[known.len() - 1]);
+        let step = (b - a) / (i1 - i0) as i32;
+        for (i, x) in v.iter_mut().enumerate() {
+            x.get_or_insert(a + step * (i as i32 - i0 as i32));
+        }
+        step != 0
+    };
+    if !fill(&mut cols) || !fill(&mut rows) {
+        return digits;
+    }
+    let (cols, rows): (Vec<i32>, Vec<i32>) = (cols.into_iter().flatten().collect(), rows.into_iter().flatten().collect());
+    // Every recognised digit must be near its grid position, else this is not a standard keypad.
+    let (dx, dy) = ((cols[1] - cols[0]).abs() / 3, (rows[1] - rows[0]).abs() / 3);
+    let on_grid = digits.iter().all(|(d, p)| {
+        let (r, c) = grid(*d);
+        (p.0 - cols[c]).abs() <= dx && (p.1 - rows[r]).abs() <= dy
+    });
+    if !on_grid {
+        return digits;
+    }
+    let mut all = digits;
+    for d in '0'..='9' {
+        let (r, c) = grid(d);
+        all.entry(d).or_insert((cols[c], rows[r]));
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(t: &str, x: i32, y: i32) -> (String, Rect) {
+        (t.into(), Rect { x1: x - 20, y1: y - 25, x2: x + 20, y2: y + 25 })
+    }
+
+    #[test]
+    fn fills_missing_keys_on_a_standard_keypad() {
+        // "3" and "0" not recognised, as happens with lone digits.
+        let found: Vec<_> = [("1", 0, 0), ("2", 1, 0), ("4", 0, 1), ("5", 1, 1), ("6", 2, 1), ("7", 0, 2), ("8", 1, 2), ("9", 2, 2)]
+            .iter()
+            .map(|(t, c, r)| at(t, 235 + c * 390, 1994 + r * 200))
+            .chain([at("Amount 500", 300, 400)])
+            .collect();
+        let keys = keypad_digits(&found);
+        assert_eq!(keys.len(), 10);
+        assert_eq!(keys[&'3'], (1015, 1994));
+        assert_eq!(keys[&'0'], (625, 2594));
+    }
+
+    #[test]
+    fn does_not_guess_on_a_shuffled_keypad() {
+        let found: Vec<_> = [("7", 0, 0), ("2", 1, 0), ("9", 2, 0), ("1", 0, 1), ("5", 1, 1), ("3", 2, 1), ("8", 0, 2)]
+            .iter()
+            .map(|(t, c, r)| at(t, 235 + c * 390, 1994 + r * 200))
+            .collect();
+        let keys = keypad_digits(&found);
+        assert_eq!(keys.len(), 7, "only the recognised keys");
+        assert_eq!(keys[&'7'], (235, 1994));
+    }
+}

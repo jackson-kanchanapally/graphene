@@ -179,11 +179,11 @@ fn rules() -> &'static Vec<Rule> {
             }),
             r(r"wait\s+(?:for|until)\s+(.+?)(?:\s+(?:is|are|to be|to)\s+(?:shown|visible|displayed|present|appears?|loaded))?(?:\s+(?:appears?|shows?|loads?))?", |c| Some(Action::WaitFor { target: Selector::any(&target(&c[1])), timeout: Some(15000) })),
             // Input: enter "x" in/into the Email field
-            r(&format!(r"(?:enter|type|input|write|put)\s+{q}\s+(?:in|into|on|in the|for)\s+(.+)"), |c| Some(Action::Input { target: Some(Selector::any(&target(c[2].trim_start_matches("the ")))), text: unquote(&c[1]), clear: true, enter: false })),
+            r(&format!(r"(?:enter|type|input|write|put)\s+{q}\s+(?:in|into|on|in the|for)\s+(.+)"), |c| Some(Action::Input { target: Some(Selector::any(&target(c[2].trim_start_matches("the ")))), text: unquote(&c[1]), clear: true, enter: false, secret: false })),
             // fill the Email field with "x" / set Email to "x"
-            r(&format!(r"(?:fill(?:\s+in)?|set|populate|enter)\s+(.+?)\s+(?:with|to|as)\s+{q}"), |c| Some(Action::Input { target: Some(Selector::any(&target(&c[1]))), text: unquote(&c[2]), clear: true, enter: false })),
-            r(&format!(r"(?:enter|type|input|write)\s+{q}"), |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: false })),
-            r(r"(?:search\s+for)\s+(.+)", |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: true })),
+            r(&format!(r"(?:fill(?:\s+in)?|set|populate|enter)\s+(.+?)\s+(?:with|to|as)\s+{q}"), |c| Some(Action::Input { target: Some(Selector::any(&target(&c[1]))), text: unquote(&c[2]), clear: true, enter: false, secret: false })),
+            r(&format!(r"(?:enter|type|input|write)\s+{q}"), |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: false, secret: false })),
+            r(r"(?:search\s+for)\s+(.+)", |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: true, secret: false })),
             r(r"scroll\s+(?:down\s+|up\s+)?(?:to|until)\s+(?:you\s+see\s+)?(.+?)(?:\s+(?:is\s+)?(?:visible|shown|appears))?", |c| {
                 let dir = if c[0].to_lowercase().contains(" up ") { Dir::Down } else { Dir::Up };
                 Some(Action::ScrollTo { target: Selector::any(&target(&c[1])), dir, max: 12 })

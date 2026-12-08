@@ -124,6 +124,11 @@ pub struct Session {
     checker: Checker,
     evidence: Evidence,
     cache: Option<(Instant, Vec<Element>)>,
+    /// The last screenshot and the layout it shows, until something changes the screen: reused instead of
+    /// taking another while the screen still has that layout.
+    shot: Option<(Instant, String, Vec<u8>)>,
+    /// The step being checked and the element it acted on, for screenshots taken when it gets a finding.
+    step_mark: Option<(usize, Rect)>,
     checked_screens: HashSet<String>,
     flow_step_start: usize,
     started: Instant,
@@ -201,6 +206,10 @@ impl Session {
             ..Default::default()
         };
         let checker = Checker::new(&cfg.checks);
+        // Get text recognition ready while the test runs; it is only slow the first time on a machine.
+        if std::env::var("GRAPHINE_OCR").map_or(true, |v| v != "0") {
+            device::ocr::warm_up();
+        }
         Ok(Session {
             cfg,
             dir,
@@ -216,6 +225,8 @@ impl Session {
             checker,
             evidence: Evidence::default(),
             cache: None,
+            shot: None,
+            step_mark: None,
             checked_screens: HashSet::new(),
             flow_step_start: 0,
             started: Instant::now(),
@@ -253,10 +264,11 @@ impl Session {
         Ok(s)
     }
 
-    /// Current hierarchy (served from a short-lived cache between non-mutating steps).
+    /// Current hierarchy. Reads are cached until an action changes the screen (or for 2 s), so a step does not
+    /// re-read what the previous step just settled on; lookups that miss re-read before giving up.
     pub fn hierarchy(&mut self) -> Result<Vec<Element>> {
         if let Some((t, els)) = &self.cache {
-            if t.elapsed() < Duration::from_millis(400) {
+            if t.elapsed() < Duration::from_millis(2000) {
                 return Ok(els.clone());
             }
         }
@@ -267,26 +279,43 @@ impl Session {
 
     fn invalidate(&mut self) {
         self.cache = None;
+        self.shot = None;
     }
 
-    /// Wait until two consecutive hierarchies match (or settle timeout).
-    pub fn settle(&mut self) -> Result<Vec<Element>> {
+    /// Wait until the screen has stayed the same, positions included, long enough to count as settled (or
+    /// `settle_ms` passes). `before` is the layout from before the action, when known.
+    ///
+    /// Two equal reads are not enough: during an iOS push the old screen sits still at its parallax offset until
+    /// the transition ends, and checking that frame gives false "cut off" and "overlap" findings. So the screen
+    /// must stay still for `stable_ms` while it has not reacted to the action yet (a reply may still be on its
+    /// way) or while elements stick out past a side edge (a transition in progress). Once it has changed and
+    /// nothing sticks out, 30% of that is enough (150 ms by default: three equal reads).
+    pub fn settle(&mut self, before: Option<String>) -> Result<Vec<Element>> {
         self.invalidate();
-        let deadline = Instant::now() + Duration::from_millis(self.cfg.timeouts.settle_ms);
-        std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms.min(300)));
+        let width = self.screen_size().map(|s| s.0).unwrap_or(0);
+        let t = &self.cfg.timeouts;
+        let (poll, stable) = (Duration::from_millis(t.poll_ms), Duration::from_millis(t.stable_ms));
+        let deadline = Instant::now() + Duration::from_millis(t.settle_ms);
+        std::thread::sleep(poll.min(Duration::from_millis(300)));
+        let mut read_at = Instant::now();
         let mut last = self.device.hierarchy()?;
-        let mut sig = ui::signature(&last);
+        let mut state = layout(&last);
+        let mut changed = before.is_some_and(|b| b != state);
+        let mut since = read_at;
         while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
-            let next = match self.device.hierarchy() {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            let nsig = ui::signature(&next);
-            let same = nsig == sig && texts(&next) == texts(&last);
+            // Reads start at most every poll_ms; a slow read (idb CLI ~250 ms) already counts as the wait.
+            std::thread::sleep(poll.saturating_sub(read_at.elapsed()));
+            read_at = Instant::now();
+            let Ok(next) = self.device.hierarchy() else { continue };
+            let next_state = layout(&next);
+            if next_state != state {
+                since = read_at;
+                state = next_state;
+                changed = true;
+            }
             last = next;
-            sig = nsig;
-            if same {
+            let needed = if changed && !off_side_edge(&last, width) { stable * 3 / 10 } else { stable };
+            if read_at.duration_since(since) >= needed {
                 break;
             }
         }
@@ -305,10 +334,17 @@ impl Session {
             return Ok((None, p));
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some();
         loop {
             let els = self.hierarchy()?;
             if let Some(e) = ui::find(&els, sel, screen) {
                 return Ok((Some(e.clone()), e.bounds.center()));
+            }
+            // Not in the accessibility tree: look for the text in a screenshot, once, before waiting it out.
+            if std::mem::take(&mut read_text) {
+                if let Some(e) = self.recognized_elements().ok().and_then(|r| ui::find(&r, sel, screen).cloned()) {
+                    return Ok((Some(e.clone()), e.bounds.center()));
+                }
             }
             if Instant::now() >= deadline {
                 let visible: Vec<String> =
@@ -320,6 +356,58 @@ impl Session {
         }
     }
 
+    /// Text found in a screenshot by text recognition, as elements in device coordinates. For UI the
+    /// accessibility tree does not expose. Off with `GRAPHINE_OCR=0`.
+    fn recognized_elements(&mut self) -> Result<Vec<Element>> {
+        if std::env::var("GRAPHINE_OCR").is_ok_and(|v| v == "0") {
+            bail!("text recognition is off (GRAPHINE_OCR=0)");
+        }
+        let png = self.device.screenshot()?;
+        let scale = self.device.screenshot_scale().max(0.01);
+        Ok(device::ocr::read_text(&png)?
+            .into_iter()
+            .map(|(text, r)| Element {
+                text,
+                class: "RecognizedText".into(),
+                bounds: r.scale(1.0 / scale),
+                clickable: true,
+                enabled: true,
+                ..Default::default()
+            })
+            .collect())
+    }
+
+    /// Where each key of `keys` is on screen: single-character elements first, then text recognition, which
+    /// also places the digits a phone-style keypad hides (see `ocr::keypad_digits`).
+    fn keypad_keys(&mut self, keys: &str) -> Result<std::collections::HashMap<char, (i32, i32)>> {
+        let mut map = std::collections::HashMap::new();
+        let single = |s: &str| {
+            let mut cs = s.trim().chars();
+            match (cs.next(), cs.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+        for e in self.hierarchy()? {
+            if let Some(c) = single(&e.text).or_else(|| single(&e.desc)).filter(|_| e.enabled) {
+                map.entry(c).or_insert(e.bounds.center());
+            }
+        }
+        if keys.chars().all(|c| map.contains_key(&c)) {
+            return Ok(map);
+        }
+        let found: Vec<(String, Rect)> = self.recognized_elements()?.into_iter().map(|e| (e.text, e.bounds)).collect();
+        for (c, p) in device::ocr::keypad_digits(&found) {
+            map.entry(c).or_insert(p);
+        }
+        for (t, r) in &found {
+            if let Some(c) = single(t) {
+                map.entry(c).or_insert(r.center());
+            }
+        }
+        Ok(map)
+    }
+
     fn swipe_dir(&mut self, d: Dir) -> Result<()> {
         let (w, h) = self.screen_size()?;
         let (from, to) = match d {
@@ -328,6 +416,7 @@ impl Session {
             Dir::Left => ((w * 8 / 10, h / 2), (w * 2 / 10, h / 2)),
             Dir::Right => ((w * 2 / 10, h / 2), (w * 8 / 10, h / 2)),
         };
+        self.invalidate();
         self.device.swipe(from, to, 300)
     }
 
@@ -386,7 +475,27 @@ impl Session {
                 self.device.long_press(x, y, 1000)?;
                 Ok(el.map(|e| e.bounds))
             }
-            Action::Input { target, text, clear, enter } => {
+            Action::Keypad(keys) => {
+                if keys.is_empty() {
+                    bail!(
+                        "no keys to enter: the variable is empty or not set for graphine. Set it in graphine's environment, or \
+                         on macOS store it in the Keychain: `security add-generic-password -U -s {} -a <NAME> -w`",
+                        crate::util::KEYCHAIN_SERVICE
+                    );
+                }
+                let pos = self.keypad_keys(keys)?;
+                let n = keys.chars().count();
+                for (i, c) in keys.chars().enumerate() {
+                    // Never name the key itself: it is usually part of a PIN.
+                    let &(x, y) = pos.get(&c).with_context(|| {
+                        format!("key {} of {n} is not on the screen (checked accessibility and text recognition)", i + 1)
+                    })?;
+                    self.device.tap(x, y)?;
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Ok(None)
+            }
+            Action::Input { target, text, clear, enter, .. } => {
                 let mut rect = None;
                 if let Some(t) = target {
                     let (el, (x, y)) = self.resolve(t, el_timeout)?;
@@ -426,7 +535,7 @@ impl Session {
                     }
                     let before = ui::signature(&els) + &texts(&els);
                     self.swipe_dir(*dir)?;
-                    let after = self.settle()?;
+                    let after = self.settle(Some(layout(&els)))?;
                     if ui::signature(&after) + &texts(&after) == before {
                         unchanged += 1;
                         if unchanged >= 2 {
@@ -507,6 +616,8 @@ impl Session {
         let started_ms = util::now_ms();
         let t0 = Instant::now();
         self.log(&format!("  {index:>3}. {desc}"));
+        // What the screen looked like before, if it was read recently: tells settle() whether the action did anything.
+        let before = self.cache.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_millis(2000)).map(|(_, els)| layout(els));
         if action.mutates() {
             self.invalidate();
         }
@@ -517,13 +628,13 @@ impl Session {
         let mut new_findings = vec![];
 
         // Observe the resulting screen.
-        let els = if action.mutates() { self.settle() } else { self.hierarchy() }.unwrap_or_default();
+        let els = if action.mutates() { self.settle(before) } else { self.hierarchy() }.unwrap_or_default();
         let screen_name = ui::screen_name(&els);
         let failed = res.is_err();
         let mark = res.as_ref().ok().cloned().flatten();
         let want_shot = match self.cfg.evidence.screenshots {
             ScreenshotMode::EveryStep => true,
-            ScreenshotMode::OnFailure => failed,
+            ScreenshotMode::OnIssue => failed,
             ScreenshotMode::Off => false,
         } || matches!(action, Action::Screenshot(_));
         let shot_name = match action {
@@ -531,6 +642,8 @@ impl Session {
             _ => format!("{index:03}-{}", util::slug(&desc)),
         };
         let screenshot = if want_shot { self.capture(&shot_name, mark) } else { None };
+        // A finding on this step takes the screenshot then, with the same box around the element acted on.
+        self.step_mark = mark.map(|m| (index, m));
 
         self.steps.push(StepRecord {
             index,
@@ -578,6 +691,8 @@ impl Session {
                 self.log(&format!("       ⚑ {} [{}|{}] {}", f.id, f.severity.as_str(), f.owner.as_str(), f.title));
             }
         }
+        self.step_mark = None;
+        let screenshot = self.steps.last().and_then(|s| s.screenshot.clone());
         StepOutcome { index, ok: !failed, action: desc, error: res.err().map(|e| format!("{e:#}")), screenshot, new_findings }
     }
 
@@ -607,6 +722,7 @@ impl Session {
                 return None;
             }
         };
+        self.remember_shot(&png);
         let scale = self.device.screenshot_scale();
         let mark = if self.cfg.evidence.annotate { mark.map(|r| r.scale(scale)) } else { None };
         let rel = format!("screenshots/{name}.jpg");
@@ -614,8 +730,21 @@ impl Session {
         Some(rel)
     }
 
+    /// The current screen as PNG. Reuses the step's screenshot when nothing has changed the screen since.
     pub fn screenshot_png(&mut self) -> Result<Vec<u8>> {
-        self.device.screenshot()
+        if let (Some((t, shown, png)), Some((_, els))) = (&self.shot, &self.cache) {
+            if t.elapsed() < Duration::from_millis(2000) && *shown == layout(els) {
+                return Ok(png.clone());
+            }
+        }
+        let png = self.device.screenshot()?;
+        self.remember_shot(&png);
+        Ok(png)
+    }
+
+    /// Keep a screenshot for reuse, with the layout read just before it (when there is one).
+    fn remember_shot(&mut self, png: &[u8]) {
+        self.shot = self.cache.as_ref().map(|(_, els)| (Instant::now(), layout(els), png.to_vec()));
     }
 
     fn repro(&self, upto: usize) -> Vec<String> {
@@ -632,7 +761,8 @@ impl Session {
             if let Some(s) = self.steps.get(i - 1).and_then(|s| s.screenshot.clone()) {
                 return Some(s);
             }
-            let shot = self.capture(&format!("{i:03}-evidence"), None);
+            let mark = self.step_mark.filter(|(n, _)| *n == i).map(|(_, r)| r);
+            let shot = self.capture(&format!("{i:03}-evidence"), mark);
             if let (Some(s), Some(rec)) = (shot.clone(), self.steps.get_mut(i - 1)) {
                 rec.screenshot = Some(s);
             }
@@ -731,12 +861,16 @@ impl Session {
                     v.category,
                     v.owner,
                     format!(
-                        "{}\n\n{} {} → {} in {} ms.",
+                        "{}\n\n{} {} → {} in {} ms.{}",
                         v.reason,
                         ex.method,
                         ex.url,
                         if ex.status == 0 { "no response".to_string() } else { ex.status.to_string() },
-                        ex.duration_ms
+                        ex.duration_ms,
+                        match v.diagnosis.explain() {
+                            why if why.is_empty() => String::new(),
+                            why => format!("\n\nWhy it failed:\n{why}"),
+                        }
                     ),
                 );
                 // Same endpoint + status counts once.
@@ -890,7 +1024,7 @@ impl Session {
 
     /// Numbered listing of the current screen; stores it for element selectors.
     pub fn describe_screen(&mut self) -> Result<String> {
-        self.invalidate();
+        self.cache = None;
         let els = self.hierarchy()?;
         let screen = self.screen_size()?;
         let list: Vec<Element> = ui::interesting(&els, screen).into_iter().cloned().collect();
@@ -964,6 +1098,33 @@ fn crash_title(summary: &str, details: &str, app: &str) -> String {
     }
 }
 
+/// Everything that changes while a screen is still moving: which elements, their text and where they are.
+/// A ticking timer or clock ("Offer ends in 28:24") must not keep the screen "unsettled": digits are left out, and
+/// for text with digits only the position counts, since its width changes with every tick.
+fn layout(els: &[Element]) -> String {
+    let mut out = ui::signature(els);
+    for e in els {
+        let r = e.bounds;
+        let text: String = e.text.chars().filter(|c| !c.is_ascii_digit()).collect();
+        if text.len() == e.text.len() {
+            out.push_str(&format!("|{},{},{},{}:{text}", r.x1, r.y1, r.x2, r.y2));
+        } else {
+            out.push_str(&format!("|{},{}:{text}", r.x1, r.y1));
+        }
+    }
+    out
+}
+
+/// Some element sticks out past the left or right edge of the screen: a push or swipe transition still in
+/// progress (or a carousel, which only costs the longer wait).
+fn off_side_edge(els: &[Element], width: i32) -> bool {
+    width > 0
+        && els.iter().any(|e| {
+            let r = e.bounds;
+            r.x2 > r.x1 && ((r.x1 < -2 && r.x2 > 0) || (r.x1 < width && r.x2 > width + 2))
+        })
+}
+
 fn texts(els: &[Element]) -> String {
     els.iter().filter(|e| !e.text.is_empty()).map(|e| e.text.as_str()).collect::<Vec<_>>().join("\u{1}")
 }
@@ -977,5 +1138,31 @@ mod tests {
             super::crash_title("java.lang.NullPointerException: boom", d, "com.x"),
             "Crash: NullPointerException in HomeViewModel.onClick"
         );
+    }
+
+    #[test]
+    fn layout_sees_movement_but_not_ticking_timers() {
+        use crate::device::{Element, Rect};
+        let el = |text: &str, x1: i32, x2: i32| Element {
+            text: text.into(),
+            class: "StaticText".into(),
+            bounds: Rect { x1, y1: 300, x2, y2: 320 },
+            ..Default::default()
+        };
+        let base = super::layout(&[el("Order summary", 30, 120), el("Offer ends in 15:32", 32, 118)]);
+        // A countdown tick changes the digits and the width: still the same screen.
+        assert_eq!(base, super::layout(&[el("Order summary", 30, 120), el("Offer ends in 15:31", 32, 116)]));
+        // A screen sliding (same elements, new positions) is not settled.
+        assert_ne!(base, super::layout(&[el("Order summary", -80, 10), el("Offer ends in 15:32", -78, 8)]));
+    }
+
+    #[test]
+    fn sees_screens_mid_transition() {
+        use crate::device::{Element, Rect};
+        let el = |x1: i32, x2: i32| Element { bounds: Rect { x1, y1: 300, x2, y2: 320 }, ..Default::default() };
+        assert!(!super::off_side_edge(&[el(0, 390), el(16, 120)], 390), "a screen at rest");
+        assert!(super::off_side_edge(&[el(-130, 260)], 390), "the old screen at its parallax offset");
+        assert!(super::off_side_edge(&[el(200, 590)], 390), "the new screen sliding in");
+        assert!(!super::off_side_edge(&[el(-500, -110)], 390), "fully off screen");
     }
 }

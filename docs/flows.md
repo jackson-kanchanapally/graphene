@@ -26,7 +26,8 @@ Anywhere a step targets an element:
 | install | `- install: app/build/app.apk` |
 | tap | `- tap: "Sign in"` |
 | long_press | `- long_press: { id: message }` |
-| input / type | `- type: "hello"` (focused field) · `- input: { into: "Email", text: "a@b.c", clear: true, enter: false }` |
+| input / type | `- type: "hello"` (focused field) · `- input: { into: "Email", text: "a@b.c", clear: true, enter: false }` · `secret: true` masks the text |
+| keypad | `- keypad: "${APP_PIN}"` taps each key on an on-screen keypad (PIN pads, calculators) |
 | swipe | `- swipe: up` (finger direction) · `- swipe: { from: "50%,80%", to: "50%,20%", duration: 300 }` |
 | scroll | `- scroll: down` (content direction) |
 | scroll_to | `- scroll_to: "Privacy policy"` · `{ target: …, direction: down, max: 10 }` |
@@ -41,6 +42,14 @@ Anywhere a step targets an element:
 | screenshot | `- screenshot: "cart with 2 items"` |
 | open_link | `- open_link: "myapp://orders/42"` |
 | note | `- note: "Starting guest checkout"` |
+
+### PINs, passwords and other secrets
+
+Keep them out of flow files: reference a variable, e.g. `keypad: "${APP_PIN}"` or `input: { into: Password, text: "${APP_PASSWORD}" }`. graphine looks for `${NAME}` in the flow's `env:`, then its own environment, then (macOS) the Keychain item with service `graphine` and account `NAME`. The Keychain is the easiest place for a PIN: store it once with `security add-generic-password -U -s graphine -a APP_PIN -w` (it prompts for the value), and it works even in an AI harness that started graphine before you set anything. Typed text whose variable name contains PIN, PASS, SECRET, OTP, TOKEN, KEY or CVV is masked as `••••••` in step names, findings, fix prompts and reports, and so is every `keypad` step. Add `secret: true` to mask any other input.
+
+### Screens hidden from accessibility
+
+Some UI is not in the accessibility tree: secure PIN pads, games, canvases, some cross-platform views. When a text selector finds nothing there, graphine looks for the text in a screenshot with macOS text recognition (Vision) before waiting it out. On phone-style keypads, digits it cannot read are placed from the keypad grid, but only when the digits it did read sit on the standard 1-2-3 layout; shuffled keypads are never guessed. The first recognition on a machine loads the model (~30-50 s, done in the background when a session starts); after that a read takes ~0.2 s. `GRAPHINE_OCR=0` turns it off.
 
 On failure the remaining steps are skipped (marked `skipped`), unless `continue_on_failure: true`.
 

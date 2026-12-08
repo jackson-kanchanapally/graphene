@@ -21,6 +21,7 @@ To try changes against a real app, start an emulator or simulator and run `graph
 |---|---|
 | CLI | `src/main.rs` |
 | Device drivers (`Device` trait) | `src/device/` |
+| Device helpers | `src/device/android-helper/` (rebuild `graphine-hierarchy.jar` with its `build.sh` after changing the Java), `src/device/idb_server.py`, `src/device/ocr.swift` |
 | Step execution, evidence, triage | `src/session.rs` |
 | Flow format | `src/flow.rs` |
 | Plain-English compiler | `src/scenario.rs` |

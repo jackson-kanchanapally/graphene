@@ -53,7 +53,12 @@ pub enum Action {
         text: String,
         clear: bool,
         enter: bool,
+        /// Masked in step names, reports and logs (passwords, OTPs).
+        secret: bool,
     },
+    /// Tap each character on an on-screen keypad (PIN pads, calculators), found through accessibility or,
+    /// when the keypad hides its keys from it, text recognition. Always masked: it is usually a PIN.
+    Keypad(String),
     /// Finger direction: `Up` scrolls content down.
     Swipe(Dir),
     SwipePoints {
@@ -92,6 +97,9 @@ pub enum Action {
     Note(String),
 }
 
+/// What secret text is shown as.
+pub const MASK: &str = "••••••";
+
 impl Action {
     pub fn describe(&self) -> String {
         match self {
@@ -106,13 +114,20 @@ impl Action {
             Action::Install(p) => format!("Install {p}"),
             Action::Tap(s) => format!("Tap {}", s.describe()),
             Action::LongPress(s) => format!("Long-press {}", s.describe()),
-            Action::Input { target, text, .. } => {
-                let shown = if text.len() > 40 { format!("{}…", &text[..40]) } else { text.clone() };
+            Action::Input { target, text, secret, .. } => {
+                let shown = if *secret {
+                    MASK.to_string()
+                } else if text.chars().count() > 40 {
+                    format!("{}…", text.chars().take(40).collect::<String>())
+                } else {
+                    text.clone()
+                };
                 match target {
                     Some(t) => format!("Type \"{shown}\" into {}", t.describe()),
                     None => format!("Type \"{shown}\""),
                 }
             }
+            Action::Keypad(keys) => format!("Enter {} keys on the keypad", keys.chars().count()),
             Action::Swipe(d) => format!("Swipe {d:?}").to_lowercase().replacen("swipe", "Swipe", 1),
             Action::SwipePoints { from, to, .. } => format!("Swipe {} → {}", from.describe(), to.describe()),
             Action::ScrollTo { target, .. } => format!("Scroll to {}", target.describe()),
@@ -236,7 +251,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
         "tap" | "click" | "press_on" => Action::Tap(target_of(&val)?),
         "long_press" | "longpress" => Action::LongPress(target_of(&val)?),
         "input" | "type" | "enter_text" | "fill" => match &val {
-            Value::String(s) => Action::Input { target: None, text: s.clone(), clear: false, enter: false },
+            Value::String(s) => Action::Input { target: None, text: s.clone(), clear: false, enter: false, secret: false },
             _ => {
                 let text = get_str(&val, "text").or_else(|| get_str(&val, "value")).context("input needs `text`")?;
                 let target =
@@ -244,11 +259,17 @@ pub fn parse_step(step: &Value) -> Result<Action> {
                 Action::Input {
                     clear: get_bool(&val, "clear").unwrap_or(target.is_some()),
                     enter: get_bool(&val, "enter").unwrap_or(false),
+                    secret: get_bool(&val, "secret").unwrap_or(false),
                     target,
                     text,
                 }
             }
         },
+        "keypad" | "pin" | "enter_pin" | "tap_keys" => Action::Keypad(match &val {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => get_str(&val, "keys").or_else(|| get_str(&val, "text")).context("keypad needs the keys, e.g. `keypad: \"${APP_PIN}\"`")?,
+        }),
         "swipe" => match &val {
             Value::String(s) => Action::Swipe(Dir::parse(s)?),
             _ => {
@@ -334,7 +355,12 @@ pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
     }
     let mut actions = vec![];
     for (i, s) in steps.iter().enumerate() {
-        actions.push(parse_step(&expand(s, &vars)).with_context(|| format!("step {}", i + 1))?);
+        let mut action = parse_step(&expand(s, &vars)).with_context(|| format!("step {}", i + 1))?;
+        // Typing a variable named like a secret (`${APP_PASSWORD}`, `${OTP}`) is masked automatically.
+        if let Action::Input { secret, .. } = &mut action {
+            *secret |= serde_yaml::to_string(s).is_ok_and(|raw| crate::util::mentions_secret_var(&raw));
+        }
+        actions.push(action);
     }
     let fallback_name = source.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "inline flow".into());
     Ok(Flow {
@@ -375,6 +401,23 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_are_masked() {
+        // SAFETY: test-only variable, not read by other tests.
+        unsafe { std::env::set_var("GRAPHINE_TEST_APP_PIN", "246810") };
+        let f = parse_flow(
+            "steps:\n  - keypad: \"${GRAPHINE_TEST_APP_PIN}\"\n  - input: { into: Password, text: \"${GRAPHINE_TEST_PASSWORD}\" }\n  - input: { into: Name, text: Sam }\n",
+            None,
+        )
+        .unwrap();
+        assert!(matches!(&f.steps[0], Action::Keypad(k) if k == "246810"));
+        let names: Vec<String> = f.steps.iter().map(Action::describe).collect();
+        assert_eq!(names[0], "Enter 6 keys on the keypad");
+        assert!(names[1].contains(MASK) && !names[1].contains("${"), "{}", names[1]);
+        assert_eq!(names[2], "Type \"Sam\" into \"Name\"");
+        assert!(names.iter().all(|n| !n.contains("246810")));
+    }
 
     #[test]
     fn parses_flow() {
