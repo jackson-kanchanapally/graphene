@@ -26,6 +26,7 @@ $ graphine test "open the app, enter 'qa@example.com' into Email, tap Login and 
 | | |
 |---|---|
 | **Three ways to test** | Plain-English scenarios · YAML flows (test cases) · autonomous exploration (no test cases) |
+| **Record once, replay forever** | Every session an AI (or a plain-English scenario) drives is saved as a flow in `graphine/flows/`. Replays need no AI, run the same steps every time, and heal themselves when a button is renamed or moved |
 | **Android + iOS** | Android through `adb` (emulators and devices). iOS simulators through `simctl` plus [`idb`](https://fbidb.io) for UI, physical iPhones through `idb` |
 | **Finds** | Crashes and ANRs (with stack traces), failed assertions, API failures (5xx, 4xx, timeouts, invalid JSON, slow calls), UI problems (`null`/placeholder text, visible errors, overlapping or cut-off elements, blank screens), accessibility gaps (unlabelled controls, small touch targets) |
 | **Triage** | Each issue is labelled `client` or `backend`. A UI symptom caused by a failing call is linked to that call |

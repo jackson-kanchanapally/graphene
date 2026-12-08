@@ -89,12 +89,18 @@ impl Selector {
     }
 }
 
+/// Lowercase with every run of whitespace (newlines from wrapped labels included) as one space.
+pub fn fold_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 fn eq_ci(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
+    fold_ws(a) == fold_ws(b)
 }
 
 fn contains_ci(hay: &str, needle: &str) -> bool {
-    !needle.is_empty() && hay.to_lowercase().contains(&needle.to_lowercase())
+    let needle = fold_ws(needle);
+    !needle.is_empty() && fold_ws(hay).contains(&needle)
 }
 
 fn norm(s: &str) -> String {
@@ -242,6 +248,17 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn wrapped_labels_match_their_one_line_text() {
+        let els = vec![el("Sign\nup", "", true), el("Add to\n cart", "", true)];
+        let s = (1080, 2400);
+        assert_eq!(find(&els, &Selector::any("Add to cart"), s).unwrap().text, "Add to\n cart");
+        let exact = Selector { text: Some("add to CART".into()), ..Default::default() };
+        assert!(find(&els, &exact, s).is_some());
+        let part = Selector { contains: Some("to car".into()), ..Default::default() };
+        assert!(find(&els, &part, s).is_some());
     }
 
     #[test]

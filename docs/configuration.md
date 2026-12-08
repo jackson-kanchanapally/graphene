@@ -39,6 +39,9 @@ graphine looks for `graphine.yaml`, `graphine.yml` or `.graphine.yaml` in the cu
 | `checks.error_patterns` | common phrases | Regexes for visible error messages |
 | `checks.placeholder_patterns` | null, undefined, NaN… | Unbound-data markers |
 | `checks.overlap` / `offscreen` / `blank_screen` | true | |
+| `flows.dir` | `graphine/flows` | Where recorded flows are saved |
+| `flows.record` | true | Save AI-driven and plain-English sessions as replayable flows |
+| `flows.heal` | true | Heal replayed steps whose element changed, and update the flow file |
 | `explore.max_actions` | 60 | |
 | `explore.max_depth` | 6 | |
 | `explore.max_minutes` | 10 | |

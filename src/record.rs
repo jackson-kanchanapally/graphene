@@ -1,0 +1,494 @@
+//! Record sessions as replayable flows, and heal flow steps whose element changed.
+//!
+//! When an AI (or a plain-English scenario) drives the app, every step is written as a flow step with a stable
+//! selector for the element it touched, so the next run is one deterministic `graphine run` with no AI. When a
+//! replayed step's element cannot be found (a label or id changed), graphine looks for it by the step's other
+//! attributes or a close text match, uses it, and rewrites that one step in the flow file.
+
+use serde_yaml::{Mapping, Value};
+
+use crate::device::Element;
+use crate::flow::{Action, Dir};
+use crate::ui::{self, Selector};
+
+/// What typed secrets without a variable are recorded as. Their values are never written to a file.
+pub const SECRET_PLACEHOLDER: &str = "${APP_SECRET}";
+/// What keypad entries without a variable are recorded as.
+pub const PIN_PLACEHOLDER: &str = "${APP_PIN}";
+
+fn s(v: &str) -> Value {
+    Value::String(v.to_string())
+}
+
+fn map(pairs: Vec<(&str, Value)>) -> Value {
+    let mut m = Mapping::new();
+    for (k, v) in pairs {
+        m.insert(s(k), v);
+    }
+    Value::Mapping(m)
+}
+
+/// A selector that finds `el` again on a later run: its id and text together when it has both (a fingerprint
+/// that healing can relax), the plain text when that is enough, a relative point for unlabelled elements.
+pub fn stable_selector(el: &Element, els: &[Element], screen: (i32, i32)) -> Selector {
+    let same = |e: &Element| e.bounds == el.bounds;
+    let id = el.short_id().to_string();
+    // Text with digits changes between runs (amounts, counts, dates): leave it out when there is an id.
+    // Wrapped labels ("Add to\ncart") are saved on one line; matching ignores how whitespace is laid out.
+    let one_line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = one_line(&el.text);
+    let stable_text = !text.is_empty() && !text.chars().any(|c| c.is_ascii_digit());
+    if !text.is_empty() && !id.is_empty() || (text.is_empty() && el.desc.trim().is_empty() && !id.is_empty()) {
+        let mut sel = Selector { id: Some(id), ..Default::default() };
+        if stable_text {
+            sel.text = Some(text.clone());
+        }
+        return with_index(sel, el, els, screen);
+    }
+    for label in [&text, &one_line(&el.desc)] {
+        if label.is_empty() {
+            continue;
+        }
+        let plain = Selector::any(label);
+        if ui::find(els, &plain, screen).is_some_and(same) {
+            return plain;
+        }
+        let exact = if *label == text {
+            Selector { text: Some(label.clone()), ..Default::default() }
+        } else {
+            Selector { desc: Some(label.clone()), ..Default::default() }
+        };
+        return with_index(exact, el, els, screen);
+    }
+    let (x, y) = el.bounds.center();
+    let pct = |v: i32, total: i32| format!("{:.0}%", v as f32 * 100.0 / total.max(1) as f32);
+    Selector { point: Some(format!("{},{}", pct(x, screen.0), pct(y, screen.1))), ..Default::default() }
+}
+
+fn with_index(mut sel: Selector, el: &Element, els: &[Element], screen: (i32, i32)) -> Selector {
+    let all = ui::find_all(els, &sel, screen);
+    if all.len() > 1 {
+        sel.index = all.iter().position(|e| e.bounds == el.bounds);
+    }
+    sel
+}
+
+pub fn selector_value(sel: &Selector) -> Value {
+    if let Some(a) = &sel.any {
+        return s(a);
+    }
+    let mut pairs = vec![];
+    for (k, v) in [
+        ("text", &sel.text),
+        ("id", &sel.id),
+        ("desc", &sel.desc),
+        ("class", &sel.class),
+        ("contains", &sel.contains),
+        ("point", &sel.point),
+    ] {
+        if let Some(v) = v {
+            pairs.push((k, s(v)));
+        }
+    }
+    if let Some(i) = sel.index {
+        pairs.push(("index", Value::Number(i.into())));
+    }
+    map(pairs)
+}
+
+fn ms(v: u64) -> Value {
+    s(&format!("{v}ms"))
+}
+
+/// A flow step for an action. `raw_text` is the text as the user gave it (`${APP_PIN}`), recorded instead of the
+/// expanded value. Returns `None` for steps not worth replaying (waits, notes).
+pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
+    let with_target = |key: &str, target: &Selector, timeout: &Option<u64>| match timeout {
+        Some(t) => map(vec![(key, map(vec![("target", selector_value(target)), ("timeout", ms(*t))]))]),
+        None => map(vec![(key, selector_value(target))]),
+    };
+    Some(match a {
+        Action::Launch { clear_state: false } => s("launch"),
+        Action::Launch { clear_state: true } => map(vec![("launch", map(vec![("clear_state", Value::Bool(true))]))]),
+        Action::Stop => s("stop"),
+        Action::Install(p) => map(vec![("install", s(p))]),
+        Action::Tap(t) => map(vec![("tap", selector_value(t))]),
+        Action::LongPress(t) => map(vec![("long_press", selector_value(t))]),
+        Action::Input { target, text, clear, enter, secret } => {
+            let text = match raw_text {
+                Some(raw) if raw.contains("${") => raw.to_string(),
+                _ if *secret => SECRET_PLACEHOLDER.to_string(),
+                _ => text.clone(),
+            };
+            let mut pairs = vec![];
+            if let Some(t) = target {
+                pairs.push(("into", selector_value(t)));
+            }
+            pairs.push(("text", s(&text)));
+            if *clear != target.is_some() {
+                pairs.push(("clear", Value::Bool(*clear)));
+            }
+            if *enter {
+                pairs.push(("enter", Value::Bool(true)));
+            }
+            if *secret && !crate::util::mentions_secret_var(&text) {
+                pairs.push(("secret", Value::Bool(true)));
+            }
+            map(vec![("input", map(pairs))])
+        }
+        Action::Keypad(_) => {
+            let keys = raw_text.filter(|r| r.contains("${")).unwrap_or(PIN_PLACEHOLDER);
+            map(vec![("keypad", s(keys))])
+        }
+        Action::Swipe(d) => map(vec![("swipe", s(dir_name(*d)))]),
+        Action::SwipePoints { from, to, ms: dur } => map(vec![(
+            "swipe",
+            map(vec![
+                ("from", s(from.point.as_deref().unwrap_or("50%,50%"))),
+                ("to", s(to.point.as_deref().unwrap_or("50%,50%"))),
+                ("duration", ms(*dur)),
+            ]),
+        )]),
+        Action::ScrollTo { target, dir, max } => {
+            // Stored as the finger direction; the step names the content direction.
+            let content = match dir {
+                Dir::Up => "down",
+                Dir::Down => "up",
+                d => dir_name(*d),
+            };
+            let mut pairs = vec![("target", selector_value(target)), ("direction", s(content))];
+            if *max != 10 {
+                pairs.push(("max", Value::Number((*max as u64).into())));
+            }
+            map(vec![("scroll_to", map(pairs))])
+        }
+        Action::Press(k) => match k {
+            crate::device::Key::Back => s("back"),
+            crate::device::Key::Home => s("home"),
+            crate::device::Key::Enter => s("enter"),
+            crate::device::Key::Delete => map(vec![("press", s("delete"))]),
+        },
+        Action::Wait(_) | Action::Note(_) => return None,
+        Action::WaitFor { target, timeout } => with_target("wait_for", target, timeout),
+        Action::AssertVisible { target, timeout } => with_target("assert_visible", target, timeout),
+        Action::AssertNotVisible { target, timeout } => with_target("assert_not_visible", target, timeout),
+        Action::Screenshot(None) => s("screenshot"),
+        Action::Screenshot(Some(n)) => map(vec![("screenshot", s(n))]),
+        Action::OpenLink(u) => map(vec![("open_link", s(u))]),
+        Action::ExpectApi { url_contains, method, status, timeout } => {
+            let mut pairs = vec![("url_contains", s(url_contains))];
+            if let Some(m) = method {
+                pairs.push(("method", s(m)));
+            }
+            if let Some(st) = status {
+                pairs.push(("status", Value::Number((*st as u64).into())));
+            }
+            if let Some(t) = timeout {
+                pairs.push(("timeout", ms(*t)));
+            }
+            map(vec![("expect_api", map(pairs))])
+        }
+        Action::CheckUi => s("check_ui"),
+    })
+}
+
+fn dir_name(d: Dir) -> &'static str {
+    match d {
+        Dir::Up => "up",
+        Dir::Down => "down",
+        Dir::Left => "left",
+        Dir::Right => "right",
+    }
+}
+
+/// One YAML value on one line (flow style), strings always double-quoted.
+pub fn inline(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(t) => serde_json::to_string(t).unwrap_or_else(|_| format!("\"{t}\"")),
+        Value::Sequence(seq) => format!("[{}]", seq.iter().map(inline).collect::<Vec<_>>().join(", ")),
+        Value::Mapping(m) => {
+            let parts: Vec<String> = m.iter().map(|(k, v)| format!("{}: {}", k.as_str().unwrap_or("?"), inline(v))).collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Value::Tagged(t) => inline(&t.value),
+    }
+}
+
+/// A step as it is written in a flow file, after `- `: `tap: "Sign in"`, `back`.
+pub fn step_line(step: &Value) -> String {
+    match step {
+        Value::String(k) => k.clone(),
+        Value::Mapping(m) if m.len() == 1 => {
+            let (k, v) = m.iter().next().unwrap();
+            format!("{}: {}", k.as_str().unwrap_or("?"), inline(v))
+        }
+        o => inline(o),
+    }
+}
+
+/// A whole flow file from recorded steps.
+pub fn flow_file(name: &str, feature: Option<&str>, header: &str, steps: &[Value]) -> String {
+    let q = |t: &str| serde_json::to_string(t).unwrap_or_default();
+    let mut out = String::new();
+    for line in header.lines() {
+        out.push_str(&format!("# {line}\n"));
+    }
+    out.push_str(&format!("name: {}\n", q(name)));
+    if let Some(f) = feature {
+        out.push_str(&format!("feature: {}\n", q(f)));
+    }
+    out.push_str("steps:\n");
+    for st in steps {
+        out.push_str(&format!("  - {}\n", step_line(st)));
+    }
+    out
+}
+
+/// The element a step meant, when its selector no longer matches: the selector's attributes one at a time
+/// (an id that stayed while the text changed, or the other way round), then a close text match. Only a single,
+/// clear candidate counts.
+pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<Element> {
+    let parts: Vec<Selector> = [
+        sel.id.as_ref().map(|v| Selector { id: Some(v.clone()), ..Default::default() }),
+        sel.text.as_ref().map(|v| Selector { text: Some(v.clone()), ..Default::default() }),
+        sel.desc.as_ref().map(|v| Selector { desc: Some(v.clone()), ..Default::default() }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.len() >= 2 {
+        for p in &parts {
+            if let [one] = ui::find_all(els, p, screen).as_slice() {
+                return Some((*one).clone());
+            }
+        }
+    }
+    let want = sel.any.as_ref().or(sel.text.as_ref()).or(sel.desc.as_ref()).or(sel.contains.as_ref())?;
+    let want = norm(want);
+    if want.chars().count() < 3 {
+        return None;
+    }
+    let mut scored: Vec<(f32, &Element)> = ui::interesting(els, screen)
+        .into_iter()
+        .filter(|e| e.clickable || e.editable)
+        .map(|e| (similarity(&want, &norm(&e.label())), e))
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    match scored.as_slice() {
+        [(best, e), rest @ ..] if *best >= 0.7 && rest.first().is_none_or(|(second, _)| best - second >= 0.15) => Some((*e).clone()),
+        _ => None,
+    }
+}
+
+use ui::fold_ws as norm;
+
+/// 1 for equal strings, 0 for nothing in common: edit distance relative to the longer one, or shared words.
+fn similarity(a: &str, b: &str) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    for (i, ca) in ac.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in bc.iter().enumerate() {
+            cur.push((prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    let edit = 1.0 - prev[bc.len()] as f32 / ac.len().max(bc.len()) as f32;
+    let wa: std::collections::HashSet<&str> = a.split(' ').collect();
+    let wb: std::collections::HashSet<&str> = b.split(' ').collect();
+    let words = wa.intersection(&wb).count() as f32 / wa.union(&wb).count() as f32;
+    edit.max(words)
+}
+
+/// Replace step `index` (0-based) of a flow file with `new_step`, keeping everything else (comments,
+/// formatting, `${VAR}`s) as it is, and note the old step in a comment. `None` when the file's layout is not
+/// one this can edit safely.
+pub fn rewrite_step(text: &str, index: usize, new_step: &Value, note: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent_of = |l: &str| l.len() - l.trim_start().len();
+    let is_item = |l: &str| l.trim_start().starts_with("- ") || l.trim() == "-";
+    // Where the steps list starts: after a top-level `steps:`, or the file itself is a list.
+    let first = match lines.iter().position(|l| l.trim_end() == "steps:" && indent_of(l) == 0) {
+        Some(i) => i + 1,
+        None if lines.iter().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).is_some_and(|l| is_item(l)) => 0,
+        None => return None,
+    };
+    let item_indent = indent_of(lines[first..].iter().find(|l| is_item(l))?);
+    let mut starts = vec![];
+    let mut end = lines.len();
+    for (i, l) in lines.iter().enumerate().skip(first) {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let ind = indent_of(l);
+        if ind == item_indent && is_item(l) {
+            starts.push(i);
+        } else if ind < item_indent || (ind == item_indent && !is_item(l)) {
+            end = i;
+            break;
+        }
+    }
+    let start = *starts.get(index)?;
+    let mut stop = starts.get(index + 1).copied().unwrap_or(end);
+    // Keep blank lines and comments that come before the next step.
+    while stop > start + 1 && {
+        let t = lines[stop - 1].trim();
+        t.is_empty() || t.starts_with('#')
+    } {
+        stop -= 1;
+    }
+    let pad = " ".repeat(item_indent);
+    let mut out: Vec<String> = lines[..start].iter().map(|l| l.to_string()).collect();
+    for n in note.lines() {
+        out.push(format!("{pad}# {n}"));
+    }
+    out.push(format!("{pad}- {}", step_line(new_step)));
+    out.extend(lines[stop..].iter().map(|l| l.to_string()));
+    let mut new_text = out.join("\n");
+    if text.ends_with('\n') {
+        new_text.push('\n');
+    }
+    // Only keep the edit if the file still parses to the same number of steps.
+    let before = crate::flow::parse_flow(text, None).ok()?.steps.len();
+    let after = crate::flow::parse_flow(&new_text, None).ok()?.steps.len();
+    (before == after).then_some(new_text)
+}
+
+/// The step at `index` of a flow file, unexpanded (with its `${VAR}`s), with its element selector replaced.
+pub fn retarget_step(text: &str, index: usize, sel: &Selector) -> Option<Value> {
+    let doc: Value = serde_yaml::from_str(text).ok()?;
+    let steps = match &doc {
+        Value::Sequence(s) => s.clone(),
+        _ => doc.get("steps")?.as_sequence()?.clone(),
+    };
+    let mut step = steps.get(index)?.clone();
+    let Value::Mapping(m) = &mut step else { return None };
+    let (key, val) = m.iter_mut().next()?;
+    let key = key.as_str()?.to_ascii_lowercase();
+    let new_sel = selector_value(sel);
+    match val {
+        Value::Mapping(inner) if ["input", "type", "enter_text", "fill"].contains(&key.as_str()) => {
+            let k = ["into", "target", "field", "element"].iter().find(|k| inner.contains_key(s(k))).copied().unwrap_or("into");
+            inner.insert(s(k), new_sel);
+        }
+        Value::Mapping(inner) if ["target", "element", "on"].iter().any(|k| inner.contains_key(s(k))) => {
+            let k = ["target", "element", "on"].into_iter().find(|k| inner.contains_key(s(k)))?;
+            inner.insert(s(k), new_sel);
+        }
+        v => *v = new_sel,
+    }
+    Some(step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Rect;
+
+    fn el(text: &str, id: &str, x: i32, y: i32) -> Element {
+        Element {
+            text: text.into(),
+            id: id.into(),
+            class: "Button".into(),
+            bounds: Rect { x1: x, y1: y, x2: x + 100, y2: y + 40 },
+            clickable: true,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    const SCREEN: (i32, i32) = (400, 800);
+
+    #[test]
+    fn recorded_steps_replay_as_the_same_actions() {
+        let actions = vec![
+            Action::Launch { clear_state: true },
+            Action::Tap(Selector { id: Some("login".into()), text: Some("Log in".into()), ..Default::default() }),
+            Action::Input { target: Some(Selector::any("Email")), text: "qa@example.com".into(), clear: true, enter: true, secret: false },
+            Action::ScrollTo { target: Selector::any("Terms"), dir: Dir::Up, max: 5 },
+            Action::Swipe(Dir::Left),
+            Action::Press(crate::device::Key::Back),
+            Action::AssertVisible { target: Selector::any("Welcome"), timeout: Some(5000) },
+            Action::AssertNotVisible { target: Selector { contains: Some("Error".into()), ..Default::default() }, timeout: None },
+            Action::Screenshot(Some("home".into())),
+            Action::ExpectApi { url_contains: "/login".into(), method: Some("POST".into()), status: Some(200), timeout: None },
+            Action::CheckUi,
+        ];
+        let steps: Vec<Value> = actions.iter().filter_map(|a| step_value(a, None)).collect();
+        let text = flow_file("Login", Some("Auth"), "recorded", &steps);
+        let f = crate::flow::parse_flow(&text, None).unwrap();
+        assert_eq!(f.feature.as_deref(), Some("Auth"));
+        let back: Vec<String> = f.steps.iter().map(|a| format!("{a:?}")).collect();
+        let orig: Vec<String> = actions.iter().map(|a| format!("{a:?}")).collect();
+        assert_eq!(back, orig, "\n{text}");
+    }
+
+    #[test]
+    fn secrets_are_recorded_as_variables() {
+        let pin = step_value(&Action::Keypad("246810".into()), Some("${APP_PIN}")).unwrap();
+        assert_eq!(step_line(&pin), "keypad: \"${APP_PIN}\"");
+        let pin = step_value(&Action::Keypad("246810".into()), None).unwrap();
+        assert!(!step_line(&pin).contains("246810"));
+        let pw = Action::Input { target: Some(Selector::any("Password")), text: "hunter2".into(), clear: true, enter: false, secret: true };
+        let line = step_line(&step_value(&pw, None).unwrap());
+        assert!(!line.contains("hunter2") && line.contains(SECRET_PLACEHOLDER), "{line}");
+        let line = step_line(&step_value(&pw, Some("${APP_PASSWORD}")).unwrap());
+        assert!(line.contains("${APP_PASSWORD}") && !line.contains("hunter2"), "{line}");
+    }
+
+    #[test]
+    fn stable_selectors() {
+        let els = vec![el("Log in", "com.x:id/login", 10, 10), el("Pay 300", "pay", 10, 100), el("Help", "", 10, 200), el("", "", 10, 300)];
+        let s = stable_selector(&els[0], &els, SCREEN);
+        assert_eq!((s.id.as_deref(), s.text.as_deref()), (Some("login"), Some("Log in")));
+        let s = stable_selector(&els[1], &els, SCREEN);
+        assert_eq!((s.id.as_deref(), s.text.as_deref()), (Some("pay"), None), "amounts change between runs");
+        assert_eq!(stable_selector(&els[2], &els, SCREEN).any.as_deref(), Some("Help"));
+        assert_eq!(stable_selector(&els[3], &els, SCREEN).point.as_deref(), Some("15%,40%"));
+        let twins = vec![el("Add", "", 10, 10), el("Add", "", 10, 100)];
+        let s = stable_selector(&twins[1], &twins, SCREEN);
+        assert_eq!((s.text.as_deref(), s.index), (Some("Add"), Some(1)));
+    }
+
+    #[test]
+    fn heals_renamed_and_re_identified_elements() {
+        let els = vec![el("Sign in", "login", 10, 10), el("Create account", "signup", 10, 100)];
+        // The text changed but the id stayed.
+        let sel = Selector { id: Some("login".into()), text: Some("Log in".into()), ..Default::default() };
+        assert_eq!(heal(&els, &sel, SCREEN).unwrap().text, "Sign in");
+        // A close text match.
+        assert_eq!(heal(&els, &Selector::any("Create an account"), SCREEN).unwrap().id, "signup");
+        // Nothing close: no guess.
+        assert!(heal(&els, &Selector::any("Checkout"), SCREEN).is_none());
+        // Two equally close candidates: no guess.
+        let twins = vec![el("Pay now", "", 10, 10), el("Pay later", "", 10, 100)];
+        assert!(heal(&twins, &Selector::any("Pay soon"), SCREEN).is_none());
+    }
+
+    #[test]
+    fn rewrites_one_step_and_keeps_the_rest() {
+        let text = "# Login test\nname: Login\nenv: { EMAIL: qa@example.com }\nsteps:\n  - launch\n  # the button\n  - tap: \"Log in\"\n  - input:\n      into: Email\n      text: \"${EMAIL}\"\n\n  - assert_visible: Welcome\n";
+        let step = retarget_step(text, 2, &Selector { id: Some("email_field".into()), ..Default::default() }).unwrap();
+        assert_eq!(step_line(&step), "input: { into: { id: \"email_field\" }, text: \"${EMAIL}\" }");
+        let out = rewrite_step(text, 2, &step, "healed: was \"Email\"").unwrap();
+        assert!(out.contains("  # healed: was \"Email\"\n  - input: { into: { id: \"email_field\" }, text: \"${EMAIL}\" }\n\n  - assert_visible: Welcome\n"), "{out}");
+        assert!(
+            out.starts_with(
+                "# Login test\nname: Login\nenv: { EMAIL: qa@example.com }\nsteps:\n  - launch\n  # the button\n  - tap: \"Log in\"\n"
+            ),
+            "{out}"
+        );
+        let tap = retarget_step(text, 1, &Selector::any("Sign in")).unwrap();
+        assert_eq!(step_line(&tap), "tap: \"Sign in\"");
+        // A bare list of steps works too.
+        let out = rewrite_step("- launch\n- tap: Go\n", 1, &tap, "x").unwrap();
+        assert_eq!(out, "- launch\n# x\n- tap: \"Sign in\"\n");
+    }
+}

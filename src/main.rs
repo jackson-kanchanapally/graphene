@@ -14,6 +14,7 @@ mod flow;
 mod integrate;
 mod mcp;
 mod network;
+mod record;
 mod report;
 mod runner;
 mod scenario;
@@ -263,6 +264,7 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
             "steps": {"total": data.steps.len(), "failed": data.steps.iter().filter(|s| s.status == session::StepStatus::Failed).count()},
             "flows": flows,
             "findings": findings,
+            "notes": flow_notes(data),
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;
@@ -292,10 +294,28 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
         let owner = if f.owner == findings::Owner::Backend { "BACKEND".to_string() } else { f.owner.as_str().to_string() };
         eprintln!("  {} {:<8} {:<8} {}{}", f.id, f.severity.as_str(), owner, f.title, extra);
     }
+    for n in flow_notes(data) {
+        eprintln!("\n{n}");
+    }
     eprintln!("\nfindings: {}", dir.join("findings.md").display());
     if let Some(p) = pdf {
         eprintln!("pdf:      {}", p.display());
     }
+}
+
+/// Run notes about flows: a recording saved, steps healed.
+fn flow_notes(data: &RunData) -> Vec<String> {
+    data.meta
+        .notes
+        .iter()
+        .filter(|n| {
+            n.starts_with("Saved this session")
+                || n.starts_with("Healed")
+                || n.starts_with("Updated step")
+                || n.contains("recorded-flow.yaml")
+        })
+        .cloned()
+        .collect()
 }
 
 fn real_main(cli: Cli) -> Result<i32> {

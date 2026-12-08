@@ -210,10 +210,25 @@ impl FindingStore {
         if !self.keys.insert(f.key.clone()) {
             return None;
         }
-        f.id = format!("GF-{:03}", self.items.len() + 1);
+        // After the highest id, so ids stay unique when findings were removed.
+        let next = self.items.iter().filter_map(|x| x.id.strip_prefix("GF-")?.parse::<usize>().ok()).max().unwrap_or(0) + 1;
+        f.id = format!("GF-{next:03}");
         let id = f.id.clone();
         self.items.push(f);
         Some(id)
+    }
+
+    /// Remove findings (e.g. a step failure that turned out to be an out-of-date flow), so the same issue can be
+    /// recorded again if it really happens.
+    pub fn remove(&mut self, drop: impl Fn(&Finding) -> bool) {
+        let keys = &mut self.keys;
+        self.items.retain(|f| {
+            let gone = drop(f);
+            if gone {
+                keys.remove(&f.key);
+            }
+            !gone
+        });
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Finding> {
@@ -506,6 +521,17 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removed_findings_free_their_key_and_never_reuse_an_id() {
+        let mk = |t: &str| Finding::new(t, Severity::High, Category::Functional, Owner::Client, "x");
+        let mut st = FindingStore::default();
+        assert_eq!(st.add(mk("Step failed: A")).as_deref(), Some("GF-001"));
+        assert_eq!(st.add(mk("Step failed: B")).as_deref(), Some("GF-002"));
+        st.remove(|f| f.title.ends_with(": A"));
+        assert_eq!(st.add(mk("Step failed: C")).as_deref(), Some("GF-003"), "ids stay unique");
+        assert!(st.add(mk("Step failed: A")).is_some(), "a removed issue can be recorded again");
+    }
+
     use super::*;
 
     #[test]

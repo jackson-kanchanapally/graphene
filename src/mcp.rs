@@ -127,10 +127,11 @@ fn tools() -> Value {
         ),
         tool(
             "graphine_run_flow",
-            "Run YAML flow(s) (test cases) from a file/folder path or inline YAML.",
+            "Run YAML flow(s) (test cases) from a file/folder path or inline YAML. No AI needed: steps whose element changed are healed (found by their other attributes or a close text match) and updated in the file.",
             json!({
                 "path": {"type": "string"},
-                "yaml": {"type": "string", "description": "Inline flow YAML (name, feature, steps)"}
+                "yaml": {"type": "string", "description": "Inline flow YAML (name, feature, steps)"},
+                "from_step": {"type": "integer", "description": "Start at this step (1-based), e.g. to continue after redoing a step by hand"}
             }),
             &[]
         ),
@@ -146,10 +147,11 @@ fn tools() -> Value {
         ),
         tool(
             "graphine_finish",
-            "Finish the session: write findings.md/json, fix prompts and backend logs; optionally build the PDF report.",
+            "Finish the session: write findings.md/json, fix prompts and backend logs; optionally build the PDF report. The steps you drove are saved as a replayable flow (graphine/flows/<feature>.yaml) unless one exists.",
             json!({
                 "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphine.yaml report.pdf)"},
-                "feature": {"type": "string", "description": "Limit the PDF to this feature"}
+                "feature": {"type": "string", "description": "Limit the PDF to this feature"},
+                "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in graphine/flows (default true; never overwrites an existing flow)"}
             }),
             &[]
         ),
@@ -391,11 +393,19 @@ impl Server {
                     }
                     _ => None,
                 };
+                if !raw.is_empty() {
+                    s.record_text = Some(raw.clone());
+                }
                 let out = s.perform_labeled(&action, label);
+                let healed = if out.ok && matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. }) {
+                    s.apply_pending_heal()
+                } else {
+                    None
+                };
                 // A picture only when something went wrong, or when asked for.
                 let shot = args.get("screenshot").and_then(Value::as_bool).unwrap_or(!out.ok || !out.new_findings.is_empty());
                 let mut c = vec![
-                    json!({"type": "text", "text": format!("Step {}: {} → {}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default())}),
+                    json!({"type": "text", "text": format!("Step {}: {} → {}{}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default(), healed.map(|h| format!("\n{h}. Continue the flow with graphine_run_flow and from_step set to the next step.")).unwrap_or_default())}),
                 ];
                 c.extend(self.screen_content(shot)?);
                 Ok(c)
@@ -503,14 +513,17 @@ impl Server {
             }
             "graphine_run_flow" => {
                 let s = self.session()?;
+                let from = args.get("from_step").and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+                let healed_before = s.heals.len();
+                s.pending_heal = None;
                 let mut results = vec![];
                 if let Some(y) = s_arg("yaml") {
                     let f = flow::parse_flow(&y, None)?;
-                    results.push(runner::run_flow(s, &f));
+                    results.push(runner::run_flow_from(s, &f, from));
                 } else {
                     let p = s_arg("path").context("path or yaml required")?;
                     for file in flow::collect_files(&[PathBuf::from(&p)]) {
-                        results.push(runner::run_file(s, &file, false)?);
+                        results.push(runner::run_file_from(s, &file, false, from)?);
                     }
                 }
                 let lines: Vec<String> = results
@@ -526,7 +539,20 @@ impl Server {
                     })
                     .collect();
                 let sum = Self::summary(s);
-                text(format!("{}\n\n{sum}", lines.join("\n")))
+                let mut extra = String::new();
+                for h in &s.heals[healed_before..] {
+                    extra.push_str(&format!("\n↻ {h}"));
+                }
+                if let Some((path, idx, desc, _)) = &s.pending_heal {
+                    extra.push_str(&format!(
+                        "\n\nStep {} of {} ({desc}) could not be found, even by a close match. If the app changed (a renamed or moved control), do that step yourself with graphine_act on the right element: graphine then updates the flow file with it. Then continue with graphine_run_flow {{path: \"{}\", from_step: {}}}. If the control is really missing, it is a bug: leave the flow as it is.",
+                        idx + 1,
+                        path.display(),
+                        path.display(),
+                        idx + 2
+                    ));
+                }
+                text(format!("{}{extra}\n\n{sum}", lines.join("\n")))
             }
             "graphine_explore" => {
                 let s = self.session()?;
@@ -553,6 +579,10 @@ impl Server {
             }
             "graphine_finish" => {
                 let mut s = self.session.take().context("no active session")?;
+                if args.get("save_flow").and_then(Value::as_bool) == Some(false) {
+                    s.record = false;
+                    s.cfg.flows.record = false;
+                }
                 let data = s.finish()?;
                 let mut msg = format!(
                     "Finished: {}\nStatus: {}\nFindings: {}\n  {}/findings.md\n",
@@ -583,6 +613,15 @@ impl Server {
                         None,
                     )?;
                     msg.push_str(&format!("PDF: {}\n", p.display()));
+                }
+                if let Some(f) = &s.saved_flow {
+                    msg.push_str(&format!(
+                        "\nSaved this session as a replayable flow: {}\nNext time run it with graphine_run_flow {{path: \"{}\"}} (no AI needed; graphine heals steps whose element changed).\n",
+                        f.display(),
+                        f.display()
+                    ));
+                } else if let Some(n) = data.meta.notes.iter().find(|n| n.contains("recorded-flow.yaml")) {
+                    msg.push_str(&format!("\n{n}\n"));
                 }
                 text(msg)
             }

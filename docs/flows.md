@@ -53,6 +53,29 @@ Some UI is not in the accessibility tree: secure PIN pads, games, canvases, some
 
 On failure the remaining steps are skipped (marked `skipped`), unless `continue_on_failure: true`.
 
+## Recorded flows
+
+When an AI drives graphine over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes: `graphine/flows/<feature>.yaml` (or the run name). The next run is `graphine run graphine/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
+
+- Each tapped element is saved by a selector that finds it again: its id and text together when it has both, otherwise its text or description, or a relative point for unlabelled icons. Text with digits (amounts, counts, dates) is left out when there is an id.
+- Text typed from a variable is saved as the variable (`${APP_PIN}`), never its value. A secret typed without a variable is saved as `${APP_SECRET}`, and a keypad entry as `${APP_PIN}`. The file's header says which to set.
+- Recordings start with `stop` and `launch`, so a replay begins from a fresh app start (data and logins are kept).
+- An existing flow is never overwritten: the recording is then kept as `recorded-flow.yaml` in the run folder.
+- Exploration and smoke tests are not recorded. Turn recording off with `flows.record: false`, or per session with `graphine_finish {save_flow: false}`.
+
+## Self-healing
+
+When a replayed step's element is not on the screen (a label or id changed), graphine waits up to 2.5 s for it, then looks for it by the step's other attributes (an id that stayed while the text changed, or the other way round) or a close text match ("Accesibility" → "Accessibility"). If there is exactly one clear candidate, it taps that, and rewrites that one step in the flow file, keeping the rest of the file and its comments as they are:
+
+```yaml
+  # healed by graphine on 2026-12-09: was text="Sign in" id=login
+  - tap: { text: "Log in", id: "login" }
+```
+
+Only taps, long presses and typing into a field are healed. Assertions never are: a changed text there may be the bug.
+
+When graphine cannot find a clear candidate and an AI is driving over MCP, `graphine_run_flow` stops there and tells it which step to redo. The AI performs that step with `graphine_act` on the right element, graphine writes that element into the step, and the flow continues with `graphine_run_flow {path, from_step}`. If the control is really gone, it is a bug, and the flow stays as it is. `flows.heal: false` turns healing off.
+
 ## Plain-English scenarios
 
 Files ending in `.md` or `.txt` are scenarios. `# Title`, `Feature: X` and `Scenario: Y` lines set metadata. Every other line, numbered item, sentence, or clause joined by "then", ", and" or "and <verb>" becomes a step. Phrases that compile without AI include:

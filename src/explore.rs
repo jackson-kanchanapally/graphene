@@ -34,7 +34,15 @@ fn key_of(e: &Element) -> String {
     format!("{}|{}|{}|{}", e.short_class(), e.id, e.text.trim(), e.desc.trim())
 }
 
+/// Explore the app. Exploration is not recorded as a flow: its taps are not a test case.
 pub fn explore(s: &mut Session, o: ExploreOptions) -> ExploreResult {
+    let was = std::mem::replace(&mut s.record, false);
+    let r = explore_inner(s, o);
+    s.record = was;
+    r
+}
+
+fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
     s.set_flow(Some("Exploration".into()), s.feature.clone());
     if !s.quiet {
         eprintln!(

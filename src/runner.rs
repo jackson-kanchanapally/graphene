@@ -18,25 +18,38 @@ pub struct FlowResult {
 }
 
 pub fn run_flow(s: &mut Session, f: &Flow) -> FlowResult {
+    run_flow_from(s, f, 0)
+}
+
+/// Run a flow from step `start` (0-based), e.g. to continue after a step was redone by hand.
+pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
     s.set_flow(Some(f.name.clone()), f.feature.clone());
     if !s.quiet {
         eprintln!("▶ {}{}", f.name, f.feature.as_ref().map(|x| format!("  [{x}]")).unwrap_or_default());
     }
     let mut failed: Option<String> = None;
     let mut ran = 0;
-    for (i, a) in f.steps.iter().enumerate() {
+    for (i, a) in f.steps.iter().enumerate().skip(start) {
         if failed.is_some() && !f.continue_on_failure {
             for rest in &f.steps[i..] {
                 s.skip(rest);
             }
             break;
         }
+        s.replaying = Some((f.source.clone(), i));
         let out = s.perform(a);
         ran += 1;
         if !out.ok && failed.is_none() {
             failed = Some(out.action);
+            // An element that is gone and could not be healed: the driving AI can redo the step by hand.
+            let lost = out.error.as_deref().is_some_and(|e| e.contains("not found within"));
+            if let (true, Some(path), Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. }) = (lost, &f.source, a)
+            {
+                s.pending_heal = Some((path.clone(), i, a.describe(), out.index));
+            }
         }
     }
+    s.replaying = None;
     FlowResult { name: f.name.clone(), passed: failed.is_none(), steps: ran, failed_step: failed, mode: "flow".into() }
 }
 
@@ -82,6 +95,11 @@ pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: 
 
 /// Load and run one file: YAML flow or a .md/.txt scenario.
 pub fn run_file(s: &mut Session, path: &Path, force_ai: bool) -> Result<FlowResult> {
+    run_file_from(s, path, force_ai, 0)
+}
+
+/// Like [`run_file`], starting a YAML flow at step `start` (0-based).
+pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<FlowResult> {
     let text = std::fs::read_to_string(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if matches!(ext, "md" | "txt") {
@@ -93,11 +111,12 @@ pub fn run_file(s: &mut Session, path: &Path, force_ai: bool) -> Result<FlowResu
     if f.feature.is_none() {
         f.feature = s.feature.clone();
     }
-    Ok(run_flow(s, &f))
+    Ok(run_flow_from(s, &f, start))
 }
 
 /// Quick health check: launch, settle, screenshot, checks, crash/API triage.
 pub fn smoke(s: &mut Session) -> FlowResult {
+    s.record = false;
     let f = Flow {
         name: "Smoke test".into(),
         feature: s.feature.clone(),

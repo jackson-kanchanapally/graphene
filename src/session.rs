@@ -16,6 +16,7 @@ use crate::evidence::Evidence;
 use crate::findings::{self, Category, Finding, FindingStore, Owner, PromptContext, Severity};
 use crate::flow::{Action, Dir};
 use crate::network::{self, Exchange, NetworkCapture};
+use crate::record;
 use crate::ui::{self, Selector};
 use crate::util;
 
@@ -129,6 +130,25 @@ pub struct Session {
     shot: Option<(Instant, String, Vec<u8>)>,
     /// The step being checked and the element it acted on, for screenshots taken when it gets a finding.
     step_mark: Option<(usize, Rect)>,
+    /// This session's steps as a replayable flow (see record.rs).
+    recorded: Vec<(serde_yaml::Value, bool)>,
+    /// Record steps (off while exploring or smoke testing; steps replayed from a flow file are never recorded).
+    pub record: bool,
+    /// The text of the next step exactly as given (`${APP_PIN}`): recorded instead of its value.
+    pub record_text: Option<String>,
+    /// The flow file (if any) and step being run, for healing.
+    pub replaying: Option<(Option<PathBuf>, usize)>,
+    /// The element the current action found, and a selector that finds it again.
+    last_target: Option<(Element, Selector)>,
+    /// The current action may be healed (taps, long presses, typing into a field).
+    healable: bool,
+    /// A flow step that could not be found or healed: the driving AI redoes it with graphine_act and the step
+    /// is updated from what it did. (file, 0-based flow step, step description, index of the failed run step)
+    pub pending_heal: Option<(PathBuf, usize, String, usize)>,
+    /// Steps healed in this session, for the summary.
+    pub heals: Vec<String>,
+    /// Where this session was saved as a flow.
+    pub saved_flow: Option<PathBuf>,
     checked_screens: HashSet<String>,
     flow_step_start: usize,
     started: Instant,
@@ -227,6 +247,15 @@ impl Session {
             cache: None,
             shot: None,
             step_mark: None,
+            recorded: vec![],
+            record: true,
+            record_text: None,
+            replaying: None,
+            last_target: None,
+            healable: false,
+            pending_heal: None,
+            heals: vec![],
+            saved_flow: None,
             checked_screens: HashSet::new(),
             flow_step_start: 0,
             started: Instant::now(),
@@ -328,21 +357,39 @@ impl Session {
         if let Some(n) = sel.element {
             let el =
                 self.listing.get(n).cloned().with_context(|| format!("no element #{n} in the last screen listing (call screen first)"))?;
+            let listing = self.listing.clone();
+            self.last_target = Some((el.clone(), record::stable_selector(&el, &listing, screen)));
             return Ok((Some(el.clone()), el.bounds.center()));
         }
         if let Some(p) = sel.resolve_point(screen) {
             return Ok((None, p));
         }
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(timeout_ms);
         let mut read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some();
+        // A replayed step whose element is gone: after a short wait, try healing before waiting it out.
+        let mut may_heal = self.healable && self.replaying.is_some() && self.cfg.flows.heal;
         loop {
             let els = self.hierarchy()?;
             if let Some(e) = ui::find(&els, sel, screen) {
+                self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
                 return Ok((Some(e.clone()), e.bounds.center()));
             }
             // Not in the accessibility tree: look for the text in a screenshot, once, before waiting it out.
             if std::mem::take(&mut read_text) {
-                if let Some(e) = self.recognized_elements().ok().and_then(|r| ui::find(&r, sel, screen).cloned()) {
+                if let Ok(r) = self.recognized_elements() {
+                    if let Some(e) = ui::find(&r, sel, screen) {
+                        self.last_target = Some((e.clone(), record::stable_selector(e, &r, screen)));
+                        return Ok((Some(e.clone()), e.bounds.center()));
+                    }
+                }
+            }
+            if may_heal && started.elapsed() >= Duration::from_millis(timeout_ms.min(2500)) {
+                may_heal = false;
+                if let Some(e) = record::heal(&els, sel, screen) {
+                    let new_sel = record::stable_selector(&e, &els, screen);
+                    self.note_heal(sel, &new_sel, "graphine");
+                    self.last_target = Some((e.clone(), new_sel));
                     return Ok((Some(e.clone()), e.bounds.center()));
                 }
             }
@@ -353,6 +400,142 @@ impl Session {
             }
             self.invalidate();
             std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
+        }
+    }
+
+    /// A replayed step now finds its element with `new`: say so, and update the step in its flow file.
+    fn note_heal(&mut self, old: &Selector, new: &Selector, by: &str) {
+        let Some((file, idx)) = self.replaying.clone() else { return };
+        let mut msg = format!("Healed step {} ({} → {})", idx + 1, old.describe(), new.describe());
+        if let Some(path) = file {
+            match self.rewrite_flow_step(
+                &path,
+                idx,
+                new,
+                &format!("healed by {by} on {}: was {}", &util::now_rfc3339()[..10], old.describe()),
+            ) {
+                Ok(()) => msg.push_str(&format!(" and updated {}", path.display())),
+                Err(e) => msg.push_str(&format!("; could not update {}: {e:#}", path.display())),
+            }
+        }
+        self.log(&format!("       ↻ {msg}"));
+        self.meta.notes.push(msg.clone());
+        self.heals.push(msg);
+    }
+
+    fn rewrite_flow_step(&self, path: &Path, idx: usize, sel: &Selector, note: &str) -> Result<()> {
+        let text = std::fs::read_to_string(path)?;
+        let step = record::retarget_step(&text, idx, sel).context("cannot find the step in the file")?;
+        let new_text = record::rewrite_step(&text, idx, &step, note).context("the file's layout is not one graphine can edit safely")?;
+        std::fs::write(path, new_text)?;
+        Ok(())
+    }
+
+    /// The driving AI redid a step that could not be found (see `pending_heal`): update the flow file with the
+    /// element it used. Returns what was updated.
+    pub fn apply_pending_heal(&mut self) -> Option<String> {
+        let (path, idx, desc, failed_step) = self.pending_heal.clone()?;
+        let (_, sel) = self.last_target.clone()?;
+        self.pending_heal = None;
+        // The step failed because the flow was out of date, not the app: drop that failure.
+        self.findings.remove(|f| f.category == Category::Functional && f.step == Some(failed_step) && f.title.starts_with("Step failed"));
+        if let Some(rec) = self.steps.get_mut(failed_step.wrapping_sub(1)) {
+            rec.status = StepStatus::Skipped;
+            rec.error = Some(format!("{} (the flow was out of date; redone and updated)", rec.error.clone().unwrap_or_default()));
+            rec.findings.clear();
+        }
+        let note = format!("updated by the AI on {}: was {desc}", &util::now_rfc3339()[..10]);
+        let msg = match self.rewrite_flow_step(&path, idx, &sel, &note) {
+            Ok(()) => format!("Updated step {} of {} to {}", idx + 1, path.display(), sel.describe()),
+            Err(e) => format!("Could not update step {} of {}: {e:#}", idx + 1, path.display()),
+        };
+        self.meta.notes.push(msg.clone());
+        self.heals.push(msg.clone());
+        Some(msg)
+    }
+
+    /// Add a step to this session's recording, with the element it touched as a stable selector and its text
+    /// as given (variables, not their values).
+    fn record_step(&mut self, action: &Action, ok: bool) {
+        let raw = self.record_text.take();
+        if !self.record || !self.cfg.flows.record || self.replaying.as_ref().is_some_and(|(f, _)| f.is_some()) {
+            return;
+        }
+        // A failed tap changed nothing; a failed check is still a check worth replaying.
+        if !ok && action.mutates() {
+            return;
+        }
+        let stable = self.last_target.as_ref().map(|(_, s)| s.clone());
+        let retarget =
+            |sel: &Selector| if sel.element.is_some() || sel.any.is_some() { stable.clone().unwrap_or(sel.clone()) } else { sel.clone() };
+        let action = match action {
+            Action::Tap(s) => Action::Tap(retarget(s)),
+            Action::LongPress(s) => Action::LongPress(retarget(s)),
+            Action::Input { target: Some(s), text, clear, enter, secret } => {
+                Action::Input { target: Some(retarget(s)), text: text.clone(), clear: *clear, enter: *enter, secret: *secret }
+            }
+            a @ (Action::WaitFor { target, .. } | Action::AssertVisible { target, .. } | Action::AssertNotVisible { target, .. })
+                if target.element.is_some() =>
+            {
+                let t = retarget(target);
+                match a {
+                    Action::WaitFor { timeout, .. } => Action::WaitFor { target: t, timeout: *timeout },
+                    Action::AssertVisible { timeout, .. } => Action::AssertVisible { target: t, timeout: *timeout },
+                    _ => Action::AssertNotVisible { target: t, timeout: None },
+                }
+            }
+            a => a.clone(),
+        };
+        if let Some(step) = record::step_value(&action, raw.as_deref()) {
+            self.recorded.push((step, action.mutates()));
+        }
+    }
+
+    /// Save the recording as a flow file when the session did something worth replaying.
+    fn save_recording(&mut self) {
+        if !self.cfg.flows.record || self.recorded.len() < 2 || !self.recorded.iter().any(|(_, m)| *m) {
+            return;
+        }
+        let name = self.meta.feature.clone().or_else(|| self.feature.clone()).unwrap_or_else(|| self.meta.name.clone());
+        let mut steps: Vec<serde_yaml::Value> = self.recorded.iter().map(|(s, _)| s.clone()).collect();
+        // Replays start from a fresh launch: `launch` alone brings back the app where it was left.
+        if steps.first().and_then(serde_yaml::Value::as_str) == Some("launch") {
+            steps.insert(0, serde_yaml::Value::String("stop".into()));
+        }
+        let dir = self.cfg.resolve(&self.cfg.flows.dir);
+        let path = dir.join(format!("{}.yaml", util::slug(&name)));
+        let shown = path.strip_prefix(&self.cfg.root).map(Path::to_path_buf).unwrap_or(path.clone());
+        let body = steps.iter().map(record::step_line).collect::<Vec<_>>().join("\n");
+        let mut header = format!(
+            "Recorded by graphine on {} (session: {}, {}, {}).\nReplay it with: graphine run {}",
+            &util::now_rfc3339()[..10],
+            self.meta.mode,
+            self.meta.platform,
+            self.meta.device,
+            shown.display()
+        );
+        for var in [record::PIN_PLACEHOLDER, record::SECRET_PLACEHOLDER] {
+            if body.contains(var) {
+                header.push_str(&format!("\nSet {} before replaying (environment, or the macOS Keychain: security add-generic-password -U -s graphine -a {} -w).", var.trim_start_matches("${").trim_end_matches('}'), var.trim_start_matches("${").trim_end_matches('}')));
+            }
+        }
+        let text = record::flow_file(&name, self.meta.feature.as_deref().or(self.feature.as_deref()), &header, &steps);
+        let _ = std::fs::write(self.dir.join("recorded-flow.yaml"), &text);
+        if path.exists() {
+            self.meta.notes.push(format!(
+                "This session was recorded as {} (not saved to {}, which already exists).",
+                self.dir.join("recorded-flow.yaml").display(),
+                shown.display()
+            ));
+            return;
+        }
+        if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &text)).is_ok() {
+            self.meta.notes.push(format!(
+                "Saved this session as a replayable flow: {} (graphine run {})",
+                shown.display(),
+                shown.display()
+            ));
+            self.saved_flow = Some(path);
         }
     }
 
@@ -621,7 +804,11 @@ impl Session {
         if action.mutates() {
             self.invalidate();
         }
+        self.last_target = None;
+        self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
         let res = self.exec(action);
+        self.healable = false;
+        self.record_step(action, res.is_ok());
         if action.mutates() {
             self.invalidate();
         }
@@ -1042,6 +1229,7 @@ impl Session {
         self.poll_network(None);
         self.net.stop(self.device.as_mut());
         self.evidence.flush();
+        self.save_recording();
         self.finished = true;
         self.meta.finished_at = Some(util::now_rfc3339());
         self.meta.duration_ms = self.started.elapsed().as_millis() as u64;

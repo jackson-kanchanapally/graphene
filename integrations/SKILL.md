@@ -56,7 +56,8 @@ Each tool call costs model time, which is slower than graphine itself. Batch the
 ## PINs, passwords and OTPs
 
 Never ask the user to paste a PIN, password or OTP into the chat, and never write one into a file (including MCP config `env` blocks). Use a variable name such as `APP_PIN` and pass the name: `graphine_act {action: "keypad", text: "${APP_PIN}"}` for an on-screen PIN pad, or `{action: "type", text: "${APP_PASSWORD}"}` for a field. graphine fills it in and masks it everywhere. If graphine says the variable is not set, ask the user to store it once in the macOS Keychain, which graphine reads on every use with no restart: `security add-generic-password -U -s graphine -a APP_PIN -w` (it prompts for the value without showing it). Then retry the same step. An `export` in a terminal does not reach a graphine that is already running. `keypad` also works on secure keypads whose keys are hidden from accessibility (it reads the screen). Only enter a PIN where the user asked for that step, and use test accounts and test environments.
-- When a test case for the feature exists in `graphine/flows/`, run it instead of re-discovering the path. After driving a new path by hand, offer to save it as a flow so the next run is a single call.
+- When a test case for the feature exists in `graphine/flows/`, run it instead of re-discovering the path. graphine saves every session you drive as `graphine/flows/<feature>.yaml` when it finishes, so tell the user the next run is a single `graphine_run_flow` (or `graphine run <file>` with no AI).
+- If `graphine_run_flow` stops because a step's element is gone and could not be healed, look at the screen: if the control was renamed or moved, do that step with `graphine_act` on the right element (graphine updates the flow file), then continue with `graphine_run_flow {path, from_step}` as it says. If the control is really missing, report it as a bug.
 
 ## Driving the app yourself
 

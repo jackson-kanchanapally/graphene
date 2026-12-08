@@ -29,6 +29,7 @@ pub struct Config {
     pub checks: ChecksConfig,
     pub explore: ExploreConfig,
     pub report: ReportConfig,
+    pub flows: FlowsConfig,
     /// Optional built-in AI agent for plain-English scenarios (not needed
     /// when an AI harness such as Claude Code drives graphine over MCP).
     pub ai: AiConfig,
@@ -52,6 +53,7 @@ impl Default for Config {
             checks: ChecksConfig::default(),
             explore: ExploreConfig::default(),
             report: ReportConfig::default(),
+            flows: FlowsConfig::default(),
             ai: AiConfig::default(),
             root: PathBuf::from("."),
         }
@@ -255,6 +257,25 @@ impl Default for ChecksConfig {
             offscreen: true,
             blank_screen: true,
         }
+    }
+}
+
+/// Recording sessions as flows, and healing flow steps whose element changed.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FlowsConfig {
+    /// Where recorded flows are saved (relative to graphine.yaml).
+    pub dir: String,
+    /// Save each AI-driven or plain-English session as a replayable flow when it finishes.
+    pub record: bool,
+    /// When a replayed step's element is gone, find it by its other attributes or a close text match, and
+    /// update the step in the flow file.
+    pub heal: bool,
+}
+
+impl Default for FlowsConfig {
+    fn default() -> Self {
+        Self { dir: "graphine/flows".into(), record: true, heal: true }
     }
 }
 

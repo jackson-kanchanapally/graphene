@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 ### Added
+- Record and replay: every session an AI drives over MCP, and every plain-English scenario, is saved as a flow in `graphine/flows/<feature>.yaml` when it finishes. Tapped elements are saved by stable selectors (id and text, or text, or a relative point), typed variables as `${VAR}` (never their values), and replays start from a fresh app launch. Replays need no AI. `flows.record` turns it off.
+- Self-healing flows: when a replayed step's element is gone, graphine finds it by the step's other attributes or a close text match, uses it, and rewrites that step in the flow file (with a comment). When it cannot, `graphine_run_flow` asks the driving AI to redo that one step with `graphine_act`, updates the step from it, and continues with `from_step`. `flows.heal` turns it off.
 - `/graphine <verb> "<what>"` in every harness: `test`, `explore`, `run`, `bug`, `pdf`, `findings`, `fix`, `devices`, `help`.
 - `graphine pdf` (alias of `report`): defaults to the newest run (for `--feature`, the newest that tested it), and renders Markdown documents such as release notes with `--doc`, `--title` and `--sections`. The `graphine_report` MCP tool takes the same options.
 - `graphine init` adds a `/graphine` shortcut for each harness: Gemini CLI, OpenCode and Cursor commands, and a shared `.agents/skills/graphine` skill for Antigravity (`/graphine`) and Codex (`$graphine`).
@@ -30,6 +32,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ### Fixed
 - `graphine_act` with a `${VAR}` that is not set now stops with a message naming the variable and how to provide it, instead of recording a failed step ("no keys to enter").
+- Text selectors match labels that wrap onto two lines: `tap: "Add to cart"` finds a button whose label is `Add to\ncart`. Line breaks and repeated spaces count as one space, and recorded flows save such labels on one line.
 - iOS on Apple Silicon: graphine points idb at `idb_companion` in `/opt/homebrew/bin` (idb only looks in `/usr/local/bin`), and `doctor` checks for the companion as well as the client.
 
 ## [0.1.0] - 2026-12-08
