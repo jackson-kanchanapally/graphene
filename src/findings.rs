@@ -1,0 +1,527 @@
+//! Findings: the issues a run discovered, how they are triaged
+//! (client vs backend), fix prompts for client issues, and the
+//! `findings.md` / `findings.json` files.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Critical => "critical",
+            Severity::High => "high",
+            Severity::Medium => "medium",
+            Severity::Low => "low",
+            Severity::Info => "info",
+        }
+    }
+    pub fn parse(s: &str) -> Severity {
+        match s.to_ascii_lowercase().as_str() {
+            "critical" | "blocker" => Severity::Critical,
+            "high" | "major" => Severity::High,
+            "low" | "minor" => Severity::Low,
+            "info" => Severity::Info,
+            _ => Severity::Medium,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Crash,
+    Anr,
+    Functional,
+    Ui,
+    Accessibility,
+    Api,
+    Performance,
+}
+
+impl Category {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Category::Crash => "crash",
+            Category::Anr => "anr",
+            Category::Functional => "functional",
+            Category::Ui => "ui",
+            Category::Accessibility => "accessibility",
+            Category::Api => "api",
+            Category::Performance => "performance",
+        }
+    }
+    pub fn parse(s: &str) -> Category {
+        match s.to_ascii_lowercase().as_str() {
+            "crash" => Category::Crash,
+            "anr" | "freeze" | "hang" => Category::Anr,
+            "ui" | "visual" | "layout" => Category::Ui,
+            "accessibility" | "a11y" => Category::Accessibility,
+            "api" | "network" | "backend" => Category::Api,
+            "performance" | "perf" | "slow" => Category::Performance,
+            _ => Category::Functional,
+        }
+    }
+}
+
+/// Who should fix it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Owner {
+    /// Fixable in the app code: comes with a fix prompt.
+    Client,
+    /// Server-side: comes with request/response logs.
+    Backend,
+    Unknown,
+}
+
+impl Owner {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Owner::Client => "client",
+            Owner::Backend => "backend",
+            Owner::Unknown => "unknown",
+        }
+    }
+    pub fn parse(s: &str) -> Owner {
+        match s.to_ascii_lowercase().as_str() {
+            "client" | "app" | "frontend" | "mobile" => Owner::Client,
+            "backend" | "server" | "api" => Owner::Backend,
+            _ => Owner::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BackendEvidence {
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub duration_ms: u64,
+    /// Paths relative to the run folder.
+    pub request_file: String,
+    pub response_file: String,
+    pub curl_file: String,
+    /// Short excerpts for reports.
+    pub request_excerpt: String,
+    pub response_excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: String,
+    pub title: String,
+    pub severity: Severity,
+    pub category: Category,
+    pub owner: Owner,
+    pub description: String,
+    #[serde(default)]
+    pub feature: Option<String>,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub step: Option<usize>,
+    #[serde(default)]
+    pub screen: Option<String>,
+    /// Steps leading to the issue, human readable.
+    #[serde(default)]
+    pub repro: Vec<String>,
+    /// Screenshot / log paths relative to the run folder.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub element: Option<String>,
+    #[serde(default)]
+    pub stack_trace: Option<String>,
+    /// Ready-to-paste prompt for an AI coding agent (client issues only).
+    #[serde(default)]
+    pub fix_prompt: Option<String>,
+    #[serde(default)]
+    pub fix_prompt_file: Option<String>,
+    /// Request/response capture (API issues).
+    #[serde(default)]
+    pub backend: Option<BackendEvidence>,
+    /// Other findings this one is probably caused by.
+    #[serde(default)]
+    pub related: Vec<String>,
+    /// Who reported it: graphine (heuristics) or agent (an AI reviewer).
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// Dedup key.
+    #[serde(skip)]
+    pub key: String,
+}
+
+fn default_source() -> String {
+    "graphine".into()
+}
+
+impl Finding {
+    pub fn new(title: impl Into<String>, severity: Severity, category: Category, owner: Owner, description: impl Into<String>) -> Self {
+        Finding {
+            id: String::new(),
+            title: title.into(),
+            severity,
+            category,
+            owner,
+            description: description.into(),
+            feature: None,
+            flow: None,
+            step: None,
+            screen: None,
+            repro: vec![],
+            evidence: vec![],
+            element: None,
+            stack_trace: None,
+            fix_prompt: None,
+            fix_prompt_file: None,
+            backend: None,
+            related: vec![],
+            source: default_source(),
+            key: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+pub struct FindingStore {
+    pub items: Vec<Finding>,
+    #[serde(skip)]
+    keys: HashSet<String>,
+}
+
+impl FindingStore {
+    /// Add unless an identical issue was already recorded. Returns the id.
+    pub fn add(&mut self, mut f: Finding) -> Option<String> {
+        if f.key.is_empty() {
+            f.key = format!("{}|{}|{}", f.category.as_str(), f.title, f.element.clone().unwrap_or_default());
+        }
+        if !self.keys.insert(f.key.clone()) {
+            return None;
+        }
+        f.id = format!("GF-{:03}", self.items.len() + 1);
+        let id = f.id.clone();
+        self.items.push(f);
+        Some(id)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Finding> {
+        self.items.iter_mut().find(|f| f.id == id)
+    }
+
+    pub fn sorted(&self) -> Vec<&Finding> {
+        let mut v: Vec<&Finding> = self.items.iter().collect();
+        v.sort_by_key(|f| (f.severity, f.id.clone()));
+        v
+    }
+}
+
+/// Context used to write fix prompts.
+pub struct PromptContext<'a> {
+    pub platform: &'a str,
+    pub device: &'a str,
+    pub app_id: &'a str,
+    pub source_hits: Vec<String>,
+}
+
+/// Build a self-contained prompt that a coding agent can act on.
+pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
+    let mut p = String::new();
+    let _ = writeln!(
+        p,
+        "You are fixing a bug in a mobile app ({} app `{}`). It was found by automated testing (graphine) on {}.\n",
+        ctx.platform, ctx.app_id, ctx.device
+    );
+    let _ = writeln!(p, "## Issue\n{} — {} / severity {}\n", f.title, f.category.as_str(), f.severity.as_str());
+    let _ = writeln!(p, "## What happened\n{}\n", f.description.trim());
+    if !f.repro.is_empty() {
+        let _ = writeln!(p, "## Steps to reproduce");
+        for (i, s) in f.repro.iter().enumerate() {
+            let _ = writeln!(p, "{}. {}", i + 1, s);
+        }
+        p.push('\n');
+    }
+    if let Some(screen) = &f.screen {
+        let _ = writeln!(p, "Screen: {screen}");
+    }
+    if let Some(el) = &f.element {
+        let _ = writeln!(p, "Element: {el}");
+    }
+    if !f.evidence.is_empty() {
+        let _ = writeln!(p, "Evidence (screenshots/logs, relative to the run folder): {}", f.evidence.join(", "));
+    }
+    if let Some(st) = &f.stack_trace {
+        let _ = writeln!(p, "\n## Stack trace\n```\n{}\n```", crate::util::truncate(st, 4000));
+    }
+    if let Some(b) = &f.backend {
+        let _ = writeln!(
+            p,
+            "\n## Related API call\n{} {} → {} ({} ms)\nRequest:\n```\n{}\n```\nResponse:\n```\n{}\n```",
+            b.method, b.url, b.status, b.duration_ms, b.request_excerpt, b.response_excerpt
+        );
+    }
+    if !ctx.source_hits.is_empty() {
+        let _ = writeln!(p, "\n## Likely relevant source locations");
+        for h in &ctx.source_hits {
+            let _ = writeln!(p, "- {h}");
+        }
+    }
+    let task = match f.category {
+        Category::Crash | Category::Anr => {
+            "Find the root cause of the crash in the client code and fix it. Guard against the failing state rather than swallowing the exception."
+        }
+        Category::Api => {
+            "The request the app sends is wrong (or the app mishandles the response). Fix the client so it sends a valid request and handles error responses gracefully with a user-friendly message."
+        }
+        Category::Accessibility => {
+            "Fix the accessibility problem (labels, touch target size, contrast) following platform guidelines (Android: contentDescription / 48dp targets; iOS: accessibilityLabel / 44pt targets)."
+        }
+        Category::Ui => {
+            "Fix the layout/rendering problem so the screen renders correctly on this device size, without breaking other sizes."
+        }
+        _ => "Find the root cause in the client code and fix it so the described flow behaves as expected.",
+    };
+    let _ = writeln!(
+        p,
+        "\n## Task\n{task}\nKeep the change minimal, explain the root cause, and add or update a test that would have caught it if the project has a test setup."
+    );
+    p
+}
+
+/// Search source folders for identifiers (file names from stack traces,
+/// resource ids, visible strings). Bounded so it stays fast on big repos.
+pub fn locate_sources(dirs: &[std::path::PathBuf], needles: &[String]) -> Vec<String> {
+    const SKIP: &[&str] = &["build", ".git", "node_modules", "Pods", ".gradle", "DerivedData", "target", ".idea", "dist"];
+    const EXT: &[&str] = &["kt", "java", "swift", "m", "mm", "xml", "dart", "ts", "tsx", "js", "jsx", "strings", "json"];
+    let needles: Vec<&String> = needles.iter().filter(|n| n.len() >= 3).collect();
+    if needles.is_empty() || dirs.is_empty() {
+        return vec![];
+    }
+    let mut hits = vec![];
+    let mut budget = 25_000usize;
+    let mut stack: Vec<std::path::PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if budget == 0 || hits.len() >= 12 {
+                return hits;
+            }
+            budget -= 1;
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !SKIP.contains(&name.as_str()) && !name.starts_with('.') {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let ext = p.extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            if !EXT.contains(&ext.as_str()) {
+                continue;
+            }
+            // File-name match (from stack frames like LoginViewModel.kt).
+            if needles.iter().any(|n| n.as_str() == name) {
+                hits.push(p.display().to_string());
+                continue;
+            }
+            if e.metadata().map(|m| m.len() > 1_000_000).unwrap_or(true) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            for (ln, line) in text.lines().enumerate() {
+                if needles.iter().any(|n| !n.contains('.') && line.contains(n.as_str())) {
+                    hits.push(format!("{}:{}", p.display(), ln + 1));
+                    break;
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Needles for [`locate_sources`] from a stack trace: file names and line refs.
+pub fn stack_needles(trace: &str, app_id: &str) -> Vec<String> {
+    let mut v = vec![];
+    for line in trace.lines() {
+        let l = line.trim();
+        // Android: at com.x.Foo.bar(Foo.kt:42)
+        if l.starts_with("at ") && l.contains(app_id) {
+            if let Some(file) = l.rsplit('(').next().and_then(|s| s.split(':').next()) {
+                if file.contains('.') && !v.contains(&file.to_string()) {
+                    v.push(file.to_string());
+                }
+            }
+        }
+    }
+    v.truncate(5);
+    v
+}
+
+pub fn write_files(dir: &Path, meta: &serde_json::Value, store: &FindingStore) -> anyhow::Result<()> {
+    std::fs::write(dir.join("findings.json"), serde_json::to_vec_pretty(&serde_json::json!({ "run": meta, "findings": store.items }))?)?;
+    std::fs::write(dir.join("findings.md"), render_markdown(meta, store))?;
+    Ok(())
+}
+
+fn badge(f: &Finding) -> &'static str {
+    match f.severity {
+        Severity::Critical => "🟥 critical",
+        Severity::High => "🟧 high",
+        Severity::Medium => "🟨 medium",
+        Severity::Low => "🟦 low",
+        Severity::Info => "⬜ info",
+    }
+}
+
+pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String {
+    let mut s = String::new();
+    let g = |k: &str| meta.get(k).and_then(|v| v.as_str()).unwrap_or("-").to_string();
+    let _ = writeln!(s, "# Test findings — {}\n", g("name"));
+    let _ = writeln!(
+        s,
+        "| | |\n|---|---|\n| Feature | {} |\n| Status | **{}** |\n| Platform | {} |\n| Device | {} |\n| App | {} |\n| Started | {} |\n| Run folder | `{}` |\n",
+        g("feature"),
+        g("status").to_uppercase(),
+        g("platform"),
+        g("device"),
+        g("app_id"),
+        g("started_at"),
+        g("dir")
+    );
+
+    let items = store.sorted();
+    if items.is_empty() {
+        let _ = writeln!(s, "✅ No issues found.");
+        return s;
+    }
+    let client = items.iter().filter(|f| f.owner == Owner::Client).count();
+    let backend = items.iter().filter(|f| f.owner == Owner::Backend).count();
+    let _ = writeln!(
+        s,
+        "**{} issues** — {} client (fix prompts included), {} backend (request/response logs attached), {} unknown.\n",
+        items.len(),
+        client,
+        backend,
+        items.len() - client - backend
+    );
+    let _ = writeln!(s, "| ID | Severity | Category | Owner | Title |\n|---|---|---|---|---|");
+    for f in &items {
+        let owner = if f.owner == Owner::Backend { "**⚠ BACKEND**" } else { f.owner.as_str() };
+        let _ = writeln!(s, "| {} | {} | {} | {} | {} |", f.id, badge(f), f.category.as_str(), owner, f.title.replace('|', "\\|"));
+    }
+    s.push('\n');
+
+    if backend > 0 {
+        let _ = writeln!(s, "## ⚠ Backend issues (for the API team)\n");
+        for f in items.iter().filter(|f| f.owner == Owner::Backend) {
+            let _ = writeln!(s, "- **{}** {}", f.id, f.title);
+            if let Some(b) = &f.backend {
+                let _ = writeln!(s, "  - `{} {}` → **{}** in {} ms", b.method, b.url, b.status, b.duration_ms);
+                let _ = writeln!(
+                    s,
+                    "  - Logs: [`{}`]({}) · [`{}`]({}) · [`{}`]({})",
+                    b.request_file, b.request_file, b.response_file, b.response_file, b.curl_file, b.curl_file
+                );
+            }
+        }
+        s.push('\n');
+    }
+
+    let _ = writeln!(s, "## Details\n");
+    for f in &items {
+        let _ = writeln!(s, "### {} · {}\n", f.id, f.title);
+        let _ = writeln!(
+            s,
+            "- **Severity:** {}  **Category:** {}  **Owner:** {}  **Source:** {}",
+            f.severity.as_str(),
+            f.category.as_str(),
+            f.owner.as_str(),
+            f.source
+        );
+        if let Some(x) = &f.feature {
+            let _ = writeln!(s, "- **Feature:** {x}");
+        }
+        if let Some(x) = &f.flow {
+            let _ = writeln!(s, "- **Flow:** {x}");
+        }
+        if let Some(x) = f.step {
+            let _ = writeln!(s, "- **Step:** {x}");
+        }
+        if let Some(x) = &f.screen {
+            let _ = writeln!(s, "- **Screen:** {x}");
+        }
+        if let Some(x) = &f.element {
+            let _ = writeln!(s, "- **Element:** `{x}`");
+        }
+        if !f.related.is_empty() {
+            let _ = writeln!(s, "- **Related:** {}", f.related.join(", "));
+        }
+        let _ = writeln!(s, "\n{}\n", f.description.trim());
+        if !f.repro.is_empty() {
+            let _ = writeln!(s, "**Steps to reproduce**\n");
+            for (i, r) in f.repro.iter().enumerate() {
+                let _ = writeln!(s, "{}. {}", i + 1, r);
+            }
+            s.push('\n');
+        }
+        for e in &f.evidence {
+            if e.ends_with(".png") || e.ends_with(".jpg") {
+                let _ = writeln!(s, "![{}]({})\n", e, e);
+            } else {
+                let _ = writeln!(s, "- Evidence: [`{e}`]({e})");
+            }
+        }
+        if let Some(st) = &f.stack_trace {
+            let _ = writeln!(s, "<details><summary>Stack trace</summary>\n\n```\n{}\n```\n</details>\n", crate::util::truncate(st, 3000));
+        }
+        if let Some(b) = &f.backend {
+            let _ = writeln!(s, "**API call:** `{} {}` → {} ({} ms)\n", b.method, b.url, b.status, b.duration_ms);
+            let _ = writeln!(
+                s,
+                "<details><summary>Request / response</summary>\n\n```http\n{}\n```\n\n```http\n{}\n```\n</details>\n",
+                b.request_excerpt, b.response_excerpt
+            );
+        }
+        if let Some(fp) = &f.fix_prompt {
+            let file = f.fix_prompt_file.clone().unwrap_or_default();
+            let _ = writeln!(
+                s,
+                "<details><summary>🤖 Fix prompt (paste into your coding agent) — <code>{file}</code></summary>\n\n```text\n{fp}\n```\n</details>\n"
+            );
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_and_ids() {
+        let mut st = FindingStore::default();
+        let f = Finding::new("Button too small", Severity::Low, Category::Accessibility, Owner::Client, "x");
+        assert_eq!(st.add(f.clone()).as_deref(), Some("GF-001"));
+        assert!(st.add(f).is_none());
+        let g = Finding::new("500 on /login", Severity::High, Category::Api, Owner::Backend, "y");
+        assert_eq!(st.add(g).as_deref(), Some("GF-002"));
+        assert_eq!(st.sorted()[0].id, "GF-002");
+    }
+
+    #[test]
+    fn needles_from_trace() {
+        let t = "java.lang.NullPointerException\n\tat com.x.login.LoginViewModel.submit(LoginViewModel.kt:42)\n\tat android.os.Handler.dispatch(Handler.java:1)";
+        assert_eq!(stack_needles(t, "com.x"), vec!["LoginViewModel.kt"]);
+    }
+}

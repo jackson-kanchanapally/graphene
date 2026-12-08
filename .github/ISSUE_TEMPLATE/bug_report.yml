@@ -1,0 +1,42 @@
+name: Bug report
+description: Something graphine did wrong (crash, false finding, missed issue, broken report)
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected and what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or flow
+      description: The exact command, plus the flow or scenario if relevant. Remove anything private.
+      render: shell
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options: [Android emulator, Android device, iOS simulator, iOS device, Not device-specific]
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [run (YAML flow), test (scenario), test --ai, explore, smoke, mcp (AI harness), report / PDF, proxy, init / doctor]
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `graphine --version` and `graphine doctor`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: The relevant part of findings.md or run.json, a screenshot, or `graphine inspect --json` output. Check for secrets before pasting.

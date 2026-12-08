@@ -1,0 +1,350 @@
+//! Plain-English scenarios.
+//!
+//! "Open the app, tap 'Sign in', enter 'qa@x.com' into Email and verify
+//! 'Welcome' is shown." Common phrasing compiles straight to steps with no
+//! LLM (fast, deterministic, free). Anything the compiler can't map is
+//! handed to an AI: the built-in agent (`ai:` in config) or the AI harness
+//! driving graphine over MCP.
+
+use regex_lite::Regex;
+use std::sync::OnceLock;
+
+use crate::device::Key;
+use crate::flow::{Action, Dir, parse_ms};
+use crate::ui::Selector;
+
+#[derive(Debug, Clone)]
+pub struct Clause {
+    pub text: String,
+    pub action: Option<Action>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Compiled {
+    pub clauses: Vec<Clause>,
+}
+
+impl Compiled {
+    pub fn complete(&self) -> bool {
+        !self.clauses.is_empty() && self.clauses.iter().all(|c| c.action.is_some())
+    }
+    pub fn unresolved(&self) -> Vec<&str> {
+        self.clauses.iter().filter(|c| c.action.is_none()).map(|c| c.text.as_str()).collect()
+    }
+    pub fn actions(&self) -> Vec<Action> {
+        self.clauses.iter().filter_map(|c| c.action.clone()).collect()
+    }
+    pub fn plan(&self) -> String {
+        self.clauses
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match &c.action {
+                Some(a) => format!("{}. {}  →  {}", i + 1, c.text, a.describe()),
+                None => format!("{}. {}  →  (needs AI interpretation)", i + 1, c.text),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Split free text into clauses: lines, numbered/bulleted items, sentences, "then".
+pub fn split(text: &str) -> Vec<String> {
+    static BULLET: OnceLock<Regex> = OnceLock::new();
+    static THEN: OnceLock<Regex> = OnceLock::new();
+    let bullet = BULLET.get_or_init(|| Regex::new(r"^\s*(?:[-*•]|\d+[.)]|step\s*\d+\s*[:.)-]?)\s*").unwrap());
+    let then = THEN.get_or_init(|| {
+        Regex::new(r"(?i)(?:,?\s+and\s+then\s+|,\s*then\s+|\.\s+then\s+|;\s*|\s+then\s+|\.\s+|,\s+and\s+|\s+and\s+|,\s+)").unwrap()
+    });
+    let mut out = vec![];
+    for line in text.lines() {
+        let line = bullet.replace(line, "");
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        for part in split_outside_quotes(line, then) {
+            let p = part.trim().trim_end_matches(['.', ',']).trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+const VERBS: &[&str] = &[
+    "tap",
+    "click",
+    "press",
+    "enter",
+    "type",
+    "verify",
+    "check",
+    "confirm",
+    "ensure",
+    "scroll",
+    "swipe",
+    "wait",
+    "go",
+    "open",
+    "select",
+    "fill",
+    "launch",
+    "close",
+    "take",
+    "expect",
+    "assert",
+    "long-press",
+];
+
+/// Regex split that never cuts inside quoted strings.
+fn split_outside_quotes(line: &str, re: &Regex) -> Vec<String> {
+    let mut quoted = vec![false; line.len() + 1];
+    let mut q: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match q {
+            Some(open) if c == open || (open == '“' && c == '”') => q = None,
+            None if c == '"' || c == '“' || (c == '\'' && line[..i].chars().last().is_none_or(|p| !p.is_alphanumeric())) => q = Some(c),
+            _ => {}
+        }
+        quoted[i..i + c.len_utf8()].fill(q.is_some());
+    }
+    let mut parts = vec![];
+    let mut last = 0;
+    for m in re.find_iter(line) {
+        if quoted[m.start()] {
+            continue;
+        }
+        // A bare "and" only separates steps when an action verb follows it.
+        let sep = m.as_str().trim().to_ascii_lowercase();
+        if sep == "and" || sep == ", and" || sep == "," {
+            let next = line[m.end()..].split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            if !VERBS.contains(&next.as_str()) {
+                continue;
+            }
+        }
+        parts.push(line[last..m.start()].to_string());
+        last = m.end();
+    }
+    parts.push(line[last..].to_string());
+    parts
+}
+
+fn unquote(s: &str) -> String {
+    s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '“' || c == '”' || c == '`').trim().to_string()
+}
+
+/// Remove trailing UI nouns: "the Login button" -> "Login".
+fn target(s: &str) -> String {
+    // A quoted string inside a phrase is the target: the message 'Invalid password'.
+    static INNER: OnceLock<Regex> = OnceLock::new();
+    let inner = INNER.get_or_init(|| Regex::new(r#"(?:^|\s)["“'`]([^"”`]+?)["”'`](?:\s|$)"#).unwrap());
+    if let Some(c) = inner.captures(s.trim()) {
+        return c[1].trim().to_string();
+    }
+    static NOUN: OnceLock<Regex> = OnceLock::new();
+    let re = NOUN.get_or_init(|| Regex::new(r"(?i)^(?:the|a|an)\s+|\s+(?:button|tab|link|icon|option|item|menu|field|text ?box|input|label|text|screen|page|card|toggle|switch|checkbox)$").unwrap());
+    let quoted = s.trim().starts_with(['"', '\'', '“', '`']);
+    let mut t = unquote(s);
+    if !quoted {
+        for _ in 0..2 {
+            t = re.replace_all(&t, "").trim().to_string();
+        }
+    }
+    unquote(&t)
+}
+
+struct Rule {
+    re: Regex,
+    build: fn(&regex_lite::Captures) -> Option<Action>,
+}
+
+fn rules() -> &'static Vec<Rule> {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let r = |p: &str, build: fn(&regex_lite::Captures) -> Option<Action>| Rule { re: Regex::new(&format!("(?i)^{p}$")).unwrap(), build };
+        let q = r#"("[^"]+"|'[^']+'|“[^”]+”|`[^`]+`)"#;
+        vec![
+            r(r"(?:open|launch|start|run)\s+(?:the\s+)?app(?:lication)?(?:\s+(?:fresh|freshly|from scratch|with (?:a )?(?:clean|fresh) (?:state|install)))?", |c| Some(Action::Launch { clear_state: c[0].to_lowercase().contains("fresh") || c[0].to_lowercase().contains("clean") || c[0].to_lowercase().contains("scratch") })),
+            r(r"(?:close|kill|stop|quit)\s+(?:the\s+)?app(?:lication)?", |_| Some(Action::Stop)),
+            r(r"(?:go\s+back|navigate\s+back|press\s+(?:the\s+)?back(?:\s+button)?|back)", |_| Some(Action::Press(Key::Back))),
+            r(r"(?:go\s+(?:to\s+(?:the\s+)?)?home(?:\s+screen)?|press\s+home)", |_| Some(Action::Press(Key::Home))),
+            r(r"(?:press|hit|tap)\s+(?:the\s+)?(?:enter|return|submit|done)(?:\s+key)?", |_| Some(Action::Press(Key::Enter))),
+            r(r"(?:take\s+(?:a\s+)?)?screenshot(?:\s+(?:of|named|called)\s+(.+))?", |c| Some(Action::Screenshot(c.get(1).map(|m| unquote(m.as_str()))))),
+            r(r"(?:open|visit|go to)\s+(?:the\s+)?(?:deep\s*link|link|url)\s+(\S+)", |c| Some(Action::OpenLink(unquote(&c[1])))),
+            r(r"(?:wait|pause|sleep)(?:\s+for)?\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?)?", |c| {
+                let n: f64 = c[1].parse().ok()?;
+                let ms = if c.get(2).is_some_and(|u| u.as_str().starts_with('m')) { n } else { n * 1000.0 };
+                Some(Action::Wait(ms as u64))
+            }),
+            r(r"wait\s+(?:for|until)\s+(.+?)(?:\s+(?:is|are|to be|to)\s+(?:shown|visible|displayed|present|appears?|loaded))?(?:\s+(?:appears?|shows?|loads?))?", |c| Some(Action::WaitFor { target: Selector::any(&target(&c[1])), timeout: Some(15000) })),
+            // Input: enter "x" in/into the Email field
+            r(&format!(r"(?:enter|type|input|write|put)\s+{q}\s+(?:in|into|on|in the|for)\s+(.+)"), |c| Some(Action::Input { target: Some(Selector::any(&target(c[2].trim_start_matches("the ")))), text: unquote(&c[1]), clear: true, enter: false })),
+            // fill the Email field with "x" / set Email to "x"
+            r(&format!(r"(?:fill(?:\s+in)?|set|populate|enter)\s+(.+?)\s+(?:with|to|as)\s+{q}"), |c| Some(Action::Input { target: Some(Selector::any(&target(&c[1]))), text: unquote(&c[2]), clear: true, enter: false })),
+            r(&format!(r"(?:enter|type|input|write)\s+{q}"), |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: false })),
+            r(r"(?:search\s+for)\s+(.+)", |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: true })),
+            r(r"scroll\s+(?:down\s+|up\s+)?(?:to|until)\s+(?:you\s+see\s+)?(.+?)(?:\s+(?:is\s+)?(?:visible|shown|appears))?", |c| {
+                let dir = if c[0].to_lowercase().contains(" up ") { Dir::Down } else { Dir::Up };
+                Some(Action::ScrollTo { target: Selector::any(&target(&c[1])), dir, max: 12 })
+            }),
+            r(r"scroll\s+(up|down|left|right)(?:\s+(?:a bit|once|the (?:page|list|screen)))?", |c| Some(Action::Swipe(match c[1].to_lowercase().as_str() { "down" => Dir::Up, "up" => Dir::Down, "left" => Dir::Right, _ => Dir::Left }))),
+            r(r"swipe\s+(up|down|left|right)(?:\s+on\s+.+)?", |c| Some(Action::Swipe(Dir::parse(&c[1]).ok()?))),
+            r(r"(?:long[\s-]?press|press\s+and\s+hold|tap\s+and\s+hold)\s+(?:on\s+)?(.+)", |c| Some(Action::LongPress(Selector::any(&target(&c[1]))))),
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)\s+(?:that\s+)?(?:the\s+)?(?:api|request|call|endpoint)\s+(?:to\s+)?(\S+)\s+(?:returns|responds with|gives|is)\s+(\d{3})", |c| Some(Action::ExpectApi { url_contains: unquote(&c[1]), method: None, status: c[2].parse().ok(), timeout: None })),
+            r(r"(?:verify|check|confirm|ensure|assert|make sure)\s+(?:that\s+)?(?:there\s+(?:are|is)\s+)?no\s+(?:errors?|ui issues?|issues?|problems?|crash(?:es)?)(?:\s+(?:are|is)\s+(?:shown|visible|displayed))?(?:\s+on\s+(?:the\s+)?screen)?", |_| Some(Action::CheckUi)),
+            // negative assertion
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)?\s*(?:that\s+)?(.+?)\s+(?:is not|isn't|are not|aren't|should not be|shouldn't be|does not|doesn't)\s+(?:shown|visible|displayed|present|appear)(?:\s+anymore)?", |c| Some(Action::AssertNotVisible { target: Selector::any(&target(&c[1])), timeout: Some(5000) })),
+            r(r"(?:verify|check|confirm|ensure|make sure)\s+(?:that\s+)?(?:i\s+)?(?:don't|do not|cannot|can't)\s+see\s+(.+)", |c| Some(Action::AssertNotVisible { target: Selector::any(&target(&c[1])), timeout: Some(5000) })),
+            // positive assertion
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)\s+(?:that\s+)?(?:the\s+)?(?:screen|page|app)\s+(?:shows|displays|contains)\s+(.+)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)?\s*(?:that\s+)?(.+?)\s+(?:is|are|should be|gets|get)\s+(?:shown|visible|displayed|present|appears?|on (?:the )?screen)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
+            r(r"(?:verify|check|confirm|ensure|make sure)\s+(?:that\s+)?(?:i\s+)?(?:can\s+)?see\s+(.+)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
+            r(r"(?:i\s+)?should\s+see\s+(.+)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
+            r(&format!(r"(?:verify|check|expect|assert)\s+{q}"), |c| Some(Action::AssertVisible { target: Selector::any(&unquote(&c[1])), timeout: Some(10000) })),
+            // Taps last: they are the most permissive.
+            r(r"(?:tap|click|press|select|choose|hit|open|toggle|check)\s+(?:on\s+)?(.+)", |c| {
+                let t = target(&c[1]);
+                // Avoid swallowing descriptive goals like "open the app and log in".
+                if t.split_whitespace().count() > 5 && !c[1].trim_start().starts_with(['"', '\'', '“']) {
+                    return None;
+                }
+                Some(Action::Tap(Selector::any(&t)))
+            }),
+        ]
+    })
+}
+
+pub fn compile_clause(text: &str) -> Option<Action> {
+    let t = text.trim();
+    // Raw YAML-ish steps are allowed too ("tap: Login").
+    if let Some((k, _)) = t.split_once(':') {
+        if !k.contains(' ') {
+            if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(t) {
+                if let Ok(a) = crate::flow::parse_step(&v) {
+                    return Some(a);
+                }
+            }
+        }
+    }
+    for rule in rules() {
+        if let Some(c) = rule.re.captures(t) {
+            if let Some(a) = (rule.build)(&c) {
+                if let Action::Wait(0) = a {
+                    continue;
+                }
+                return Some(a);
+            }
+        }
+    }
+    // "wait 2s" style handled by parse_ms
+    if let Some(rest) = t.strip_prefix("wait ") {
+        return parse_ms(&serde_yaml::Value::String(rest.into())).map(Action::Wait);
+    }
+    None
+}
+
+pub fn compile(text: &str) -> Compiled {
+    Compiled { clauses: split(text).into_iter().map(|t| Clause { action: compile_clause(&t), text: t }).collect() }
+}
+
+/// Front matter for scenario files: `# Title`, `Feature: X` lines.
+pub fn meta(text: &str) -> (Option<String>, Option<String>, String) {
+    let mut name = None;
+    let mut feature = None;
+    let mut body = vec![];
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(t) = l.strip_prefix("# ") {
+            name.get_or_insert_with(|| t.trim().to_string());
+        } else if let Some(f) = l.strip_prefix("Feature:").or_else(|| l.strip_prefix("feature:")) {
+            feature = Some(f.trim().to_string());
+        } else if let Some(n) = l.strip_prefix("Scenario:").or_else(|| l.strip_prefix("scenario:")) {
+            name = Some(n.trim().to_string());
+        } else {
+            body.push(line);
+        }
+    }
+    (name, feature, body.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(t: &str) -> Action {
+        compile_clause(t).unwrap_or_else(|| panic!("did not compile: {t}"))
+    }
+
+    #[test]
+    fn splits_sentences() {
+        let s = split("1. Open the app\n2. Tap \"Sign in\", then enter \"a@b.c\" into the Email field and verify \"Welcome\" is shown.");
+        assert_eq!(s, vec!["Open the app", "Tap \"Sign in\"", "enter \"a@b.c\" into the Email field", "verify \"Welcome\" is shown"]);
+    }
+
+    #[test]
+    fn quotes_protect_separators() {
+        let s = split("Tap \"Save, then exit\" then go back");
+        assert_eq!(split("Open the app, enter 'a' into Email, tap Login"), vec!["Open the app", "enter 'a' into Email", "tap Login"]);
+        assert_eq!(split("Verify Apples, Pears is shown"), vec!["Verify Apples, Pears is shown"]);
+        assert_eq!(s, vec!["Tap \"Save, then exit\"", "go back"]);
+    }
+
+    #[test]
+    fn compiles_common_phrases() {
+        assert!(matches!(one("Open the app fresh"), Action::Launch { clear_state: true }));
+        assert!(matches!(one("launch the app"), Action::Launch { clear_state: false }));
+        match one("Tap the Login button") {
+            Action::Tap(s) => assert_eq!(s.any.as_deref(), Some("Login")),
+            o => panic!("{o:?}"),
+        }
+        match one("click on \"Add to cart\"") {
+            Action::Tap(s) => assert_eq!(s.any.as_deref(), Some("Add to cart")),
+            o => panic!("{o:?}"),
+        }
+        match one("enter \"qa@x.com\" into the Email field") {
+            Action::Input { target, text, .. } => {
+                assert_eq!(text, "qa@x.com");
+                assert_eq!(target.unwrap().any.as_deref(), Some("Email"));
+            }
+            o => panic!("{o:?}"),
+        }
+        match one("fill Password with 'secret1'") {
+            Action::Input { target, text, .. } => {
+                assert_eq!(text, "secret1");
+                assert_eq!(target.unwrap().any.as_deref(), Some("Password"));
+            }
+            o => panic!("{o:?}"),
+        }
+        match one("verify \"Welcome back\" is displayed") {
+            Action::AssertVisible { target, .. } => assert_eq!(target.any.as_deref(), Some("Welcome back")),
+            o => panic!("{o:?}"),
+        }
+        match one("the error message 'Invalid password' should not be visible") {
+            Action::AssertNotVisible { target, .. } => assert_eq!(target.any.as_deref(), Some("Invalid password")),
+            o => panic!("{o:?}"),
+        }
+        match one("I should see Order confirmed") {
+            Action::AssertVisible { target, .. } => assert_eq!(target.any.as_deref(), Some("Order confirmed")),
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(one("scroll down"), Action::Swipe(Dir::Up)));
+        match one("scroll down to \"Privacy policy\"") {
+            Action::ScrollTo { target, .. } => assert_eq!(target.any.as_deref(), Some("Privacy policy")),
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(one("wait 2 seconds"), Action::Wait(2000)));
+        assert!(matches!(one("go back"), Action::Press(Key::Back)));
+        assert!(matches!(one("verify no errors are shown"), Action::CheckUi));
+        assert!(matches!(one("check that the API /login returns 200"), Action::ExpectApi { status: Some(200), .. }));
+        assert!(matches!(one("tap: Login"), Action::Tap(_)));
+    }
+
+    #[test]
+    fn leaves_vague_goals_to_ai() {
+        assert!(compile_clause("log in with a valid account and buy the cheapest item").is_none());
+        let c = compile("Open the app\nComplete onboarding using any valid details");
+        assert!(!c.complete());
+        assert_eq!(c.unresolved(), vec!["Complete onboarding using any valid details"]);
+    }
+}

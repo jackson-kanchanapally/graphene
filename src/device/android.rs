@@ -1,0 +1,412 @@
+//! Android driver built on plain `adb` (no on-device agent to install).
+
+use anyhow::{Context, Result, bail};
+use std::process::Command;
+
+use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect};
+use crate::util;
+
+fn adb_bin() -> String {
+    if util::which("adb").is_some() {
+        return "adb".into();
+    }
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(home) = std::env::var(var) {
+            let p = std::path::Path::new(&home).join("platform-tools").join("adb");
+            if p.is_file() {
+                return p.to_string_lossy().into();
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = std::path::Path::new(&home).join("Library/Android/sdk/platform-tools/adb");
+        if p.is_file() {
+            return p.to_string_lossy().into();
+        }
+    }
+    "adb".into()
+}
+
+pub fn available() -> bool {
+    Command::new(adb_bin()).arg("version").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+pub fn list() -> Result<Vec<DeviceInfo>> {
+    if !available() {
+        return Ok(vec![]);
+    }
+    let adb = adb_bin();
+    let out = util::run_str(&adb, &["devices"])?;
+    let mut v = vec![];
+    for line in out.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        let (Some(serial), Some(state)) = (parts.next(), parts.next()) else { continue };
+        if state != "device" {
+            continue;
+        }
+        let prop =
+            |name: &str| util::run_str(&adb, &["-s", serial, "shell", "getprop", name]).map(|s| s.trim().to_string()).unwrap_or_default();
+        let model = prop("ro.product.model");
+        let release = prop("ro.build.version.release");
+        let kind = if serial.starts_with("emulator-") || prop("ro.kernel.qemu") == "1" { "emulator" } else { "physical" };
+        v.push(DeviceInfo {
+            id: serial.to_string(),
+            platform: Platform::Android,
+            name: if model.is_empty() { serial.to_string() } else { model },
+            os_version: format!("Android {release}"),
+            kind: kind.into(),
+        });
+    }
+    Ok(v)
+}
+
+pub struct Android {
+    info: DeviceInfo,
+    adb: String,
+    size: Option<(i32, i32)>,
+    density: Option<f32>,
+    proxy_port: Option<u16>,
+    anr_seen: usize,
+}
+
+impl Android {
+    pub fn new(info: DeviceInfo) -> Result<Self> {
+        Ok(Self { info, adb: adb_bin(), size: None, density: None, proxy_port: None, anr_seen: 0 })
+    }
+
+    fn raw(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let out = Command::new(&self.adb).arg("-s").arg(&self.info.id).args(args).output().context("failed to run adb")?;
+        if !out.status.success() {
+            bail!("adb {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.stdout)
+    }
+
+    fn shell(&self, cmd: &str) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.raw(&["shell", cmd])?).to_string())
+    }
+
+    fn dump_xml(&self) -> Result<String> {
+        let mut last_err = String::new();
+        for _ in 0..3 {
+            // Fast path: stream the dump straight to stdout.
+            if let Ok(bytes) = self.raw(&["exec-out", "uiautomator", "dump", "--compressed", "/dev/tty"]) {
+                let s = String::from_utf8_lossy(&bytes);
+                if let (Some(a), Some(b)) = (s.find("<?xml"), s.rfind("</hierarchy>")) {
+                    return Ok(s[a..b + "</hierarchy>".len()].to_string());
+                }
+                last_err = s.trim().to_string();
+            }
+            // Fallback: dump to a file and read it back.
+            if self.shell("uiautomator dump /sdcard/graphine_dump.xml").is_ok() {
+                let bytes = self.raw(&["exec-out", "cat", "/sdcard/graphine_dump.xml"])?;
+                let s = String::from_utf8_lossy(&bytes).to_string();
+                if s.contains("<hierarchy") {
+                    return Ok(s);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        bail!("uiautomator dump failed (screen may be animating continuously): {last_err}")
+    }
+}
+
+pub fn parse_bounds(s: &str) -> Rect {
+    // "[0,0][1080,2400]"
+    let nums: Vec<i32> =
+        s.split(|c: char| !(c.is_ascii_digit() || c == '-')).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect();
+    if nums.len() == 4 { Rect { x1: nums[0], y1: nums[1], x2: nums[2], y2: nums[3] } } else { Rect::default() }
+}
+
+pub fn parse_hierarchy(xml: &str) -> Result<Vec<Element>> {
+    let doc = roxmltree::Document::parse(xml).context("invalid uiautomator XML")?;
+    let mut out = vec![];
+    fn walk(n: roxmltree::Node, depth: usize, in_scroll: bool, out: &mut Vec<Element>) {
+        for c in n.children().filter(|c| c.has_tag_name("node")) {
+            let a = |k: &str| c.attribute(k).unwrap_or("").to_string();
+            let b = |k: &str| c.attribute(k) == Some("true");
+            let class = a("class");
+            let scrollable = b("scrollable");
+            let el = Element {
+                text: a("text"),
+                id: a("resource-id"),
+                // Empty inputs expose their placeholder as `hint` on newer Android versions.
+                desc: if a("content-desc").is_empty() { a("hint") } else { a("content-desc") },
+                editable: class.contains("EditText") || class.contains("AutoCompleteTextView"),
+                class,
+                bounds: parse_bounds(c.attribute("bounds").unwrap_or("")),
+                clickable: b("clickable") || b("long-clickable") || b("checkable"),
+                enabled: b("enabled"),
+                scrollable,
+                focused: b("focused"),
+                password: b("password"),
+                in_scroll,
+                depth,
+            };
+            out.push(el);
+            walk(c, depth + 1, in_scroll || scrollable, out);
+        }
+    }
+    walk(doc.root_element(), 0, false, &mut out);
+    Ok(out)
+}
+
+/// Escape for `adb shell input text '<...>'`.
+fn escape_input(text: &str) -> String {
+    text.replace('\'', "'\\''").replace(' ', "%s")
+}
+
+pub fn parse_crashes(log: &str, app: &str) -> Vec<CrashReport> {
+    let mut reports = vec![];
+    let mut cur: Vec<String> = vec![];
+    let flush = |cur: &mut Vec<String>, reports: &mut Vec<CrashReport>| {
+        if cur.is_empty() {
+            return;
+        }
+        let body = cur.join("\n");
+        if body.contains(&format!("Process: {app}")) || body.contains(&format!(">>> {app} <<<")) {
+            let summary = cur
+                .iter()
+                .find(|l| !l.starts_with("FATAL") && !l.starts_with("Process:") && !l.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| "App crashed".into());
+            reports.push(CrashReport { kind: "crash".into(), summary: summary.trim().to_string(), details: body });
+        }
+        cur.clear();
+    };
+    for line in log.lines() {
+        let msg = match line.find("AndroidRuntime: ").or_else(|| line.find("DEBUG   : ")) {
+            Some(i) => line[i..].split_once(": ").map(|x| x.1).unwrap_or("").to_string(),
+            None => continue,
+        };
+        if msg.starts_with("FATAL EXCEPTION") || msg.contains("*** *** ***") {
+            flush(&mut cur, &mut reports);
+        }
+        cur.push(msg);
+    }
+    flush(&mut cur, &mut reports);
+    reports
+}
+
+impl Device for Android {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn screen_size(&mut self) -> Result<(i32, i32)> {
+        if let Some(s) = self.size {
+            return Ok(s);
+        }
+        let out = self.shell("wm size")?;
+        let line = out.lines().rfind(|l| l.contains("size:")).unwrap_or("");
+        let dims = line.rsplit(' ').next().unwrap_or("");
+        let (w, h) = dims.split_once('x').context("cannot parse `wm size`")?;
+        let s = (w.trim().parse()?, h.trim().parse()?);
+        self.size = Some(s);
+        Ok(s)
+    }
+
+    fn density(&mut self) -> f32 {
+        if let Some(d) = self.density {
+            return d;
+        }
+        let d = self
+            .shell("wm density")
+            .ok()
+            .and_then(|o| o.lines().rfind(|l| l.contains("density:")).map(str::to_string))
+            .and_then(|l| l.rsplit(' ').next().and_then(|n| n.trim().parse::<f32>().ok()))
+            .map(|dpi| dpi / 160.0)
+            .unwrap_or(2.625);
+        self.density = Some(d);
+        d
+    }
+
+    fn hierarchy(&mut self) -> Result<Vec<Element>> {
+        parse_hierarchy(&self.dump_xml()?)
+    }
+
+    fn screenshot(&mut self) -> Result<Vec<u8>> {
+        let png = self.raw(&["exec-out", "screencap", "-p"])?;
+        if png.len() < 8 || &png[1..4] != b"PNG" {
+            bail!("screencap returned invalid PNG data");
+        }
+        Ok(png)
+    }
+
+    fn tap(&mut self, x: i32, y: i32) -> Result<()> {
+        self.shell(&format!("input tap {x} {y}")).map(|_| ())
+    }
+
+    fn long_press(&mut self, x: i32, y: i32, ms: u64) -> Result<()> {
+        self.shell(&format!("input swipe {x} {y} {x} {y} {ms}")).map(|_| ())
+    }
+
+    fn swipe(&mut self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<()> {
+        self.shell(&format!("input swipe {} {} {} {} {ms}", from.0, from.1, to.0, to.1)).map(|_| ())
+    }
+
+    fn input_text(&mut self, text: &str) -> Result<()> {
+        if !text.is_ascii() {
+            bail!("adb `input text` only supports ASCII; install ADBKeyboard for unicode input");
+        }
+        // Long strings are sent in chunks: `input text` drops characters on very long input.
+        for chunk in text.as_bytes().chunks(60) {
+            let s = std::str::from_utf8(chunk).unwrap_or_default();
+            self.shell(&format!("input text '{}'", escape_input(s)))?;
+        }
+        Ok(())
+    }
+
+    fn clear_text(&mut self, chars: usize) -> Result<()> {
+        let n = chars.clamp(1, 250);
+        let dels = vec!["67"; n].join(" ");
+        self.shell(&format!("input keyevent 123; input keyevent {dels}")).map(|_| ())
+    }
+
+    fn press(&mut self, key: Key) -> Result<()> {
+        let code = match key {
+            Key::Back => 4,
+            Key::Home => 3,
+            Key::Enter => 66,
+            Key::Delete => 67,
+        };
+        self.shell(&format!("input keyevent {code}")).map(|_| ())
+    }
+
+    fn launch(&mut self, app: &str, clear_state: bool) -> Result<()> {
+        if clear_state {
+            self.shell(&format!("pm clear {app}"))?;
+        }
+        let out = self.shell(&format!("monkey -p {app} -c android.intent.category.LAUNCHER 1"))?;
+        if out.contains("No activities found") || out.contains("monkey aborted") {
+            bail!("could not launch {app}: is it installed? ({})", out.trim());
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, app: &str) -> Result<()> {
+        self.shell(&format!("am force-stop {app}")).map(|_| ())
+    }
+
+    fn install(&mut self, path: &str) -> Result<()> {
+        self.raw(&["install", "-r", "-g", path]).map(|_| ())
+    }
+
+    fn open_link(&mut self, url: &str) -> Result<()> {
+        let url = url.replace('\'', "'\\''");
+        self.shell(&format!("am start -a android.intent.action.VIEW -d '{url}'")).map(|_| ())
+    }
+
+    fn is_running(&mut self, app: &str) -> Result<bool> {
+        Ok(!self.shell(&format!("pidof {app} || true"))?.trim().is_empty())
+    }
+
+    fn in_foreground(&mut self, app: &str) -> Result<Option<bool>> {
+        let out = self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")?;
+        if out.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(out.contains(app)))
+    }
+
+    fn begin_crash_watch(&mut self, _app: &str) -> Result<()> {
+        self.anr_seen = 0;
+        self.raw(&["logcat", "-b", "crash", "-c"]).map(|_| ())
+    }
+
+    fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>> {
+        let log = String::from_utf8_lossy(&self.raw(&["logcat", "-b", "crash", "-d"])?).to_string();
+        let mut v = parse_crashes(&log, app);
+        if !v.is_empty() {
+            // Clear so each crash is only reported once.
+            let _ = self.raw(&["logcat", "-b", "crash", "-c"]);
+        }
+        let anr = String::from_utf8_lossy(&self.raw(&["logcat", "-d", "-s", "ActivityManager:E"])?).to_string();
+        let anrs: Vec<&str> = anr.lines().filter(|l| l.contains(&format!("ANR in {app}"))).collect();
+        for l in anrs.iter().skip(self.anr_seen) {
+            let details: Vec<&str> = anr.lines().skip_while(|x| x != l).take(12).collect();
+            v.push(CrashReport { kind: "anr".into(), summary: l.trim().to_string(), details: details.join("\n") });
+        }
+        self.anr_seen = anrs.len();
+        Ok(v)
+    }
+
+    fn read_logs(&mut self, tags: &[String]) -> Result<String> {
+        let mut args = vec!["logcat", "-d", "-v", "threadtime", "-s"];
+        let specs: Vec<String> = tags.iter().map(|t| format!("{t}:*")).collect();
+        args.extend(specs.iter().map(String::as_str));
+        Ok(String::from_utf8_lossy(&self.raw(&args)?).to_string())
+    }
+
+    fn clear_logs(&mut self) -> Result<()> {
+        self.raw(&["logcat", "-c"]).map(|_| ())
+    }
+
+    fn set_proxy(&mut self, port: Option<u16>) -> Result<()> {
+        match port {
+            Some(p) => {
+                // `adb reverse` makes host 127.0.0.1:p reachable on emulators *and* USB devices.
+                self.raw(&["reverse", &format!("tcp:{p}"), &format!("tcp:{p}")])?;
+                self.shell(&format!("settings put global http_proxy 127.0.0.1:{p}"))?;
+                self.proxy_port = Some(p);
+            }
+            None => {
+                self.shell("settings put global http_proxy :0")?;
+                if let Some(p) = self.proxy_port.take() {
+                    let _ = self.raw(&["reverse", "--remove", &format!("tcp:{p}")]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn install_ca(&mut self, pem_path: &str) -> Result<String> {
+        self.raw(&["push", pem_path, "/sdcard/Download/graphine-ca.crt"])?;
+        let _ = self.shell("am start -a android.settings.SECURITY_SETTINGS");
+        Ok("Pushed CA to /sdcard/Download/graphine-ca.crt. On the device: Settings → Security → Encryption & credentials → Install a certificate → CA certificate → graphine-ca.crt.\n\
+            Your debug build must trust user CAs: add <debug-overrides><trust-anchors><certificates src=\"user\"/></trust-anchors></debug-overrides> to network_security_config.xml.\n\
+            Zero-setup alternative: set `network.capture: logcat` and enable OkHttp HttpLoggingInterceptor (Level.BODY) in debug builds."
+            .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XML: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
+<node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.x" content-desc="" clickable="false" enabled="true" scrollable="false" bounds="[0,0][1080,2400]">
+  <node index="0" text="Login" resource-id="com.x:id/login" class="android.widget.Button" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,200][980,320]" />
+  <node index="1" text="" resource-id="com.x:id/email" class="android.widget.EditText" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,400][980,520]" />
+</node></hierarchy>"#;
+
+    #[test]
+    fn parses_hierarchy() {
+        let els = parse_hierarchy(XML).unwrap();
+        assert_eq!(els.len(), 3);
+        assert_eq!(els[1].text, "Login");
+        assert!(els[1].clickable);
+        assert_eq!(els[1].bounds, Rect { x1: 100, y1: 200, x2: 980, y2: 320 });
+        assert!(els[2].editable);
+        assert_eq!(els[1].depth, 1);
+    }
+
+    #[test]
+    fn parses_crash() {
+        let log = "--------- beginning of crash\n\
+12-08 10:00:00.000  1234  1234 E AndroidRuntime: FATAL EXCEPTION: main\n\
+12-08 10:00:00.000  1234  1234 E AndroidRuntime: Process: com.x, PID: 1234\n\
+12-08 10:00:00.000  1234  1234 E AndroidRuntime: java.lang.NullPointerException: user was null\n\
+12-08 10:00:00.000  1234  1234 E AndroidRuntime: \tat com.x.login.LoginViewModel.submit(LoginViewModel.kt:42)\n";
+        let c = parse_crashes(log, "com.x");
+        assert_eq!(c.len(), 1);
+        assert!(c[0].summary.contains("NullPointerException"));
+        assert!(c[0].details.contains("LoginViewModel.kt:42"));
+        assert!(parse_crashes(log, "com.other").is_empty());
+    }
+
+    #[test]
+    fn escapes_text() {
+        assert_eq!(escape_input("a b'c"), "a%sb'\\''c");
+    }
+}

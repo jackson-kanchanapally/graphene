@@ -1,0 +1,18 @@
+# A graphine flow (test case). Run: graphine run graphine/flows/example-login.yaml --pdf
+name: Login — happy path
+feature: Authentication
+env:
+  EMAIL: qa@example.com
+  PASSWORD: ${TEST_PASSWORD}     # read from the environment
+steps:
+  - launch: { clear_state: true }
+  - tap: "Sign in"                      # text, content description or id
+  - input: { into: { id: email }, text: "${EMAIL}" }
+  - input: { into: "Password", text: "${PASSWORD}" }
+  - tap: { text: "Continue" }
+  - wait_for: { text: "Home", timeout: 15s }
+  - expect_api: { url_contains: /auth/login, status: 200 }
+  - assert_not_visible: "Something went wrong"
+  - scroll_to: "Settings"
+  - screenshot: home after login
+  - check_ui

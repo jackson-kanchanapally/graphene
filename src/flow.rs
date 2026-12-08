@@ -1,0 +1,419 @@
+//! Flow (test case) format. A flow is YAML:
+//!
+//! ```yaml
+//! name: Login happy path
+//! feature: Authentication
+//! env: { EMAIL: qa@example.com }
+//! steps:
+//!   - launch: { clear_state: true }
+//!   - tap: "Sign in"
+//!   - input: { into: { id: email }, text: "${EMAIL}" }
+//!   - assert_visible: "Welcome"
+//! ```
+
+use anyhow::{Context, Result, bail};
+use serde_yaml::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::device::Key;
+use crate::ui::Selector;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Dir {
+    pub fn parse(s: &str) -> Result<Dir> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "up" => Dir::Up,
+            "down" => Dir::Down,
+            "left" => Dir::Left,
+            "right" => Dir::Right,
+            o => bail!("unknown direction `{o}` (up|down|left|right)"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Launch {
+        clear_state: bool,
+    },
+    Stop,
+    Install(String),
+    Tap(Selector),
+    LongPress(Selector),
+    Input {
+        target: Option<Selector>,
+        text: String,
+        clear: bool,
+        enter: bool,
+    },
+    /// Finger direction: `Up` scrolls content down.
+    Swipe(Dir),
+    SwipePoints {
+        from: Selector,
+        to: Selector,
+        ms: u64,
+    },
+    ScrollTo {
+        target: Selector,
+        dir: Dir,
+        max: usize,
+    },
+    Press(Key),
+    Wait(u64),
+    WaitFor {
+        target: Selector,
+        timeout: Option<u64>,
+    },
+    AssertVisible {
+        target: Selector,
+        timeout: Option<u64>,
+    },
+    AssertNotVisible {
+        target: Selector,
+        timeout: Option<u64>,
+    },
+    Screenshot(Option<String>),
+    OpenLink(String),
+    ExpectApi {
+        url_contains: String,
+        method: Option<String>,
+        status: Option<u16>,
+        timeout: Option<u64>,
+    },
+    CheckUi,
+    Note(String),
+}
+
+impl Action {
+    pub fn describe(&self) -> String {
+        match self {
+            Action::Launch { clear_state } => {
+                if *clear_state {
+                    "Launch app (fresh state)".into()
+                } else {
+                    "Launch app".into()
+                }
+            }
+            Action::Stop => "Stop app".into(),
+            Action::Install(p) => format!("Install {p}"),
+            Action::Tap(s) => format!("Tap {}", s.describe()),
+            Action::LongPress(s) => format!("Long-press {}", s.describe()),
+            Action::Input { target, text, .. } => {
+                let shown = if text.len() > 40 { format!("{}…", &text[..40]) } else { text.clone() };
+                match target {
+                    Some(t) => format!("Type \"{shown}\" into {}", t.describe()),
+                    None => format!("Type \"{shown}\""),
+                }
+            }
+            Action::Swipe(d) => format!("Swipe {d:?}").to_lowercase().replacen("swipe", "Swipe", 1),
+            Action::SwipePoints { from, to, .. } => format!("Swipe {} → {}", from.describe(), to.describe()),
+            Action::ScrollTo { target, .. } => format!("Scroll to {}", target.describe()),
+            Action::Press(k) => format!("Press {k:?}"),
+            Action::Wait(ms) => format!("Wait {ms} ms"),
+            Action::WaitFor { target, .. } => format!("Wait for {}", target.describe()),
+            Action::AssertVisible { target, .. } => format!("Verify {} is visible", target.describe()),
+            Action::AssertNotVisible { target, .. } => format!("Verify {} is not visible", target.describe()),
+            Action::Screenshot(n) => format!("Screenshot{}", n.as_ref().map(|n| format!(" \"{n}\"")).unwrap_or_default()),
+            Action::OpenLink(u) => format!("Open link {u}"),
+            Action::ExpectApi { url_contains, method, status, .. } => format!(
+                "Expect API {}{}{}",
+                method.as_ref().map(|m| format!("{m} ")).unwrap_or_default(),
+                url_contains,
+                status.map(|s| format!(" → {s}")).unwrap_or_default()
+            ),
+            Action::CheckUi => "Run UI checks".into(),
+            Action::Note(n) => n.clone(),
+        }
+    }
+
+    /// Does this action change device state (so the screen must settle)?
+    pub fn mutates(&self) -> bool {
+        !matches!(
+            self,
+            Action::Wait(_)
+                | Action::WaitFor { .. }
+                | Action::AssertVisible { .. }
+                | Action::AssertNotVisible { .. }
+                | Action::Screenshot(_)
+                | Action::ExpectApi { .. }
+                | Action::CheckUi
+                | Action::Note(_)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // description/tags/source are parsed for tooling and future filters
+pub struct Flow {
+    pub name: String,
+    pub feature: Option<String>,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub steps: Vec<Action>,
+    pub continue_on_failure: bool,
+    pub source: Option<PathBuf>,
+}
+
+pub fn parse_ms(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
+        Value::String(s) => {
+            let s = s.trim();
+            if let Some(x) = s.strip_suffix("ms") {
+                x.trim().parse().ok()
+            } else if let Some(x) = s.strip_suffix('s') {
+                x.trim().parse::<f64>().ok().map(|f| (f * 1000.0) as u64)
+            } else {
+                s.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    v.as_mapping().and_then(|m| m.get(Value::String(k.into())))
+}
+
+fn get_str(v: &Value, k: &str) -> Option<String> {
+    get(v, k).and_then(|x| match x {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    })
+}
+
+fn get_bool(v: &Value, k: &str) -> Option<bool> {
+    get(v, k).and_then(Value::as_bool)
+}
+
+fn target_of(v: &Value) -> Result<Selector> {
+    // Either the value itself is a selector, or it nests one under target/into/element.
+    for k in ["target", "into", "element", "on"] {
+        if let Some(t) = get(v, k) {
+            return Selector::from_yaml(t);
+        }
+    }
+    Selector::from_yaml(v)
+}
+
+/// Expand `${VAR}` in every string of a YAML value.
+fn expand(v: &Value, vars: &HashMap<String, String>) -> Value {
+    match v {
+        Value::String(s) => Value::String(crate::util::expand_vars(s, vars)),
+        Value::Sequence(seq) => Value::Sequence(seq.iter().map(|x| expand(x, vars)).collect()),
+        Value::Mapping(m) => Value::Mapping(m.iter().map(|(k, x)| (k.clone(), expand(x, vars))).collect()),
+        o => o.clone(),
+    }
+}
+
+pub fn parse_step(step: &Value) -> Result<Action> {
+    let (key, val) = match step {
+        Value::String(s) => (s.trim().to_string(), Value::Null),
+        Value::Mapping(m) if !m.is_empty() => {
+            let (k, v) = m.iter().next().unwrap();
+            (k.as_str().context("step key must be a string")?.to_string(), v.clone())
+        }
+        o => bail!("invalid step: {o:?}"),
+    };
+    let key = key.to_ascii_lowercase().replace([' ', '-'], "_");
+    let timeout = get(&val, "timeout").and_then(parse_ms);
+    Ok(match key.as_str() {
+        "launch" | "launch_app" | "open_app" | "start" => {
+            Action::Launch { clear_state: get_bool(&val, "clear_state").or(val.as_bool()).unwrap_or(false) }
+        }
+        "stop" | "stop_app" | "kill" | "close_app" => Action::Stop,
+        "install" => Action::Install(val.as_str().context("install needs a path")?.into()),
+        "tap" | "click" | "press_on" => Action::Tap(target_of(&val)?),
+        "long_press" | "longpress" => Action::LongPress(target_of(&val)?),
+        "input" | "type" | "enter_text" | "fill" => match &val {
+            Value::String(s) => Action::Input { target: None, text: s.clone(), clear: false, enter: false },
+            _ => {
+                let text = get_str(&val, "text").or_else(|| get_str(&val, "value")).context("input needs `text`")?;
+                let target =
+                    ["into", "target", "field", "element"].iter().find_map(|k| get(&val, k)).map(Selector::from_yaml).transpose()?;
+                Action::Input {
+                    clear: get_bool(&val, "clear").unwrap_or(target.is_some()),
+                    enter: get_bool(&val, "enter").unwrap_or(false),
+                    target,
+                    text,
+                }
+            }
+        },
+        "swipe" => match &val {
+            Value::String(s) => Action::Swipe(Dir::parse(s)?),
+            _ => {
+                if let Some(d) = get_str(&val, "direction") {
+                    Action::Swipe(Dir::parse(&d)?)
+                } else {
+                    let pt = |k| -> Result<Selector> {
+                        Ok(Selector { point: Some(get_str(&val, k).with_context(|| format!("swipe needs `{k}`"))?), ..Default::default() })
+                    };
+                    Action::SwipePoints { from: pt("from")?, to: pt("to")?, ms: get(&val, "duration").and_then(parse_ms).unwrap_or(300) }
+                }
+            }
+        },
+        "scroll" => match &val {
+            // "scroll: down" = scroll content down = finger swipes up.
+            Value::String(s) => Action::Swipe(match Dir::parse(s)? {
+                Dir::Down => Dir::Up,
+                Dir::Up => Dir::Down,
+                d => d,
+            }),
+            _ => Action::Swipe(Dir::Up),
+        },
+        "scroll_to" | "scroll_until_visible" => Action::ScrollTo {
+            target: target_of(&val)?,
+            dir: get_str(&val, "direction")
+                .map(|d| Dir::parse(&d))
+                .transpose()?
+                .map(|d| match d {
+                    Dir::Down => Dir::Up,
+                    Dir::Up => Dir::Down,
+                    x => x,
+                })
+                .unwrap_or(Dir::Up),
+            max: get(&val, "max").and_then(Value::as_u64).unwrap_or(10) as usize,
+        },
+        "back" => Action::Press(Key::Back),
+        "home" => Action::Press(Key::Home),
+        "enter" | "submit" => Action::Press(Key::Enter),
+        "press" | "key" => Action::Press(match val.as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+            "back" => Key::Back,
+            "home" => Key::Home,
+            "enter" | "return" => Key::Enter,
+            "delete" | "backspace" => Key::Delete,
+            o => bail!("unknown key `{o}`"),
+        }),
+        "wait" | "sleep" | "pause" => Action::Wait(parse_ms(&val).unwrap_or(1000)),
+        "wait_for" | "wait_until_visible" => Action::WaitFor { target: target_of(&val)?, timeout },
+        "assert_visible" | "assert" | "see" | "expect_visible" | "verify" => Action::AssertVisible { target: target_of(&val)?, timeout },
+        "assert_not_visible" | "dont_see" | "expect_not_visible" => Action::AssertNotVisible { target: target_of(&val)?, timeout },
+        "screenshot" | "capture" => Action::Screenshot(val.as_str().map(str::to_string)),
+        "open_link" | "deeplink" | "deep_link" | "open_url" => Action::OpenLink(val.as_str().context("open_link needs a URL")?.into()),
+        "expect_api" | "assert_api" => Action::ExpectApi {
+            url_contains: get_str(&val, "url_contains")
+                .or_else(|| get_str(&val, "url"))
+                .or_else(|| val.as_str().map(str::to_string))
+                .context("expect_api needs `url_contains`")?,
+            method: get_str(&val, "method").map(|m| m.to_uppercase()),
+            status: get(&val, "status").and_then(Value::as_u64).map(|s| s as u16),
+            timeout,
+        },
+        "check_ui" | "check" | "assert_no_ui_issues" => Action::CheckUi,
+        "note" | "comment" | "step" => Action::Note(val.as_str().unwrap_or("").into()),
+        other => bail!("unknown step `{other}`"),
+    })
+}
+
+pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
+    let doc: Value = serde_yaml::from_str(text).context("flow is not valid YAML")?;
+    // A bare list of steps is also accepted.
+    let (meta, steps) = match &doc {
+        Value::Sequence(s) => (Value::Null, s.clone()),
+        _ => (doc.clone(), get(&doc, "steps").and_then(Value::as_sequence).cloned().context("flow needs `steps:`")?),
+    };
+    let mut vars = HashMap::new();
+    if let Some(Value::Mapping(m)) = get(&meta, "env") {
+        for (k, v) in m {
+            if let (Some(k), Some(v)) =
+                (k.as_str(), v.as_str().map(str::to_string).or_else(|| Some(serde_yaml::to_string(v).ok()?.trim().to_string())))
+            {
+                vars.insert(k.to_string(), v);
+            }
+        }
+    }
+    let mut actions = vec![];
+    for (i, s) in steps.iter().enumerate() {
+        actions.push(parse_step(&expand(s, &vars)).with_context(|| format!("step {}", i + 1))?);
+    }
+    let fallback_name = source.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "inline flow".into());
+    Ok(Flow {
+        name: get_str(&meta, "name").unwrap_or(fallback_name),
+        feature: get_str(&meta, "feature"),
+        description: get_str(&meta, "description"),
+        tags: get(&meta, "tags")
+            .and_then(Value::as_sequence)
+            .map(|s| s.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        steps: actions,
+        continue_on_failure: get_bool(&meta, "continue_on_failure").unwrap_or(false),
+        source: source.map(Path::to_path_buf),
+    })
+}
+
+/// Expand files/directories into flow files (YAML, or plain-text scenarios).
+pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for p in paths {
+        if p.is_dir() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for e in entries {
+                if e.is_dir() {
+                    out.extend(collect_files(&[e]));
+                } else if matches!(e.extension().and_then(|x| x.to_str()), Some("yaml" | "yml" | "md" | "txt")) {
+                    out.push(e);
+                }
+            }
+        } else {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flow() {
+        let f = parse_flow(
+            r#"
+name: Login
+feature: Auth
+env: { EMAIL: qa@x.com }
+steps:
+  - launch: { clear_state: true }
+  - tap: "Sign in"
+  - input: { into: { id: email }, text: "${EMAIL}" }
+  - type: "hello"
+  - swipe: up
+  - scroll_to: "Terms"
+  - back
+  - wait: 2s
+  - assert_visible: { text: "Welcome", timeout: 10000 }
+  - expect_api: { url_contains: /login, status: 200 }
+"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(f.name, "Login");
+        assert_eq!(f.steps.len(), 10);
+        match &f.steps[2] {
+            Action::Input { text, clear, target, .. } => {
+                assert_eq!(text, "qa@x.com");
+                assert!(*clear);
+                assert_eq!(target.as_ref().unwrap().id.as_deref(), Some("email"));
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(f.steps[7], Action::Wait(2000)));
+        assert!(matches!(f.steps[8], Action::AssertVisible { timeout: Some(10000), .. }));
+    }
+
+    #[test]
+    fn rejects_unknown() {
+        assert!(parse_flow("steps:\n  - fly: away\n", None).is_err());
+    }
+}

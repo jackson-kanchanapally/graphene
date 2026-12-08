@@ -1,0 +1,48 @@
+[package]
+name = "graphine"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight AI-native mobile app tester for Android & iOS: flows, autonomous exploration, evidence, triage, PDF reports, MCP server."
+license = "MIT"
+readme = "README.md"
+keywords = ["testing", "android", "ios", "mcp", "automation"]
+categories = ["development-tools::testing", "command-line-utilities"]
+rust-version = "1.85"
+# repository = "https://github.com/<org>/graphine"   # set when the repo is published
+exclude = ["test-findings/", ".github/"]
+
+[[bin]]
+name = "graphine"
+path = "src/main.rs"
+
+[features]
+default = ["proxy", "ai"]
+# Built-in HTTP(S) MITM proxy used to capture API request/response logs.
+proxy = ["dep:rustls", "dep:rcgen", "dep:webpki-roots"]
+# Built-in AI agent for free-form plain-English scenarios (optional: AI
+# harnesses can drive graphine over MCP without it).
+ai = ["dep:ureq", "dep:rustls"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+roxmltree = "0.20"
+regex-lite = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"

@@ -1,0 +1,249 @@
+//! Device abstraction. Each platform implements [`Device`]; everything above
+//! this layer (flows, explorer, MCP, checks) is platform independent.
+//!
+//! Adding a platform (e.g. HarmonyOS, a web driver) means implementing this
+//! trait and wiring it into [`connect`] / [`list_devices`].
+
+pub mod android;
+pub mod ios;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Android,
+    Ios,
+}
+
+impl std::fmt::Display for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Platform::Android => "android",
+            Platform::Ios => "ios",
+        })
+    }
+}
+
+impl std::str::FromStr for Platform {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "android" => Ok(Platform::Android),
+            "ios" | "iphone" => Ok(Platform::Ios),
+            other => bail!("unknown platform `{other}` (expected android|ios)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct Rect {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+}
+
+impl Rect {
+    pub fn w(&self) -> i32 {
+        self.x2 - self.x1
+    }
+    pub fn h(&self) -> i32 {
+        self.y2 - self.y1
+    }
+    pub fn area(&self) -> i64 {
+        (self.w().max(0) as i64) * (self.h().max(0) as i64)
+    }
+    pub fn center(&self) -> (i32, i32) {
+        ((self.x1 + self.x2) / 2, (self.y1 + self.y2) / 2)
+    }
+    pub fn intersection(&self, o: &Rect) -> i64 {
+        let w = (self.x2.min(o.x2) - self.x1.max(o.x1)).max(0) as i64;
+        let h = (self.y2.min(o.y2) - self.y1.max(o.y1)).max(0) as i64;
+        w * h
+    }
+    pub fn contains(&self, o: &Rect) -> bool {
+        self.x1 <= o.x1 && self.y1 <= o.y1 && self.x2 >= o.x2 && self.y2 >= o.y2
+    }
+    pub fn scale(&self, f: f32) -> Rect {
+        Rect {
+            x1: (self.x1 as f32 * f) as i32,
+            y1: (self.y1 as f32 * f) as i32,
+            x2: (self.x2 as f32 * f) as i32,
+            y2: (self.y2 as f32 * f) as i32,
+        }
+    }
+}
+
+/// One node of the accessibility / view hierarchy, flattened.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Element {
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub text: String,
+    /// resource-id (Android) / accessibilityIdentifier (iOS)
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub id: String,
+    /// content-desc (Android) / accessibility label (iOS)
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub desc: String,
+    pub class: String,
+    pub bounds: Rect,
+    pub clickable: bool,
+    pub enabled: bool,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub scrollable: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub password: bool,
+    /// Has a scrollable ancestor (used to avoid off-screen false positives).
+    #[serde(default)]
+    pub in_scroll: bool,
+    #[serde(default)]
+    pub depth: usize,
+}
+
+impl Element {
+    /// Human-friendly label: text, else description, else short id, else class.
+    pub fn label(&self) -> String {
+        if !self.text.trim().is_empty() {
+            self.text.trim().to_string()
+        } else if !self.desc.trim().is_empty() {
+            self.desc.trim().to_string()
+        } else if !self.id.is_empty() {
+            self.short_id().to_string()
+        } else {
+            self.short_class().to_string()
+        }
+    }
+    pub fn short_id(&self) -> &str {
+        self.id.rsplit('/').next().unwrap_or(&self.id)
+    }
+    pub fn short_class(&self) -> &str {
+        self.class.rsplit('.').next().unwrap_or(&self.class)
+    }
+    pub fn summary(&self) -> String {
+        let mut s = format!("{} \"{}\"", self.short_class(), self.label());
+        if !self.id.is_empty() {
+            s.push_str(&format!(" id={}", self.short_id()));
+        }
+        s.push_str(&format!(" bounds=[{},{}][{},{}]", self.bounds.x1, self.bounds.y1, self.bounds.x2, self.bounds.y2));
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Key {
+    Back,
+    Home,
+    Enter,
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub platform: Platform,
+    pub name: String,
+    pub os_version: String,
+    /// emulator | simulator | physical
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrashReport {
+    /// crash | anr
+    pub kind: String,
+    pub summary: String,
+    pub details: String,
+}
+
+/// Everything graphine needs from a device. Coordinates are in the same unit
+/// space as [`Element::bounds`] (pixels on Android, points on iOS).
+pub trait Device: Send {
+    fn info(&self) -> &DeviceInfo;
+    fn platform(&self) -> Platform {
+        self.info().platform
+    }
+    /// Screen size in element coordinate units.
+    fn screen_size(&mut self) -> Result<(i32, i32)>;
+    /// Element units per density-independent unit (dp/pt).
+    fn density(&mut self) -> f32;
+    /// Screenshot pixels per element coordinate unit.
+    fn screenshot_scale(&mut self) -> f32 {
+        1.0
+    }
+    fn hierarchy(&mut self) -> Result<Vec<Element>>;
+    /// PNG bytes.
+    fn screenshot(&mut self) -> Result<Vec<u8>>;
+    fn tap(&mut self, x: i32, y: i32) -> Result<()>;
+    fn long_press(&mut self, x: i32, y: i32, ms: u64) -> Result<()>;
+    fn swipe(&mut self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<()>;
+    fn input_text(&mut self, text: &str) -> Result<()>;
+    fn clear_text(&mut self, chars: usize) -> Result<()>;
+    fn press(&mut self, key: Key) -> Result<()>;
+    fn launch(&mut self, app: &str, clear_state: bool) -> Result<()>;
+    fn stop(&mut self, app: &str) -> Result<()>;
+    fn install(&mut self, path: &str) -> Result<()>;
+    fn open_link(&mut self, url: &str) -> Result<()>;
+    /// Is the app currently running (process alive)?
+    fn is_running(&mut self, app: &str) -> Result<bool>;
+    /// Is the app in the foreground? `None` when the platform can't tell.
+    fn in_foreground(&mut self, app: &str) -> Result<Option<bool>>;
+    /// Reset crash buffers so only new crashes are reported.
+    fn begin_crash_watch(&mut self, app: &str) -> Result<()>;
+    fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>>;
+    /// Raw log lines for the given tags (used for logcat network capture).
+    fn read_logs(&mut self, _tags: &[String]) -> Result<String> {
+        Ok(String::new())
+    }
+    fn clear_logs(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Route device HTTP traffic through `127.0.0.1:port` (None = restore).
+    fn set_proxy(&mut self, port: Option<u16>) -> Result<()>;
+    /// Install a CA certificate (PEM) so the MITM proxy is trusted.
+    fn install_ca(&mut self, pem_path: &str) -> Result<String>;
+}
+
+/// All attached devices / booted simulators.
+pub fn list_devices() -> Vec<DeviceInfo> {
+    let mut v = android::list().unwrap_or_default();
+    v.extend(ios::list().unwrap_or_default());
+    v
+}
+
+/// Pick and connect to a device.
+pub fn connect(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<Box<dyn Device>> {
+    let platform = platform.or(cfg.platform);
+    let wanted = device.map(str::to_string).or_else(|| cfg.device.clone());
+    let devices = list_devices();
+    if devices.is_empty() {
+        bail!(
+            "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). Run `graphine doctor` for details."
+        );
+    }
+    let pick = devices
+        .iter()
+        .filter(|d| platform.is_none_or(|p| d.platform == p))
+        .filter(|d| wanted.as_ref().is_none_or(|w| &d.id == w || d.name.eq_ignore_ascii_case(w)))
+        .find(|d| {
+            // Without an explicit platform, prefer one the app is configured for.
+            platform.is_some() || cfg.app_id(d.platform).is_some() || cfg.app.android.is_none() && cfg.app.ios.is_none()
+        })
+        .cloned();
+    let Some(info) = pick else {
+        let list: Vec<String> = devices.iter().map(|d| format!("{} ({}, {})", d.id, d.platform, d.name)).collect();
+        bail!("no matching device for platform={platform:?} device={wanted:?}. Available: {}", list.join(", "));
+    };
+    Ok(match info.platform {
+        Platform::Android => Box::new(android::Android::new(info)?),
+        Platform::Ios => Box::new(ios::Ios::new(info)?),
+    })
+}

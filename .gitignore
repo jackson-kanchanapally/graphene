@@ -1,0 +1,4 @@
+/target
+test-findings/
+*.pdf
+.DS_Store

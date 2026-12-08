@@ -1,0 +1,449 @@
+//! API traffic capture and triage.
+//!
+//! Sources: the built-in MITM proxy (full bodies, any platform) or OkHttp
+//! logcat output (Android, zero setup). Every exchange is classified to
+//! decide whether a failure belongs to the client or the backend.
+
+pub mod logcat;
+#[cfg(feature = "proxy")]
+pub mod proxy;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::config::{CaptureMode, NetworkConfig};
+use crate::device::{Device, Platform};
+use crate::findings::{BackendEvidence, Category, Owner, Severity};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Exchange {
+    pub id: u64,
+    pub started_ms: u64,
+    pub duration_ms: u64,
+    pub method: String,
+    pub url: String,
+    pub req_headers: Vec<(String, String)>,
+    pub req_body: String,
+    /// 0 = no response (connection error / timeout).
+    pub status: u16,
+    pub resp_headers: Vec<(String, String)>,
+    pub resp_body: String,
+    pub error: Option<String>,
+    pub source: String,
+}
+
+impl Exchange {
+    pub fn host(&self) -> &str {
+        let rest = self.url.split("://").nth(1).unwrap_or(&self.url);
+        rest.split(['/', '?']).next().unwrap_or(rest)
+    }
+    pub fn path(&self) -> &str {
+        let rest = self.url.split("://").nth(1).unwrap_or(&self.url);
+        rest.find('/').map(|i| &rest[i..]).unwrap_or("/")
+    }
+    pub fn header(&self, h: &[(String, String)], name: &str) -> Option<String> {
+        h.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    }
+}
+
+/// Body text kept per exchange (bytes).
+pub const MAX_BODY: usize = 64 * 1024;
+
+pub fn body_text(bytes: &[u8]) -> String {
+    let cut = &bytes[..bytes.len().min(MAX_BODY)];
+    if cut.iter().take(512).filter(|b| **b == 0).count() > 0 {
+        return format!("<{} bytes binary>", bytes.len());
+    }
+    let mut s = String::from_utf8_lossy(cut).to_string();
+    if bytes.len() > MAX_BODY {
+        s.push_str(&format!("\n…[{} more bytes]", bytes.len() - MAX_BODY));
+    }
+    s
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiVerdict {
+    pub category: Category,
+    pub severity: Severity,
+    pub owner: Owner,
+    pub title: String,
+    pub reason: String,
+}
+
+pub fn is_relevant(ex: &Exchange, cfg: &NetworkConfig) -> bool {
+    let host = ex.host().to_lowercase();
+    if cfg.ignore_hosts.iter().any(|h| ex.url.to_lowercase().contains(&h.to_lowercase())) {
+        return false;
+    }
+    cfg.backend_hosts.is_empty() || cfg.backend_hosts.iter().any(|h| host.ends_with(&h.to_lowercase()))
+}
+
+/// Decide whether an exchange is a problem, and whose.
+pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
+    if !is_relevant(ex, cfg) {
+        return None;
+    }
+    let ep = format!("{} {}", ex.method, ex.path().split('?').next().unwrap_or("/"));
+    let v = |cat, sev, owner, title: String, reason: &str| {
+        Some(ApiVerdict { category: cat, severity: sev, owner, title, reason: reason.into() })
+    };
+    let ctype = ex.header(&ex.resp_headers, "content-type").unwrap_or_default();
+    let has_auth = ex.header(&ex.req_headers, "authorization").is_some() || ex.header(&ex.req_headers, "cookie").is_some();
+    let path_bug = ["null", "undefined", "NaN", "%7B", "{", "}"].iter().any(|t| ex.path().contains(t));
+
+    match ex.status {
+        0 => {
+            let err = ex.error.clone().unwrap_or_else(|| "no response".into());
+            let client_side =
+                err.contains("UnknownHost") || err.contains("Cleartext") || err.contains("SSL") || err.contains("certificate");
+            if client_side {
+                v(
+                    Category::Api,
+                    Severity::High,
+                    Owner::Client,
+                    format!("Request failed before reaching server: {ep}"),
+                    &format!("{err} — DNS, cleartext-traffic policy or TLS configuration in the app."),
+                )
+            } else {
+                v(
+                    Category::Api,
+                    Severity::High,
+                    Owner::Backend,
+                    format!("No response / timeout: {ep}"),
+                    &format!("{err} — server unreachable or too slow."),
+                )
+            }
+        }
+        s if s >= 500 => v(
+            Category::Api,
+            if s == 501 { Severity::Medium } else { Severity::High },
+            Owner::Backend,
+            format!("Server error {s}: {ep}"),
+            "5xx responses are server-side failures.",
+        ),
+        429 => v(
+            Category::Api,
+            Severity::Medium,
+            Owner::Backend,
+            format!("Rate limited (429): {ep}"),
+            "Server throttled the app during a normal test flow; check limits (or the app is retrying too aggressively).",
+        ),
+        401 | 403 if !has_auth => v(
+            Category::Api,
+            Severity::High,
+            Owner::Client,
+            format!("Unauthenticated request ({}): {ep}", ex.status),
+            "The app sent no Authorization/Cookie header to a protected endpoint.",
+        ),
+        401 | 403 => v(
+            Category::Api,
+            Severity::High,
+            Owner::Backend,
+            format!("Credentials rejected ({}): {ep}", ex.status),
+            "The app sent credentials but the server rejected them. Verify the token is valid; if it is expired the client should refresh it.",
+        ),
+        404 if path_bug => v(
+            Category::Api,
+            Severity::High,
+            Owner::Client,
+            format!("Malformed URL (404): {ep}"),
+            "The request path contains an unresolved value (null/undefined/template), so the client built the URL wrong.",
+        ),
+        404 => v(
+            Category::Api,
+            Severity::Medium,
+            Owner::Backend,
+            format!("Endpoint not found (404): {ep}"),
+            "Endpoint missing on this backend/environment, or the app targets an old API version.",
+        ),
+        405 => v(
+            Category::Api,
+            Severity::Medium,
+            Owner::Client,
+            format!("Wrong HTTP method (405): {ep}"),
+            "The app uses an HTTP method the endpoint does not accept.",
+        ),
+        400 | 409 | 413 | 415 | 422 => v(
+            Category::Api,
+            Severity::Medium,
+            Owner::Client,
+            format!("Request rejected ({}): {ep}", ex.status),
+            "The server rejected the request payload; the client sends invalid or incomplete data (see the response body for the validation message).",
+        ),
+        s if (400..500).contains(&s) => {
+            v(Category::Api, Severity::Medium, Owner::Unknown, format!("Client error {s}: {ep}"), "Unexpected 4xx response.")
+        }
+        s if (200..300).contains(&s) => {
+            let body = ex.resp_body.trim();
+            if ctype.contains("json")
+                && !body.is_empty()
+                && !body.starts_with('<')
+                && serde_json::from_str::<serde_json::Value>(body).is_err()
+                && !body.contains("…[")
+            {
+                return v(
+                    Category::Api,
+                    Severity::High,
+                    Owner::Backend,
+                    format!("Invalid JSON in response: {ep}"),
+                    "Server declared JSON but returned an unparsable body.",
+                );
+            }
+            if ctype.contains("json") && body.starts_with('<') {
+                return v(
+                    Category::Api,
+                    Severity::High,
+                    Owner::Backend,
+                    format!("HTML returned instead of JSON: {ep}"),
+                    "Likely an error page from a proxy/gateway.",
+                );
+            }
+            if ex.duration_ms > cfg.slow_ms {
+                return v(
+                    Category::Performance,
+                    Severity::Low,
+                    Owner::Backend,
+                    format!("Slow response ({} ms): {ep}", ex.duration_ms),
+                    &format!("Above the {} ms threshold.", cfg.slow_ms),
+                );
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn redact(h: &[(String, String)], cfg: &NetworkConfig) -> Vec<(String, String)> {
+    h.iter()
+        .map(|(k, val)| {
+            if cfg.redact_headers.iter().any(|r| r.eq_ignore_ascii_case(k)) {
+                let keep: String = val.chars().take(10).collect();
+                (k.clone(), format!("{keep}…[redacted]"))
+            } else {
+                (k.clone(), val.clone())
+            }
+        })
+        .collect()
+}
+
+pub fn request_text(ex: &Exchange, cfg: &NetworkConfig) -> String {
+    let mut s = format!("{} {}\n", ex.method, ex.url);
+    for (k, v) in redact(&ex.req_headers, cfg) {
+        let _ = writeln!(s, "{k}: {v}");
+    }
+    if !ex.req_body.is_empty() {
+        let _ = write!(s, "\n{}\n", pretty(&ex.req_body));
+    }
+    s
+}
+
+pub fn response_text(ex: &Exchange, cfg: &NetworkConfig) -> String {
+    let mut s = if ex.status == 0 {
+        format!("NO RESPONSE: {}\n", ex.error.clone().unwrap_or_default())
+    } else {
+        format!("HTTP {} ({} ms)\n", ex.status, ex.duration_ms)
+    };
+    for (k, v) in redact(&ex.resp_headers, cfg) {
+        let _ = writeln!(s, "{k}: {v}");
+    }
+    if !ex.resp_body.is_empty() {
+        let _ = write!(s, "\n{}\n", pretty(&ex.resp_body));
+    }
+    s
+}
+
+fn pretty(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| body.to_string())
+}
+
+fn curl(ex: &Exchange, cfg: &NetworkConfig) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let mut s =
+        format!("#!/bin/sh\n# Reproduce the failing call. Redacted headers must be filled in.\ncurl -i -X {} {}", ex.method, q(&ex.url));
+    for (k, v) in redact(&ex.req_headers, cfg) {
+        if ["host", "content-length", "connection", "accept-encoding"].contains(&k.to_lowercase().as_str()) {
+            continue;
+        }
+        let _ = write!(s, " \\\n  -H {}", q(&format!("{k}: {v}")));
+    }
+    if !ex.req_body.is_empty() {
+        let _ = write!(s, " \\\n  --data-raw {}", q(&ex.req_body));
+    }
+    s.push('\n');
+    s
+}
+
+/// Save request/response/curl/json for a finding; returns evidence for it.
+pub fn save_evidence(
+    run_dir: &Path,
+    finding_id: &str,
+    ex: &Exchange,
+    cfg: &NetworkConfig,
+    excerpt_chars: usize,
+) -> Result<BackendEvidence> {
+    let rel = format!("api/{finding_id}");
+    let dir = run_dir.join(&rel);
+    std::fs::create_dir_all(&dir)?;
+    let req = request_text(ex, cfg);
+    let resp = response_text(ex, cfg);
+    std::fs::write(dir.join("request.http"), &req)?;
+    std::fs::write(dir.join("response.http"), &resp)?;
+    std::fs::write(dir.join("curl.sh"), curl(ex, cfg))?;
+    let mut red = ex.clone();
+    red.req_headers = redact(&ex.req_headers, cfg);
+    red.resp_headers = redact(&ex.resp_headers, cfg);
+    std::fs::write(dir.join("exchange.json"), serde_json::to_vec_pretty(&red)?)?;
+    Ok(BackendEvidence {
+        method: ex.method.clone(),
+        url: ex.url.clone(),
+        status: ex.status,
+        duration_ms: ex.duration_ms,
+        request_file: format!("{rel}/request.http"),
+        response_file: format!("{rel}/response.http"),
+        curl_file: format!("{rel}/curl.sh"),
+        request_excerpt: crate::util::truncate(&req, excerpt_chars),
+        response_excerpt: crate::util::truncate(&resp, excerpt_chars),
+    })
+}
+
+enum Source {
+    Off,
+    Logcat {
+        tags: Vec<String>,
+    },
+    #[cfg(feature = "proxy")]
+    Proxy(proxy::ProxyHandle),
+}
+
+/// Live capture attached to a session.
+pub struct NetworkCapture {
+    source: Source,
+    store: Arc<Mutex<Vec<Exchange>>>,
+    seen: usize,
+    pub mode: String,
+    pub notes: Vec<String>,
+}
+
+impl NetworkCapture {
+    pub fn off() -> Self {
+        NetworkCapture { source: Source::Off, store: Default::default(), seen: 0, mode: "off".into(), notes: vec![] }
+    }
+
+    pub fn start(cfg: &NetworkConfig, device: &mut dyn Device) -> Result<Self> {
+        let platform = device.platform();
+        let mode = match cfg.capture {
+            CaptureMode::Auto => match platform {
+                Platform::Android => CaptureMode::Logcat,
+                Platform::Ios if cfg.ios_system_proxy => CaptureMode::Proxy,
+                Platform::Ios => CaptureMode::Off,
+            },
+            m => m,
+        };
+        let mut nc = NetworkCapture::off();
+        match mode {
+            CaptureMode::Off | CaptureMode::Auto => {
+                nc.notes.push("Network capture is off (set `network.capture: proxy` to capture API calls).".into());
+            }
+            CaptureMode::Logcat => {
+                if platform != Platform::Android {
+                    nc.notes.push("logcat capture is Android-only; network capture disabled.".into());
+                } else {
+                    device.clear_logs()?;
+                    nc.source = Source::Logcat { tags: cfg.logcat_tags.clone() };
+                    nc.mode = "logcat".into();
+                }
+            }
+            CaptureMode::Proxy => {
+                #[cfg(feature = "proxy")]
+                {
+                    let handle = proxy::start(cfg.proxy_port, cfg.mitm, cfg.passthrough_hosts.clone(), nc.store.clone())?;
+                    if platform == Platform::Ios && !cfg.ios_system_proxy {
+                        nc.notes.push("Proxy running but iOS traffic is not routed through it: set `network.ios_system_proxy: true` or point the device's Wi-Fi proxy at this Mac.".into());
+                    } else if let Err(e) = device.set_proxy(Some(cfg.proxy_port)) {
+                        nc.notes.push(format!("Could not set device proxy: {e}"));
+                    }
+                    nc.source = Source::Proxy(handle);
+                    nc.mode = "proxy".into();
+                }
+                #[cfg(not(feature = "proxy"))]
+                nc.notes.push("graphine was built without the `proxy` feature.".into());
+            }
+        }
+        Ok(nc)
+    }
+
+    /// New exchanges since the last poll.
+    pub fn poll(&mut self, device: &mut dyn Device) -> Vec<Exchange> {
+        if let Source::Logcat { tags } = &self.source {
+            if let Ok(text) = device.read_logs(tags) {
+                let parsed = logcat::parse(&text);
+                let mut st = self.store.lock().unwrap();
+                if parsed.len() >= st.len() {
+                    *st = parsed;
+                }
+            }
+        }
+        let st = self.store.lock().unwrap();
+        let new = st[self.seen.min(st.len())..].to_vec();
+        self.seen = st.len();
+        new
+    }
+
+    pub fn all(&self) -> Vec<Exchange> {
+        self.store.lock().unwrap().clone()
+    }
+
+    pub fn stop(&mut self, device: &mut dyn Device) {
+        #[cfg(feature = "proxy")]
+        if let Source::Proxy(h) = &mut self.source {
+            let _ = device.set_proxy(None);
+            h.stop();
+        }
+        let _ = device;
+        self.source = Source::Off;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ex(status: u16, path: &str) -> Exchange {
+        Exchange { method: "POST".into(), url: format!("https://api.x.com{path}"), status, duration_ms: 120, ..Default::default() }
+    }
+
+    #[test]
+    fn triage() {
+        let cfg = NetworkConfig::default();
+        assert_eq!(classify(&ex(500, "/login"), &cfg).unwrap().owner, Owner::Backend);
+        assert_eq!(classify(&ex(422, "/login"), &cfg).unwrap().owner, Owner::Client);
+        assert_eq!(classify(&ex(404, "/users/null"), &cfg).unwrap().owner, Owner::Client);
+        assert_eq!(classify(&ex(401, "/me"), &cfg).unwrap().owner, Owner::Client);
+        let mut authed = ex(401, "/me");
+        authed.req_headers.push(("Authorization".into(), "Bearer x".into()));
+        assert_eq!(classify(&authed, &cfg).unwrap().owner, Owner::Backend);
+        assert!(classify(&ex(200, "/ok"), &cfg).is_none());
+        let mut bad = ex(200, "/feed");
+        bad.resp_headers.push(("Content-Type".into(), "application/json".into()));
+        bad.resp_body = "{\"items\": [".into();
+        assert_eq!(classify(&bad, &cfg).unwrap().owner, Owner::Backend);
+        let mut ignored = ex(500, "/collect");
+        ignored.url = "https://www.google-analytics.com/collect".into();
+        assert!(classify(&ignored, &cfg).is_none());
+    }
+
+    #[test]
+    fn redacts() {
+        let cfg = NetworkConfig::default();
+        let mut e = ex(500, "/a");
+        e.req_headers.push(("Authorization".into(), "Bearer supersecrettoken".into()));
+        assert!(request_text(&e, &cfg).contains("[redacted]"));
+        assert!(!request_text(&e, &cfg).contains("supersecrettoken"));
+    }
+}

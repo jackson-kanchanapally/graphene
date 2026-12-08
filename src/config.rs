@@ -1,0 +1,470 @@
+//! `graphine.yaml` configuration. Every field has a sensible default so an
+//! empty (or missing) config file still works.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::device::Platform;
+
+pub const CONFIG_NAMES: &[&str] = &["graphine.yaml", "graphine.yml", ".graphine.yaml"];
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Config {
+    /// Project / product name shown in reports.
+    pub project: Option<String>,
+    /// Default platform when several kinds of devices are connected.
+    pub platform: Option<Platform>,
+    /// Default device serial / UDID.
+    pub device: Option<String>,
+    pub app: AppConfig,
+    /// Where run folders (findings, screenshots, logs, PDFs) are written.
+    pub output_dir: String,
+    /// Source folders searched to point fix prompts at likely files.
+    pub source_dirs: Vec<String>,
+    pub timeouts: Timeouts,
+    pub evidence: EvidenceConfig,
+    pub network: NetworkConfig,
+    pub checks: ChecksConfig,
+    pub explore: ExploreConfig,
+    pub report: ReportConfig,
+    /// Optional built-in AI agent for plain-English scenarios (not needed
+    /// when an AI harness such as Claude Code drives graphine over MCP).
+    pub ai: AiConfig,
+    /// Where this config was loaded from (not serialized).
+    #[serde(skip)]
+    pub root: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            project: None,
+            platform: None,
+            device: None,
+            app: AppConfig::default(),
+            output_dir: "test-findings".into(),
+            source_dirs: vec![],
+            timeouts: Timeouts::default(),
+            evidence: EvidenceConfig::default(),
+            network: NetworkConfig::default(),
+            checks: ChecksConfig::default(),
+            explore: ExploreConfig::default(),
+            report: ReportConfig::default(),
+            ai: AiConfig::default(),
+            root: PathBuf::from("."),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct AppConfig {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub android: Option<AndroidApp>,
+    pub ios: Option<IosApp>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct AndroidApp {
+    pub package: String,
+    #[serde(default)]
+    pub activity: Option<String>,
+    #[serde(default)]
+    pub apk: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct IosApp {
+    pub bundle_id: String,
+    #[serde(default)]
+    pub app_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Timeouts {
+    /// Max time to wait for an element to appear.
+    pub element_ms: u64,
+    /// Max time to wait for the screen to stop changing after an action.
+    pub settle_ms: u64,
+    /// Poll interval while waiting.
+    pub poll_ms: u64,
+    pub launch_ms: u64,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self { element_ms: 8000, settle_ms: 2000, poll_ms: 200, launch_ms: 15000 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotMode {
+    EveryStep,
+    OnFailure,
+    Off,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct EvidenceConfig {
+    pub screenshots: ScreenshotMode,
+    /// Draw a box around the element that was acted on.
+    pub annotate: bool,
+}
+
+impl Default for EvidenceConfig {
+    fn default() -> Self {
+        Self { screenshots: ScreenshotMode::EveryStep, annotate: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    /// Android: logcat (zero setup). iOS: proxy if `ios_system_proxy`, else off.
+    Auto,
+    /// Built-in MITM proxy (full request/response bodies).
+    Proxy,
+    /// Parse OkHttp `HttpLoggingInterceptor` output from logcat (Android only).
+    Logcat,
+    Off,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub capture: CaptureMode,
+    pub proxy_port: u16,
+    /// Decrypt HTTPS (requires the graphine CA to be trusted by the app).
+    pub mitm: bool,
+    /// Hosts that belong to *your* backend. Empty = every non-ignored host.
+    pub backend_hosts: Vec<String>,
+    /// Hosts never reported (analytics, crash reporters...). Substring match.
+    pub ignore_hosts: Vec<String>,
+    /// Hosts tunnelled without decryption (pinned certs, websockets, gRPC).
+    pub passthrough_hosts: Vec<String>,
+    /// Responses slower than this are reported as performance issues.
+    pub slow_ms: u64,
+    pub logcat_tags: Vec<String>,
+    /// Header values masked in saved logs.
+    pub redact_headers: Vec<String>,
+    /// iOS simulator: set the macOS system proxy for the duration of a run.
+    pub ios_system_proxy: bool,
+    /// macOS network service used for `ios_system_proxy`.
+    pub macos_network_service: String,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            capture: CaptureMode::Auto,
+            proxy_port: 8899,
+            mitm: true,
+            backend_hosts: vec![],
+            ignore_hosts: [
+                "google-analytics",
+                "googletagmanager",
+                "firebaselogging",
+                "app-measurement",
+                "crashlytics",
+                "sentry.io",
+                "doubleclick",
+                "facebook.com/tr",
+                "mixpanel",
+                "segment.io",
+                "amplitude",
+                "appsflyer",
+                "branch.io",
+                "clients4.google",
+                "play.googleapis",
+                "gstatic",
+                "apple.com",
+                "icloud.com",
+                "mzstatic",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            passthrough_hosts: vec![],
+            slow_ms: 3000,
+            logcat_tags: vec!["okhttp.OkHttpClient".into(), "OkHttp".into()],
+            redact_headers: vec!["authorization".into(), "cookie".into(), "set-cookie".into(), "x-api-key".into()],
+            ios_system_proxy: false,
+            macos_network_service: "Wi-Fi".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ChecksConfig {
+    pub enabled: bool,
+    pub accessibility: bool,
+    /// Minimum touch target in dp (Android) / pt (iOS).
+    pub min_touch_target: f32,
+    /// Case-insensitive regexes for visible error messages.
+    pub error_patterns: Vec<String>,
+    /// Exact or contained strings that indicate unbound data.
+    pub placeholder_patterns: Vec<String>,
+    pub overlap: bool,
+    pub offscreen: bool,
+    pub blank_screen: bool,
+}
+
+impl Default for ChecksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            accessibility: true,
+            min_touch_target: 40.0,
+            error_patterns: vec![
+                r"something went wrong".into(),
+                r"unexpected error".into(),
+                r"an error (has )?occurred".into(),
+                r"failed to (load|fetch|connect)".into(),
+                r"(network|server|internal|unknown) error".into(),
+                r"please try again( later)?".into(),
+                r"\bexception\b".into(),
+                r"unable to (load|connect)".into(),
+            ],
+            placeholder_patterns: vec![
+                "null".into(),
+                "undefined".into(),
+                "NaN".into(),
+                "[object Object]".into(),
+                "{{".into(),
+                "%s".into(),
+                "%d".into(),
+                "lorem ipsum".into(),
+                "TODO".into(),
+            ],
+            overlap: true,
+            offscreen: true,
+            blank_screen: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ExploreConfig {
+    pub max_actions: usize,
+    pub max_depth: usize,
+    pub max_minutes: u64,
+    /// Elements whose text matches any of these are never tapped.
+    pub avoid: Vec<String>,
+    /// Text typed into empty input fields.
+    pub sample_text: String,
+    /// Keywords to prioritise (e.g. the feature under test).
+    pub focus: Vec<String>,
+}
+
+impl Default for ExploreConfig {
+    fn default() -> Self {
+        Self {
+            max_actions: 60,
+            max_depth: 6,
+            max_minutes: 10,
+            avoid: [
+                "log out",
+                "logout",
+                "sign out",
+                "delete",
+                "remove account",
+                "deactivate",
+                "pay",
+                "purchase",
+                "buy now",
+                "place order",
+                "subscribe",
+                "uninstall",
+                "reset",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            sample_text: "graphine test".into(),
+            focus: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// anthropic | openai (any OpenAI-compatible endpoint, e.g. a local model)
+    pub provider: String,
+    pub model: String,
+    /// Override the API base URL (e.g. http://localhost:11434/v1 for Ollama).
+    pub base_url: Option<String>,
+    /// Environment variable holding the API key.
+    pub api_key_env: Option<String>,
+    /// Effort level sent to Anthropic models (low|medium|high|xhigh|max).
+    pub effort: Option<String>,
+    pub max_steps: usize,
+    /// Send a screenshot with every turn (better visual bug detection).
+    pub screenshots: bool,
+    pub max_tokens: u32,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            base_url: None,
+            api_key_env: None,
+            effort: None,
+            max_steps: 40,
+            screenshots: true,
+            max_tokens: 16000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct ReportConfig {
+    pub pdf: PdfConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CustomSection {
+    pub title: String,
+    pub body: String,
+}
+
+/// Layout of the generated PDF. Sections are rendered in the listed order.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PdfConfig {
+    /// Supports {{feature}}, {{project}}, {{date}}, {{platform}}, {{app}}.
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub company: Option<String>,
+    pub author: Option<String>,
+    /// PNG or JPEG logo shown on the cover.
+    pub logo: Option<String>,
+    /// A4 | Letter
+    pub page_size: String,
+    pub primary_color: String,
+    /// cover, summary, environment, custom, test_steps, findings,
+    /// backend_issues, fix_prompts, screenshots, sign_off
+    pub sections: Vec<String>,
+    /// id, severity, category, owner, title, description, steps, screen,
+    /// evidence, fix_prompt, backend
+    pub finding_fields: Vec<String>,
+    /// Inline a screenshot next to each test step.
+    pub step_screenshots: bool,
+    pub screenshots_per_row: usize,
+    pub max_log_chars: usize,
+    pub footer: String,
+    pub custom_sections: Vec<CustomSection>,
+    pub sign_off: Vec<String>,
+    /// Output filename inside the run folder. Supports the title placeholders.
+    pub filename: String,
+}
+
+impl Default for PdfConfig {
+    fn default() -> Self {
+        Self {
+            title: "{{feature}} — Test Report".into(),
+            subtitle: None,
+            company: None,
+            author: None,
+            logo: None,
+            page_size: "A4".into(),
+            primary_color: "#4F46E5".into(),
+            sections: ["cover", "summary", "environment", "custom", "test_steps", "findings", "backend_issues", "screenshots", "sign_off"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            finding_fields: ["severity", "category", "owner", "description", "steps", "evidence", "fix_prompt", "backend"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            step_screenshots: false,
+            screenshots_per_row: 3,
+            max_log_chars: 1200,
+            footer: "{{project}} · Generated by graphine".into(),
+            custom_sections: vec![],
+            sign_off: vec!["Tested by".into(), "Reviewed by".into(), "Date".into()],
+            filename: "report-{{feature}}.pdf".into(),
+        }
+    }
+}
+
+impl Config {
+    /// Load an explicit path, or search the current directory and its parents.
+    pub fn load(explicit: Option<&Path>) -> Result<Config> {
+        let path = match explicit {
+            Some(p) => Some(p.to_path_buf()),
+            None => find_config(),
+        };
+        let Some(path) = path else {
+            return Ok(Config::default());
+        };
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading config {}", path.display()))?;
+        let mut cfg: Config = if text.trim().is_empty() {
+            Config::default()
+        } else {
+            serde_yaml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?
+        };
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        cfg.root = parent.canonicalize().unwrap_or(parent);
+        Ok(cfg)
+    }
+
+    pub fn resolve(&self, p: &str) -> PathBuf {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() { pb } else { self.root.join(pb) }
+    }
+
+    pub fn output_root(&self) -> PathBuf {
+        self.resolve(&self.output_dir)
+    }
+
+    pub fn app_id(&self, platform: Platform) -> Option<String> {
+        match platform {
+            Platform::Android => self.app.android.as_ref().map(|a| a.package.clone()),
+            Platform::Ios => self.app.ios.as_ref().map(|a| a.bundle_id.clone()),
+        }
+    }
+
+    pub fn project_name(&self) -> String {
+        self.project.clone().or_else(|| self.app.name.clone()).unwrap_or_else(|| "App".into())
+    }
+}
+
+fn find_config() -> Option<PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        for name in CONFIG_NAMES {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_config_parses_with_defaults() {
+        let c: Config = serde_yaml::from_str("app:\n  android:\n    package: com.x\n").unwrap();
+        assert_eq!(c.output_dir, "test-findings");
+        assert_eq!(c.app.android.unwrap().package, "com.x");
+        assert!(c.report.pdf.sections.contains(&"findings".to_string()));
+    }
+}

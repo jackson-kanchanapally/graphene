@@ -1,0 +1,191 @@
+//! Autonomous exploration (testing without test cases).
+//!
+//! A bounded, deduplicating crawler: it fingerprints each screen, taps every
+//! untried interactive element (focus keywords first, dangerous ones never),
+//! fills empty inputs, backtracks with Back and relaunches when it leaves the
+//! app. Every action goes through the session, so crashes, UI issues and API
+//! failures are found and evidenced along the way.
+
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use crate::device::{Element, Key};
+use crate::flow::Action;
+use crate::session::Session;
+use crate::ui::{self, Selector};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExploreResult {
+    pub actions: usize,
+    pub screens: usize,
+    pub relaunches: usize,
+    pub stopped_because: String,
+}
+
+pub struct ExploreOptions {
+    pub max_actions: usize,
+    pub max_depth: usize,
+    pub max_minutes: u64,
+    pub focus: Vec<String>,
+}
+
+fn key_of(e: &Element) -> String {
+    format!("{}|{}|{}|{}", e.short_class(), e.id, e.text.trim(), e.desc.trim())
+}
+
+pub fn explore(s: &mut Session, o: ExploreOptions) -> ExploreResult {
+    s.set_flow(Some("Exploration".into()), s.feature.clone());
+    if !s.quiet {
+        eprintln!(
+            "▶ Exploring (max {} actions, depth {}, {} min){}",
+            o.max_actions,
+            o.max_depth,
+            o.max_minutes,
+            if o.focus.is_empty() { String::new() } else { format!(", focus: {}", o.focus.join(", ")) }
+        );
+    }
+    let avoid: Vec<String> = s.cfg.explore.avoid.iter().map(|a| a.to_lowercase()).collect();
+    let sample = s.cfg.explore.sample_text.clone();
+    let focus: Vec<String> = o.focus.iter().map(|f| f.to_lowercase()).collect();
+    let deadline = Instant::now() + Duration::from_secs(o.max_minutes * 60);
+
+    let mut tried: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut depth_of: HashMap<String, usize> = HashMap::new();
+    let mut actions = 0;
+    let mut relaunches = 0;
+    let mut depth = 0usize;
+    let mut stuck = 0;
+    // Untried elements left per screen, and taps known to lead to other screens.
+    let mut pending: HashMap<String, usize> = HashMap::new();
+    let mut edges: HashMap<String, Vec<(Element, String)>> = HashMap::new();
+
+    s.perform(&Action::Launch { clear_state: false });
+    let reason = loop {
+        if actions >= o.max_actions {
+            break "max actions reached".to_string();
+        }
+        if Instant::now() >= deadline {
+            break "time budget reached".to_string();
+        }
+        let els = match s.hierarchy() {
+            Ok(e) => e,
+            Err(e) => break format!("cannot read screen: {e}"),
+        };
+        let screen = s.screen_size().unwrap_or((1080, 2400));
+        let app = s.app.clone();
+        // Left the app or app died: relaunch.
+        let alive = s.device.is_running(&app).unwrap_or(true);
+        let fg = s.device.in_foreground(&app).ok().flatten().unwrap_or(true);
+        if !alive || !fg {
+            relaunches += 1;
+            if relaunches > 8 {
+                break "app keeps leaving the foreground".into();
+            }
+            s.perform(&Action::Launch { clear_state: false });
+            depth = 0;
+            continue;
+        }
+        let sig = ui::signature(&els);
+        depth = *depth_of.entry(sig.clone()).or_insert(depth);
+        let done = tried.entry(sig.clone()).or_default();
+
+        let mut candidates: Vec<&Element> = ui::interesting(&els, screen)
+            .into_iter()
+            .filter(|e| (e.clickable || e.editable) && e.enabled)
+            .filter(|e| !done.contains(&key_of(e)))
+            .filter(|e| {
+                let l = e.label().to_lowercase();
+                !avoid.iter().any(|a| l.contains(a.as_str()))
+            })
+            .collect();
+        // Focus keywords first, then inputs, then top-to-bottom.
+        candidates.sort_by_key(|e| {
+            let l = e.label().to_lowercase();
+            (!focus.iter().any(|f| l.contains(f.as_str())), !e.editable, e.bounds.y1, e.bounds.x1)
+        });
+
+        pending.insert(sig.clone(), candidates.len());
+        let next = candidates.first().map(|e| (*e).clone());
+        match next {
+            Some(e) if depth < o.max_depth => {
+                tried.get_mut(&sig).unwrap().insert(key_of(&e));
+                let (cx, cy) = e.bounds.center();
+                let point = Selector { point: Some(format!("{cx},{cy}")), ..Default::default() };
+                let label = e.label();
+                if e.editable {
+                    if e.text.trim().is_empty() || e.password {
+                        let text = if e.password {
+                            "Graphine#123".to_string()
+                        } else if label.to_lowercase().contains("mail") {
+                            "qa+graphine@example.com".into()
+                        } else {
+                            sample.clone()
+                        };
+                        s.perform_labeled(
+                            &Action::Input { target: Some(point), text: text.clone(), clear: false, enter: false },
+                            Some(format!(
+                                "Type \"{}\" into \"{}\"",
+                                if e.password { "••••" } else { &text },
+                                crate::util::short(&label, 40)
+                            )),
+                        );
+                        actions += 1;
+                    }
+                    continue;
+                }
+                let out = s.perform_labeled(&Action::Tap(point), Some(format!("Tap \"{}\"", crate::util::short(&label, 50))));
+                actions += 1;
+                if out.ok {
+                    let after = s.hierarchy().map(|h| ui::signature(&h)).unwrap_or_default();
+                    let app_alive = s.device.is_running(&s.app.clone()).unwrap_or(true);
+                    if after != sig && app_alive {
+                        depth_of.entry(after.clone()).or_insert(depth + 1);
+                        edges.entry(sig.clone()).or_default().push((e.clone(), after));
+                        stuck = 0;
+                    }
+                }
+            }
+            _ => {
+                // Screen exhausted (or too deep). Prefer a known path to a screen with work left.
+                pending.insert(sig.clone(), 0);
+                let route = edges.get(&sig).and_then(|v| v.iter().find(|(_, dest)| pending.get(dest).copied().unwrap_or(1) > 0)).cloned();
+                if let Some((e, _)) = route {
+                    let (cx, cy) = e.bounds.center();
+                    s.perform_labeled(
+                        &Action::Tap(Selector { point: Some(format!("{cx},{cy}")), ..Default::default() }),
+                        Some(format!("Tap \"{}\" (navigate)", crate::util::short(&e.label(), 50))),
+                    );
+                    actions += 1;
+                    continue;
+                }
+                if depth == 0 {
+                    // Back from the root would just leave the app.
+                    break "all reachable elements explored".into();
+                }
+                s.perform(&Action::Press(Key::Back));
+                actions += 1;
+                let after = s.hierarchy().map(|h| ui::signature(&h)).unwrap_or_default();
+                if after == sig {
+                    stuck += 1;
+                    if stuck >= 3 {
+                        // Back does nothing here: restart from the launch screen.
+                        s.perform(&Action::Stop);
+                        s.perform(&Action::Launch { clear_state: false });
+                        relaunches += 1;
+                        depth = 0;
+                        if relaunches > 8 {
+                            break "cannot navigate further".into();
+                        }
+                    }
+                } else {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+    };
+    if !s.quiet {
+        eprintln!("■ Exploration finished: {reason}; {} actions, {} screens", actions, tried.len());
+    }
+    ExploreResult { actions, screens: tried.len(), relaunches, stopped_because: reason }
+}
