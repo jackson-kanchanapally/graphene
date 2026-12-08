@@ -1,13 +1,13 @@
 //! Built-in AI test agent for scenarios the rule compiler can't map.
 //!
-//! Each turn it sends the scenario, progress so far, graphine's own findings
+//! Each turn it sends the scenario, progress so far, graphene's own findings
 //! and the current screen (numbered elements + optional screenshot) to an
 //! LLM, and gets back one action as schema-constrained JSON. Elements are
 //! addressed by number, so no pixel-coordinate guessing is involved.
 //!
 //! Providers: Anthropic (default, `claude-opus-5-5`) or any OpenAI-compatible
 //! endpoint (`ai.provider: openai`, `ai.base_url`) such as a local model.
-//! When graphine runs under an AI harness over MCP, the harness's own model
+//! When graphene runs under an AI harness over MCP, the harness's own model
 //! plays this role instead and no API key is needed.
 
 use anyhow::{Context, Result, bail};
@@ -23,12 +23,12 @@ const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
-const SYSTEM: &str = "You are a meticulous mobile QA engineer driving a real device through the graphine test tool. \
+const SYSTEM: &str = "You are a meticulous mobile QA engineer driving a real device through the graphene test tool. \
 Execute the test scenario faithfully, one action per turn, and verify every expected outcome it states. \
 While doing so, watch for defects: wrong or missing text, broken layout, overlapping or cut-off elements, \
 unexpected errors, wrong navigation, stuck loading, data that looks wrong. Report each distinct defect once with \
 action=report_issue (owner=backend only when the evidence points to the server, e.g. a failing API call listed in \
-graphine findings; otherwise client). Prefer element numbers from the listing for tap/type. \
+graphene findings; otherwise client). Prefer element numbers from the listing for tap/type. \
 Use assert_visible / assert_not_visible to check outcomes so they are recorded as evidence. \
 If an action fails or has no effect, try a reasonable alternative once; if the scenario cannot proceed, finish with \
 verdict=blocked. Finish with action=done and verdict pass or fail as soon as the scenario is complete. \
@@ -112,7 +112,7 @@ fn api_key(cfg: &AiConfig) -> Option<(String, bool)> {
 
 #[cfg(not(feature = "ai"))]
 fn http_post(_url: &str, _headers: &[(&str, String)], _body: &Value) -> Result<(u16, Value)> {
-    bail!("graphine was built without the `ai` feature")
+    bail!("graphene was built without the `ai` feature")
 }
 
 #[cfg(feature = "ai")]
@@ -190,7 +190,7 @@ fn decide(cfg: &AiConfig, prompt: &str, jpeg: Option<&[u8]>) -> Result<Value> {
             "model": cfg.model,
             "max_tokens": cfg.max_tokens,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}],
-            "response_format": {"type": "json_schema", "json_schema": {"name": "graphine_action", "strict": true, "schema": schema()}}
+            "response_format": {"type": "json_schema", "json_schema": {"name": "graphene_action", "strict": true, "schema": schema()}}
         });
         let base = cfg.base_url.clone().unwrap_or_else(|| "https://api.openai.com/v1".into());
         let auth: Vec<(&str, String)> = if cred.is_empty() { vec![] } else { vec![("authorization", format!("Bearer {cred}"))] };
@@ -273,7 +273,7 @@ pub fn run(s: &mut Session, scenario: &str, plan_hint: Option<&str>) -> Result<A
         }
         if !new_f.is_empty() {
             prompt.push_str(&format!(
-                "\n# New automatic findings from graphine (already recorded, do not re-report)\n{}\n",
+                "\n# New automatic findings from graphene (already recorded, do not re-report)\n{}\n",
                 new_f.join("\n")
             ));
         }

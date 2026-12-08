@@ -3,7 +3,7 @@
 //! Antigravity, Cursor, Windsurf, VS Code, Zed…
 //!
 //! The harness's own model acts as the tester: it reads the screen, drives
-//! actions, judges what it sees and reports issues, while graphine handles
+//! actions, judges what it sees and reports issues, while graphene handles
 //! evidence, crash/API/UI detection, triage, findings files and PDFs.
 
 use anyhow::{Context, Result, bail};
@@ -20,9 +20,9 @@ use crate::scenario;
 use crate::session::{Session, StartOptions};
 use crate::ui::Selector;
 
-const INSTRUCTIONS: &str = "graphine tests Android/iOS apps on a real device or emulator/simulator. \
-Typical use: graphine_start → (graphine_test_scenario for a described scenario | graphine_run_flow for YAML flows | graphine_explore for testing without test cases | graphine_screen + graphine_act + graphine_assert to drive manually) → graphine_finish (writes findings.md, fix prompts, backend logs, optional PDF). \
-While driving manually, read the element lists critically and call graphine_report_issue for defects graphine cannot detect itself. Screenshots come back only when a step fails or graphine finds an issue; ask for one (screenshot: true) when you need to see the layout. \
+const INSTRUCTIONS: &str = "graphene tests Android/iOS apps on a real device or emulator/simulator. \
+Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (writes findings.md, fix prompts, backend logs, optional PDF). \
+While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds an issue; ask for one (screenshot: true) when you need to see the layout. \
 Elements are referenced by the numbers shown in the latest screen listing.";
 
 pub struct Server {
@@ -41,16 +41,16 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 
 fn tools() -> Value {
     json!([
-        tool("graphine_devices", "List connected Android devices/emulators and booted iOS simulators/devices.", json!({}), &[]),
+        tool("graphene_devices", "List connected Android devices/emulators and booted iOS simulators/devices.", json!({}), &[]),
         tool(
-            "graphine_start",
+            "graphene_start",
             "Start a test session (run folder, evidence, crash watch, API capture) and launch the app. Returns the first screen.",
             json!({
                 "name": {"type": "string", "description": "Run name, e.g. 'Checkout regression'"},
                 "feature": {"type": "string", "description": "Feature under test (used for findings and the PDF)"},
                 "platform": {"type": "string", "enum": ["android", "ios"]},
                 "device": {"type": "string", "description": "Device serial/UDID or name"},
-                "app": {"type": "string", "description": "Package name / bundle id (default from graphine.yaml)"},
+                "app": {"type": "string", "description": "Package name / bundle id (default from graphene.yaml)"},
                 "launch": {"type": "boolean", "description": "Launch the app (default true)"},
                 "screenshots": {"type": "string", "enum": ["on_issue", "every_step", "off"], "description": "Which steps get a screenshot in the run folder and reports. Default on_issue (failed steps and steps with findings). Use every_step only when the user asks for screenshots of the flow."},
                 "clear_state": {"type": "boolean", "description": "Clear app data before launch (Android)"}
@@ -58,21 +58,21 @@ fn tools() -> Value {
             &[]
         ),
         tool(
-            "graphine_screen",
-            "Describe the current screen: numbered element list (use the numbers with graphine_act) and any new automatic findings. Add screenshot: true to see the screen when the list is not enough (layout, images, visual bugs).",
+            "graphene_screen",
+            "Describe the current screen: numbered element list (use the numbers with graphene_act) and any new automatic findings. Add screenshot: true to see the screen when the list is not enough (layout, images, visual bugs).",
             json!({
                 "screenshot": {"type": "boolean", "description": "Include a screenshot (default false)"}
             }),
             &[]
         ),
         tool(
-            "graphine_act",
-            "Perform one action as a recorded test step (crash/UI/API checks; screenshot evidence when the step fails or finds an issue). Returns the result and the new screen's element list, with a screenshot only when something went wrong. For a PIN or password use `keypad` (on-screen PIN pads, also ones hidden from accessibility) or `type` with `text: \"${VAR}\"`: graphine reads the value from its environment and masks it everywhere, so never ask the user to paste a PIN into the chat.",
+            "graphene_act",
+            "Perform one action as a recorded test step (crash/UI/API checks; screenshot evidence when the step fails or finds an issue). Returns the result and the new screen's element list, with a screenshot only when something went wrong. For a PIN or password use `keypad` (on-screen PIN pads, also ones hidden from accessibility) or `type` with `text: \"${VAR}\"`: graphene reads the value from its environment and masks it everywhere, so never ask the user to paste a PIN into the chat.",
             json!({
                 "action": {"type": "string", "enum": ["tap", "long_press", "type", "keypad", "scroll", "scroll_to", "swipe", "back", "home", "enter", "wait", "launch", "stop", "open_link"]},
                 "element": {"type": "integer", "description": "Element number from the latest screen listing"},
                 "target": {"type": "string", "description": "Alternative to element: visible text, content description or resource id"},
-                "text": {"type": "string", "description": "Text to type, keys for keypad, URL for open_link, or milliseconds for wait. `${VAR}` is replaced from graphine's environment (e.g. \"${APP_PIN}\")"},
+                "text": {"type": "string", "description": "Text to type, keys for keypad, URL for open_link, or milliseconds for wait. `${VAR}` is replaced from graphene's environment (e.g. \"${APP_PIN}\")"},
                 "secret": {"type": "boolean", "description": "type: mask the text in step names and reports (automatic for keypad and for variables named like PIN, PASSWORD, OTP, TOKEN)"},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "scroll: content direction to reveal (down = further down). swipe: finger direction."},
                 "clear": {"type": "boolean", "description": "type: clear the field first (default true when element/target given)"},
@@ -81,7 +81,7 @@ fn tools() -> Value {
             &["action"]
         ),
         tool(
-            "graphine_assert",
+            "graphene_assert",
             "Verify an expected outcome; recorded as a test step. Fails (and records a finding) if not met.",
             json!({
                 "visible": {"type": "boolean", "description": "true = must be visible (default), false = must not be visible"},
@@ -94,7 +94,7 @@ fn tools() -> Value {
             &[]
         ),
         tool(
-            "graphine_report_issue",
+            "graphene_report_issue",
             "Record a defect you observed (visual glitch, wrong copy/data, broken flow, UX problem). Client issues get a fix prompt; backend issues get the latest failing request/response attached.",
             json!({
                 "title": {"type": "string"},
@@ -106,27 +106,27 @@ fn tools() -> Value {
             &["title", "description", "severity", "category", "owner"]
         ),
         tool(
-            "graphine_network",
+            "graphene_network",
             "Recent API calls captured during the session, with why each failed one failed (the server's message and code, and what the request sent for the fields involved).",
             json!({
-                "failed_only": {"type": "boolean", "description": "Only failed calls: no response, 4xx/5xx, or a success status whose body reports a failure (default true). Each comes with graphine's diagnosis from the bodies."},
+                "failed_only": {"type": "boolean", "description": "Only failed calls: no response, 4xx/5xx, or a success status whose body reports a failure (default true). Each comes with graphene's diagnosis from the bodies."},
                 "limit": {"type": "integer"}
             }),
             &[]
         ),
         tool(
-            "graphine_test_scenario",
-            "Test a scenario described in plain English. Clear steps run immediately (no AI needed). If some steps need interpretation, returns a plan so YOU drive them with graphine_screen/graphine_act/graphine_assert (or set use_builtin_ai to let graphine's own agent do it).",
+            "graphene_test_scenario",
+            "Test a scenario described in plain English. Clear steps run immediately (no AI needed). If some steps need interpretation, returns a plan so YOU drive them with graphene_screen/graphene_act/graphene_assert (or set use_builtin_ai to let graphene's own agent do it).",
             json!({
                 "scenario": {"type": "string", "description": "e.g. 'Open the app, tap Sign in, enter \"qa@x.com\" into Email, enter \"secret\" into Password, tap Continue and verify \"Welcome\" is shown'"},
                 "name": {"type": "string"},
                 "feature": {"type": "string"},
-                "use_builtin_ai": {"type": "boolean", "description": "Use graphine's built-in agent (needs ai config / ANTHROPIC_API_KEY)"}
+                "use_builtin_ai": {"type": "boolean", "description": "Use graphene's built-in agent (needs ai config / ANTHROPIC_API_KEY)"}
             }),
             &["scenario"]
         ),
         tool(
-            "graphine_run_flow",
+            "graphene_run_flow",
             "Run YAML flow(s) (test cases) from a file/folder path or inline YAML. No AI needed: steps whose element changed are healed (found by their other attributes or a close text match) and updated in the file.",
             json!({
                 "path": {"type": "string"},
@@ -136,7 +136,7 @@ fn tools() -> Value {
             &[]
         ),
         tool(
-            "graphine_explore",
+            "graphene_explore",
             "Explore the app autonomously without test cases (taps through screens, fills inputs, finds crashes/UI/API issues).",
             json!({
                 "max_actions": {"type": "integer"},
@@ -146,17 +146,17 @@ fn tools() -> Value {
             &[]
         ),
         tool(
-            "graphine_finish",
-            "Finish the session: write findings.md/json, fix prompts and backend logs; optionally build the PDF report. The steps you drove are saved as a replayable flow (graphine/flows/<feature>.yaml) unless one exists.",
+            "graphene_finish",
+            "Finish the session: write findings.md/json, fix prompts and backend logs; optionally build the PDF report. The steps you drove are saved as a replayable flow (graphene/flows/<feature>.yaml) unless one exists.",
             json!({
-                "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphine.yaml report.pdf)"},
+                "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphene.yaml report.pdf)"},
                 "feature": {"type": "string", "description": "Limit the PDF to this feature"},
-                "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in graphine/flows (default true; never overwrites an existing flow)"}
+                "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in graphene/flows (default true; never overwrites an existing flow)"}
             }),
             &[]
         ),
         tool(
-            "graphine_report",
+            "graphene_report",
             "Build a PDF from a finished run: the test report, or a document such as release notes, a QA sign-off or a test summary. For a document, write it in Markdown (`# Title`, then `## Section` blocks) from the run's findings and pass it as `doc`; the PDF adds the run's test status and known issues after it.",
             json!({
                 "run_dir": {"type": "string", "description": "Run folder (default: the newest run; with feature, the newest that tested it)"},
@@ -187,17 +187,17 @@ fn prompt_text(name: &str, args: &Value) -> Option<String> {
     let a = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match name {
         "test_feature" => Some(format!(
-            "Use the graphine MCP tools to test this on the connected device:\n\n{}\n\n\
-             1. graphine_start with a short name and the feature.\n\
-             2. graphine_test_scenario with the scenario. If it returns a plan, drive each step with graphine_screen / graphine_act and verify outcomes with graphine_assert.\n\
-             3. Check each result critically (screenshots come with failures and findings); report anything wrong with graphine_report_issue (owner=backend only when an API failure explains it).\n\
-             4. graphine_finish{}.\n\
+            "Use the graphene MCP tools to test this on the connected device:\n\n{}\n\n\
+             1. graphene_start with a short name and the feature.\n\
+             2. graphene_test_scenario with the scenario. If it returns a plan, drive each step with graphene_screen / graphene_act and verify outcomes with graphene_assert.\n\
+             3. Check each result critically (screenshots come with failures and findings); report anything wrong with graphene_report_issue (owner=backend only when an API failure explains it).\n\
+             4. graphene_finish{}.\n\
              5. Summarise: pass/fail, issues by severity, which are backend (with log paths) and which have fix prompts.",
             a("scenario"),
             if a("pdf").starts_with('y') { " with pdf=true" } else { "" }
         )),
         "explore_app" => Some(format!(
-            "Use graphine to test the app without test cases{}. Call graphine_start, then graphine_explore{}, then walk the key screens yourself with graphine_screen/graphine_act looking for visual and functional defects and report them with graphine_report_issue. Finish with graphine_finish and summarise the findings.",
+            "Use graphene to test the app without test cases{}. Call graphene_start, then graphene_explore{}, then walk the key screens yourself with graphene_screen/graphene_act looking for visual and functional defects and report them with graphene_report_issue. Finish with graphene_finish and summarise the findings.",
             if a("focus").is_empty() { String::new() } else { format!(", focusing on {}", a("focus")) },
             if a("focus").is_empty() { String::new() } else { format!(" (focus: [\"{}\"])", a("focus")) }
         )),
@@ -323,7 +323,7 @@ impl Server {
         let text = |t: String| Ok(vec![json!({"type": "text", "text": t})]);
         let s_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         match name {
-            "graphine_devices" => {
+            "graphene_devices" => {
                 let d = device::list_devices();
                 text(if d.is_empty() {
                     "No devices found. Start an emulator or boot a simulator.".into()
@@ -331,21 +331,21 @@ impl Server {
                     serde_json::to_string_pretty(&d)?
                 })
             }
-            "graphine_start" => {
+            "graphene_start" => {
                 let msg = self.start(args)?;
                 let mut c = vec![json!({"type": "text", "text": msg})];
                 c.extend(self.screen_content(false)?);
                 Ok(c)
             }
-            "graphine_screen" => self.screen_content(args.get("screenshot").and_then(Value::as_bool).unwrap_or(false)),
-            "graphine_act" => {
+            "graphene_screen" => self.screen_content(args.get("screenshot").and_then(Value::as_bool).unwrap_or(false)),
+            "graphene_act" => {
                 let act = s_arg("action").context("action is required")?;
                 let raw = s_arg("text").unwrap_or_default();
                 // Stop before recording a step: a missing PIN is a setup problem, not an app issue.
                 if let Some(name) = crate::util::missing_vars(&raw, &Default::default()).first() {
                     bail!("{}", crate::util::missing_var_help(name));
                 }
-                // `${VAR}` comes from graphine's environment, so secrets never pass through the conversation.
+                // `${VAR}` comes from graphene's environment, so secrets never pass through the conversation.
                 let secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false) || crate::util::mentions_secret_var(&raw);
                 let txt = crate::util::expand_vars(&raw, &Default::default());
                 let sel = Self::selector(args);
@@ -405,12 +405,12 @@ impl Server {
                 // A picture only when something went wrong, or when asked for.
                 let shot = args.get("screenshot").and_then(Value::as_bool).unwrap_or(!out.ok || !out.new_findings.is_empty());
                 let mut c = vec![
-                    json!({"type": "text", "text": format!("Step {}: {} → {}{}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default(), healed.map(|h| format!("\n{h}. Continue the flow with graphine_run_flow and from_step set to the next step.")).unwrap_or_default())}),
+                    json!({"type": "text", "text": format!("Step {}: {} → {}{}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default(), healed.map(|h| format!("\n{h}. Continue the flow with graphene_run_flow and from_step set to the next step.")).unwrap_or_default())}),
                 ];
                 c.extend(self.screen_content(shot)?);
                 Ok(c)
             }
-            "graphine_assert" => {
+            "graphene_assert" => {
                 let action = if let Some(u) = s_arg("api_url_contains") {
                     Action::ExpectApi {
                         url_contains: u,
@@ -438,7 +438,7 @@ impl Server {
                     nf
                 ))
             }
-            "graphine_report_issue" => {
+            "graphene_report_issue" => {
                 let s = self.session()?;
                 let id = s.report_issue(
                     &s_arg("title").unwrap_or_default(),
@@ -462,7 +462,7 @@ impl Server {
                     None => "Already recorded (duplicate).".into(),
                 })
             }
-            "graphine_network" => {
+            "graphene_network" => {
                 let failed_only = args.get("failed_only").and_then(Value::as_bool).unwrap_or(true);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 let s = self.session()?;
@@ -489,7 +489,7 @@ impl Server {
                 lines.reverse();
                 text(format!("API capture: {} — {} calls captured\n{}", s.net.mode, all.len(), lines.join("\n")))
             }
-            "graphine_test_scenario" => {
+            "graphene_test_scenario" => {
                 let scen = s_arg("scenario").context("scenario is required")?;
                 let name = s_arg("name").unwrap_or_else(|| crate::util::short(scen.lines().next().unwrap_or("scenario"), 48));
                 let feature = s_arg("feature");
@@ -507,11 +507,11 @@ impl Server {
                 }
                 s.set_flow(Some(name.clone()), feature);
                 text(format!(
-                    "This scenario needs interpretation, so drive it yourself (you are the tester):\n\n{}\n\nFor each step: call graphine_screen, choose the element number, call graphine_act; verify expected results with graphine_assert; report defects with graphine_report_issue. Call graphine_finish when done.",
+                    "This scenario needs interpretation, so drive it yourself (you are the tester):\n\n{}\n\nFor each step: call graphene_screen, choose the element number, call graphene_act; verify expected results with graphene_assert; report defects with graphene_report_issue. Call graphene_finish when done.",
                     compiled.plan()
                 ))
             }
-            "graphine_run_flow" => {
+            "graphene_run_flow" => {
                 let s = self.session()?;
                 let from = args.get("from_step").and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
                 let healed_before = s.heals.len();
@@ -545,7 +545,7 @@ impl Server {
                 }
                 if let Some((path, idx, desc, _)) = &s.pending_heal {
                     extra.push_str(&format!(
-                        "\n\nStep {} of {} ({desc}) could not be found, even by a close match. If the app changed (a renamed or moved control), do that step yourself with graphine_act on the right element: graphine then updates the flow file with it. Then continue with graphine_run_flow {{path: \"{}\", from_step: {}}}. If the control is really missing, it is a bug: leave the flow as it is.",
+                        "\n\nStep {} of {} ({desc}) could not be found, even by a close match. If the app changed (a renamed or moved control), do that step yourself with graphene_act on the right element: graphene then updates the flow file with it. Then continue with graphene_run_flow {{path: \"{}\", from_step: {}}}. If the control is really missing, it is a bug: leave the flow as it is.",
                         idx + 1,
                         path.display(),
                         path.display(),
@@ -554,7 +554,7 @@ impl Server {
                 }
                 text(format!("{}{extra}\n\n{sum}", lines.join("\n")))
             }
-            "graphine_explore" => {
+            "graphene_explore" => {
                 let s = self.session()?;
                 let focus: Vec<String> = args
                     .get("focus")
@@ -577,7 +577,7 @@ impl Server {
                 let sum = Self::summary(s);
                 text(format!("Explored {} screens with {} actions ({}).\n\n{sum}", r.screens, r.actions, r.stopped_because))
             }
-            "graphine_finish" => {
+            "graphene_finish" => {
                 let mut s = self.session.take().context("no active session")?;
                 if args.get("save_flow").and_then(Value::as_bool) == Some(false) {
                     s.record = false;
@@ -616,7 +616,7 @@ impl Server {
                 }
                 if let Some(f) = &s.saved_flow {
                     msg.push_str(&format!(
-                        "\nSaved this session as a replayable flow: {}\nNext time run it with graphine_run_flow {{path: \"{}\"}} (no AI needed; graphine heals steps whose element changed).\n",
+                        "\nSaved this session as a replayable flow: {}\nNext time run it with graphene_run_flow {{path: \"{}\"}} (no AI needed; graphene heals steps whose element changed).\n",
                         f.display(),
                         f.display()
                     ));
@@ -625,7 +625,7 @@ impl Server {
                 }
                 text(msg)
             }
-            "graphine_report" => {
+            "graphene_report" => {
                 let feature = args.get("feature").and_then(Value::as_str);
                 let dir = match s_arg("run_dir") {
                     Some(d) => PathBuf::from(d),
@@ -660,7 +660,7 @@ impl Server {
             "initialize" => Ok(json!({
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {"listChanged": false}, "prompts": {"listChanged": false}},
-                "serverInfo": {"name": "graphine", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "graphene", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": INSTRUCTIONS
             })),
             "ping" => Ok(json!({})),

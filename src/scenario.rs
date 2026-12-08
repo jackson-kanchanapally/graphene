@@ -4,7 +4,7 @@
 //! 'Welcome' is shown." Common phrasing compiles straight to steps with no
 //! LLM (fast, deterministic, free). Anything the compiler can't map is
 //! handed to an AI: the built-in agent (`ai:` in config) or the AI harness
-//! driving graphine over MCP.
+//! driving graphene over MCP.
 
 use regex_lite::Regex;
 use std::sync::OnceLock;

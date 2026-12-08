@@ -155,7 +155,7 @@ pub struct Finding {
     /// Other findings this one is probably caused by.
     #[serde(default)]
     pub related: Vec<String>,
-    /// Who reported it: graphine (heuristics) or agent (an AI reviewer).
+    /// Who reported it: graphene (heuristics) or agent (an AI reviewer).
     #[serde(default = "default_source")]
     pub source: String,
     /// Dedup key.
@@ -164,7 +164,7 @@ pub struct Finding {
 }
 
 fn default_source() -> String {
-    "graphine".into()
+    "graphene".into()
 }
 
 impl Finding {
@@ -255,7 +255,7 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
     let mut p = String::new();
     let _ = writeln!(
         p,
-        "You are fixing a bug in a mobile app ({} app `{}`). It was found by automated testing (graphine) on {}.\n",
+        "You are fixing a bug in a mobile app ({} app `{}`). It was found by automated testing (graphene) on {}.\n",
         ctx.platform, ctx.app_id, ctx.device
     );
     let _ = writeln!(p, "## Issue\n{} — {} / severity {}\n", f.title, f.category.as_str(), f.severity.as_str());

@@ -1,4 +1,4 @@
-//! graphine — lightweight, AI-native mobile app tester for Android & iOS.
+//! graphene — lightweight, AI-native mobile app tester for Android & iOS.
 
 // Proxy plumbing is unused when the `proxy` feature is off.
 #![cfg_attr(not(feature = "proxy"), allow(dead_code))]
@@ -33,12 +33,12 @@ use session::{RunData, Session, StartOptions};
 
 #[derive(Parser)]
 #[command(
-    name = "graphine",
+    name = "graphene",
     version,
     about = "Test Android & iOS apps: flows, plain-English scenarios or autonomous exploration — with screenshot evidence, client/backend triage, fix prompts and PDF reports."
 )]
 struct Cli {
-    /// Path to graphine.yaml (default: search current directory and parents)
+    /// Path to graphene.yaml (default: search current directory and parents)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -74,14 +74,14 @@ struct RunOpts {
     /// Disable API capture
     #[arg(long)]
     no_network: bool,
-    /// When steps get a screenshot (default from graphine.yaml: on-issue)
+    /// When steps get a screenshot (default from graphene.yaml: on-issue)
     #[arg(long, value_enum)]
     screenshots: Option<config::ScreenshotMode>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create graphine.yaml, examples, and wire graphine into AI harnesses
+    /// Create graphene.yaml, examples, and wire graphene into AI harnesses
     Init {
         /// claude, codex, opencode, cursor, gemini, agents, antigravity, all (default: all project-level)
         #[arg(long, value_delimiter = ',')]
@@ -220,7 +220,7 @@ fn start(cfg: &Config, o: &RunOpts, default_name: &str, mode: &str) -> Result<Se
     )?;
     s.quiet = false;
     if !o.json {
-        eprintln!("graphine · {} · {} ({}) · {}", s.meta.platform, s.meta.device, s.meta.os_version, s.app);
+        eprintln!("graphene · {} · {} ({}) · {}", s.meta.platform, s.meta.device, s.meta.os_version, s.app);
         eprintln!("run folder: {}", s.dir.display());
         for n in &s.meta.notes {
             eprintln!("note: {n}");
@@ -329,12 +329,12 @@ fn real_main(cli: Cli) -> Result<i32> {
             }
             let root = std::env::current_dir()?;
             let log = integrate::init(&root, &harness, force)?;
-            println!("graphine initialised in {}", root.display());
+            println!("graphene initialised in {}", root.display());
             for l in log {
                 println!("{l}");
             }
             println!(
-                "\nNext: start an emulator/simulator, check `graphine doctor`, then try:\n  graphine smoke\n  graphine test \"open the app and verify 'Sign in' is shown\"\n  graphine run graphine/flows --pdf\nIn your AI harness, ask: \"test the login flow with graphine and give me the PDF\"."
+                "\nNext: start an emulator/simulator, check `graphene doctor`, then try:\n  graphene smoke\n  graphene test \"open the app and verify 'Sign in' is shown\"\n  graphene run graphene/flows --pdf\nIn your AI harness, ask: \"test the login flow with graphene and give me the PDF\"."
             );
             Ok(0)
         }
@@ -477,8 +477,8 @@ fn real_main(cli: Cli) -> Result<i32> {
                 let _h = network::proxy::start(port, !no_mitm, cfg.network.passthrough_hosts.clone(), store.clone())?;
                 if !no_mitm {
                     eprintln!(
-                        "CA: {} (trust it on the device: `graphine ca --install`)",
-                        network::proxy::ca_dir().join("graphine-ca.pem").display()
+                        "CA: {} (trust it on the device: `graphene ca --install`)",
+                        network::proxy::ca_dir().join("graphene-ca.pem").display()
                     );
                 }
                 eprintln!("proxy listening on 127.0.0.1:{port} — Ctrl-C to stop");
@@ -516,7 +516,7 @@ fn real_main(cli: Cli) -> Result<i32> {
 
 fn doctor(cfg: &Config) -> Result<i32> {
     let ok = |b: bool| if b { "✓" } else { "✗" };
-    println!("graphine {}", env!("CARGO_PKG_VERSION"));
+    println!("graphene {}", env!("CARGO_PKG_VERSION"));
     let adb = device::android::available();
     println!("{} adb (Android){}", ok(adb), if adb { "" } else { " — install Android platform-tools" });
     let xcrun = util::which("xcrun").is_some();
@@ -540,16 +540,16 @@ fn doctor(cfg: &Config) -> Result<i32> {
         }
     );
     let found = config::CONFIG_NAMES.iter().any(|n| cfg.root.join(n).is_file());
-    println!("{} config: {}", ok(found), if found { cfg.root.display().to_string() } else { "not found (run `graphine init`)".into() });
+    println!("{} config: {}", ok(found), if found { cfg.root.display().to_string() } else { "not found (run `graphene init`)".into() });
     println!("  android app: {}", cfg.app_id(Platform::Android).unwrap_or_else(|| "-".into()));
     println!("  ios app:     {}", cfg.app_id(Platform::Ios).unwrap_or_else(|| "-".into()));
     #[cfg(feature = "proxy")]
     {
-        let ca = network::proxy::ca_dir().join("graphine-ca.pem");
+        let ca = network::proxy::ca_dir().join("graphene-ca.pem");
         println!(
             "{} HTTPS CA: {}",
             ok(ca.is_file()),
-            if ca.is_file() { ca.display().to_string() } else { "not created yet (`graphine ca`)".into() }
+            if ca.is_file() { ca.display().to_string() } else { "not created yet (`graphene ca`)".into() }
         );
     }
     println!("  API capture: {:?}", cfg.network.capture);

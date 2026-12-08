@@ -12,7 +12,7 @@ if (BuildConfig.DEBUG) {
 
 **`proxy`**: a built-in HTTP/1.1 MITM proxy captures every request with full bodies.
 
-1. `graphine ca --install -p android` pushes the CA and opens Security settings, where you install it as a CA certificate. For iOS simulators, `graphine ca --install -p ios` adds it to the simulator keychain.
+1. `graphene ca --install -p android` pushes the CA and opens Security settings, where you install it as a CA certificate. For iOS simulators, `graphene ca --install -p ios` adds it to the simulator keychain.
 2. Android debug builds must trust user CAs:
    ```xml
    <!-- res/xml/network_security_config.xml -->
@@ -22,7 +22,7 @@ if (BuildConfig.DEBUG) {
    ```
 3. Set `network.capture: proxy`. Android traffic is routed automatically (`adb reverse` plus the global proxy setting, restored after the run). iOS simulators need `network.ios_system_proxy: true`. Physical iPhones need a manual Wi-Fi proxy pointing at the Mac.
 
-`graphine proxy` runs the proxy on its own and prints calls as they happen, which is handy for physical devices.
+`graphene proxy` runs the proxy on its own and prints calls as they happen, which is handy for physical devices.
 
 Not decrypted (add these hosts to `passthrough_hosts`): certificate-pinned hosts, WebSockets, gRPC/h2-only clients and streaming responses (SSE).
 
@@ -50,7 +50,7 @@ Correlation: when a step fails or the UI shows an error message while a backend 
 
 ## Why it failed
 
-For every failed call graphine reads both bodies and writes what it found into the finding ("Why it failed"), `api/GF-xxx/why.txt` and `graphine_network`:
+For every failed call graphene reads both bodies and writes what it found into the finding ("Why it failed"), `api/GF-xxx/why.txt` and `graphene_network`:
 
 - **What the server said:** the error message and code from the response body. That can be JSON, including nested `error` objects and `errors[]` lists, an HTML error page (its title) or plain text. Hints from `WWW-Authenticate` and `Retry-After` are added too.
 - **What the app sent:** the request fields that the error names, from structured validation errors (`errors[].field`, `param`, `loc`, Rails-style `{"errors": {"email": [...]}}`) or field names in the message, with the value the app sent or "did not include".

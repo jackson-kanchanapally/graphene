@@ -1,6 +1,6 @@
-# Contributing to graphine
+# Contributing to graphene
 
-Thanks for helping! graphine aims to stay **small, fast and dependency-light**. Please keep that in mind when proposing changes.
+Thanks for helping! graphene aims to stay **small, fast and dependency-light**. Please keep that in mind when proposing changes.
 
 ## Development
 
@@ -13,7 +13,7 @@ cargo fmt
 
 Most logic is pure and unit-tested without a device: hierarchy parsing, selectors, UI checks, triage, the logcat parser, the proxy's HTTP handling, scenario compilation and the PDF writer. When you fix a bug, add a test next to the code (`#[cfg(test)] mod tests`).
 
-To try changes against a real app, start an emulator or simulator and run `graphine doctor`, then `graphine smoke`.
+To try changes against a real app, start an emulator or simulator and run `graphene doctor`, then `graphene smoke`.
 
 ## Where things live
 
@@ -21,7 +21,7 @@ To try changes against a real app, start an emulator or simulator and run `graph
 |---|---|
 | CLI | `src/main.rs` |
 | Device drivers (`Device` trait) | `src/device/` |
-| Device helpers | `src/device/android-helper/` (rebuild `graphine-hierarchy.jar` with its `build.sh` after changing the Java), `src/device/idb_server.py`, `src/device/ocr.swift` |
+| Device helpers | `src/device/android-helper/` (rebuild `graphene-hierarchy.jar` with its `build.sh` after changing the Java), `src/device/idb_server.py`, `src/device/ocr.swift` |
 | Step execution, evidence, triage | `src/session.rs` |
 | Flow format | `src/flow.rs` |
 | Plain-English compiler | `src/scenario.rs` |
@@ -32,7 +32,7 @@ To try changes against a real app, start an emulator or simulator and run `graph
 | Findings, fix prompts, findings.md | `src/findings.rs` |
 | PDF | `src/report/` |
 | MCP server | `src/mcp.rs` |
-| `graphine init` | `src/integrate.rs`, `integrations/` |
+| `graphene init` | `src/integrate.rs`, `integrations/` |
 
 See [docs/architecture.md](docs/architecture.md) for the design and for how to add a platform.
 
@@ -47,7 +47,7 @@ See [docs/architecture.md](docs/architecture.md) for the design and for how to a
 
 ## Reporting issues
 
-Please include `graphine --version`, `graphine doctor` output, the platform/OS version and, where possible, the run's `run.json` (check it for sensitive data first).
+Please include `graphene --version`, `graphene doctor` output, the platform/OS version and, where possible, the run's `run.json` (check it for sensitive data first).
 
 ## Code of conduct
 

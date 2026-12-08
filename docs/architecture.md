@@ -40,6 +40,6 @@ Element coordinates must use the same units as `tap()`. Return `screenshot_scale
 
 ## Design constraints
 
-- A single static binary with no runtime, and no test app to install on the device. On Android, graphine pushes a 4 KB helper to `/data/local/tmp` and runs it only during a session, for fast screen reads (`src/device/android-helper/`); everything else is plain `adb`. On iOS it uses `simctl` and idb.
+- A single static binary with no runtime, and no test app to install on the device. On Android, graphene pushes a 4 KB helper to `/data/local/tmp` and runs it only during a session, for fast screen reads (`src/device/android-helper/`); everything else is plain `adb`. On iOS it uses `simctl` and idb.
 - No telemetry, and no network calls except the ones the user configured.
 - TLS uses `ring`, so no C toolchain is needed for most builds. The PDF writer is in-house (standard fonts, JPEG images).

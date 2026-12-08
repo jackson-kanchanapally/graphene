@@ -1,4 +1,4 @@
-// graphine text recognition: prints every text line Vision finds in a PNG as
+// graphene text recognition: prints every text line Vision finds in a PNG as
 // "text<TAB>x1<TAB>y1<TAB>x2<TAB>y2" in pixels (origin top-left).
 // Used for UI the accessibility tree does not expose (secure PIN pads, games, canvases).
 import AppKit
@@ -9,7 +9,7 @@ guard CommandLine.arguments.count > 1,
   let img = NSImage(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])),
   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
 else {
-  FileHandle.standardError.write("usage: graphine-ocr <image.png>\n".data(using: .utf8)!)
+  FileHandle.standardError.write("usage: graphene-ocr <image.png>\n".data(using: .utf8)!)
   exit(2)
 }
 let (w, h) = (Double(cg.width), Double(cg.height))

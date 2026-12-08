@@ -63,8 +63,8 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
 }
 
 /// On-device hierarchy server (see android-helper/HierarchyServer.java), prebuilt with android-helper/build.sh.
-const HIERARCHY_JAR: &[u8] = include_bytes!("android-helper/graphine-hierarchy.jar");
-const HIERARCHY_CLASS: &str = "dev.graphine.HierarchyServer";
+const HIERARCHY_JAR: &[u8] = include_bytes!("android-helper/graphene-hierarchy.jar");
+const HIERARCHY_CLASS: &str = "dev.graphene.HierarchyServer";
 
 /// A long-lived UiAutomation connection on the device that dumps the hierarchy on request: ~10-100 ms a read
 /// instead of ~2.5 s for `uiautomator dump` (a new process that also waits a second for the UI to be idle).
@@ -77,24 +77,24 @@ struct HierarchyServer {
 impl HierarchyServer {
     fn start(adb: &str, serial: &str) -> Option<Self> {
         use std::io::BufRead;
-        if std::env::var("GRAPHINE_HIERARCHY_SERVER").is_ok_and(|v| v == "0") {
+        if std::env::var("GRAPHENE_HIERARCHY_SERVER").is_ok_and(|v| v == "0") {
             return None;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(HIERARCHY_JAR, &mut h);
-        let remote = format!("/data/local/tmp/graphine-hierarchy-{:016x}.jar", std::hash::Hasher::finish(&h));
+        let remote = format!("/data/local/tmp/graphene-hierarchy-{:016x}.jar", std::hash::Hasher::finish(&h));
         let adb_cmd = || {
             let mut c = Command::new(adb);
             c.arg("-s").arg(serial);
             c
         };
-        // Only one UiAutomation connection can exist: stop a server left by another graphine run.
+        // Only one UiAutomation connection can exist: stop a server left by another graphene run.
         let present = adb_cmd()
-            .args(["shell", &format!("pkill -f '[d]ev.graphine.HierarchyServer'; ls {remote}")])
+            .args(["shell", &format!("pkill -f '[d]ev.graphene.HierarchyServer'; ls {remote}")])
             .output()
             .is_ok_and(|o| o.status.success());
         if !present {
-            let local = std::env::temp_dir().join(format!("graphine-hierarchy-{}.jar", std::process::id()));
+            let local = std::env::temp_dir().join(format!("graphene-hierarchy-{}.jar", std::process::id()));
             std::fs::write(&local, HIERARCHY_JAR).ok()?;
             let pushed = adb_cmd().arg("push").arg(&local).arg(&remote).output().is_ok_and(|o| o.status.success());
             let _ = std::fs::remove_file(&local);
@@ -214,8 +214,8 @@ impl Android {
                 last_err = s.trim().to_string();
             }
             // Fallback: dump to a file and read it back.
-            if self.shell("uiautomator dump /sdcard/graphine_dump.xml").is_ok() {
-                let bytes = self.raw(&["exec-out", "cat", "/sdcard/graphine_dump.xml"])?;
+            if self.shell("uiautomator dump /sdcard/graphene_dump.xml").is_ok() {
+                let bytes = self.raw(&["exec-out", "cat", "/sdcard/graphene_dump.xml"])?;
                 let s = String::from_utf8_lossy(&bytes).to_string();
                 if s.contains("<hierarchy") {
                     return Ok(s);
@@ -481,9 +481,9 @@ impl Device for Android {
     }
 
     fn install_ca(&mut self, pem_path: &str) -> Result<String> {
-        self.raw(&["push", pem_path, "/sdcard/Download/graphine-ca.crt"])?;
+        self.raw(&["push", pem_path, "/sdcard/Download/graphene-ca.crt"])?;
         let _ = self.shell("am start -a android.settings.SECURITY_SETTINGS");
-        Ok("Pushed CA to /sdcard/Download/graphine-ca.crt. On the device: Settings → Security → Encryption & credentials → Install a certificate → CA certificate → graphine-ca.crt.\n\
+        Ok("Pushed CA to /sdcard/Download/graphene-ca.crt. On the device: Settings → Security → Encryption & credentials → Install a certificate → CA certificate → graphene-ca.crt.\n\
             Your debug build must trust user CAs: add <debug-overrides><trust-anchors><certificates src=\"user\"/></trust-anchors></debug-overrides> to network_security_config.xml.\n\
             Zero-setup alternative: set `network.capture: logcat` and enable OkHttp HttpLoggingInterceptor (Level.BODY) in debug builds."
             .into())

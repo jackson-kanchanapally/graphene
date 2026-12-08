@@ -36,9 +36,9 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          name=graphine-${GITHUB_REF_NAME}-${{ matrix.target }}
+          name=graphene-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/graphine README.md LICENSE "$name"/
+          cp target/${{ matrix.target }}/release/graphene README.md LICENSE "$name"/
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
 
@@ -46,16 +46,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "graphine-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $name = "graphene-$env:GITHUB_REF_NAME-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/graphine.exe, README.md, LICENSE $name
+          Copy-Item target/${{ matrix.target }}/release/graphene.exe, README.md, LICENSE $name
           Compress-Archive $name "$name.zip"
           (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
 
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            graphine-*.tar.gz
-            graphine-*.zip
-            graphine-*.sha256
+            graphene-*.tar.gz
+            graphene-*.zip
+            graphene-*.sha256
           generate_release_notes: true

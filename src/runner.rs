@@ -70,7 +70,7 @@ pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: 
     }
     if !crate::agent::configured(&s.cfg.ai) {
         bail!(
-            "these scenario lines need AI interpretation:\n  - {}\n\nOptions:\n  • run graphine from your AI harness (Claude Code, Codex, OpenCode…) via MCP — the harness drives the steps, no API key needed\n  • enable the built-in agent: `ant auth login` (or set ANTHROPIC_API_KEY), or configure `ai.provider`/`ai.base_url` in graphine.yaml\n  • rephrase using explicit steps, e.g. tap \"Sign in\", enter \"x\" into Email, verify \"Welcome\" is shown\n\nParsed plan:\n{}",
+            "these scenario lines need AI interpretation:\n  - {}\n\nOptions:\n  • run graphene from your AI harness (Claude Code, Codex, OpenCode…) via MCP — the harness drives the steps, no API key needed\n  • enable the built-in agent: `ant auth login` (or set ANTHROPIC_API_KEY), or configure `ai.provider`/`ai.base_url` in graphene.yaml\n  • rephrase using explicit steps, e.g. tap \"Sign in\", enter \"x\" into Email, verify \"Welcome\" is shown\n\nParsed plan:\n{}",
             compiled.unresolved().join("\n  - "),
             compiled.plan()
         );

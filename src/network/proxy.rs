@@ -2,7 +2,7 @@
 //!
 //! * Plain HTTP requests are forwarded and logged.
 //! * HTTPS `CONNECT` tunnels are decrypted with a per-host leaf certificate
-//!   signed by a local graphine CA (`~/.graphine/ca/graphine-ca.pem`), unless
+//!   signed by a local graphene CA (`~/.graphene/ca/graphene-ca.pem`), unless
 //!   the host is in `passthrough_hosts` or MITM is disabled.
 //! * Only HTTP/1.1 is offered via ALPN, so clients fall back from h2.
 //! * `Accept-Encoding` is stripped so bodies are logged as plain text.
@@ -45,13 +45,13 @@ impl Drop for ProxyHandle {
     }
 }
 
-/// Folder holding the local CA (override with GRAPHINE_HOME).
+/// Folder holding the local CA (override with GRAPHENE_HOME).
 pub fn ca_dir() -> PathBuf {
-    if let Ok(h) = std::env::var("GRAPHINE_HOME") {
+    if let Ok(h) = std::env::var("GRAPHENE_HOME") {
         return PathBuf::from(h).join("ca");
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
-    PathBuf::from(home).join(".graphine").join("ca")
+    PathBuf::from(home).join(".graphene").join("ca")
 }
 
 pub struct Ca {
@@ -69,8 +69,8 @@ fn ymd_now() -> (i32, u8, u8) {
 impl Ca {
     pub fn load_or_create() -> Result<Ca> {
         let dir = ca_dir();
-        let pem_path = dir.join("graphine-ca.pem");
-        let key_path = dir.join("graphine-ca.key");
+        let pem_path = dir.join("graphene-ca.pem");
+        let key_path = dir.join("graphene-ca.key");
         if pem_path.is_file() && key_path.is_file() {
             let key = rcgen::KeyPair::from_pem(&std::fs::read_to_string(&key_path)?)?;
             let params = rcgen::CertificateParams::from_ca_cert_pem(&std::fs::read_to_string(&pem_path)?)?;
@@ -81,8 +81,8 @@ impl Ca {
         let key = rcgen::KeyPair::generate()?;
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params.distinguished_name.push(rcgen::DnType::CommonName, "graphine local testing CA");
-        params.distinguished_name.push(rcgen::DnType::OrganizationName, "graphine");
+        params.distinguished_name.push(rcgen::DnType::CommonName, "graphene local testing CA");
+        params.distinguished_name.push(rcgen::DnType::OrganizationName, "graphene");
         params.key_usages =
             vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign, rcgen::KeyUsagePurpose::DigitalSignature];
         let (y, m, d) = ymd_now();
@@ -513,7 +513,7 @@ fn exchange(
             ex.status = 0;
             ex.error = Some(e.to_string());
             ctx.store.lock().unwrap().push(ex);
-            let msg = format!("graphine proxy: upstream error: {e}");
+            let msg = format!("graphene proxy: upstream error: {e}");
             let _ = client.write_all(
                 format!(
                     "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",

@@ -1,7 +1,7 @@
-# graphine idb server: runs idb CLI commands in one long-lived Python process.
+# graphene idb server: runs idb CLI commands in one long-lived Python process.
 #
 # Each `idb` invocation spends ~0.2 s just starting Python and importing idb;
-# graphine makes several per step. This keeps idb loaded and runs the same
+# graphene makes several per step. This keeps idb loaded and runs the same
 # command lines in-process: same arguments, same output, same exit codes.
 #
 # Protocol (one JSON object per line):

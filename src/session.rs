@@ -142,7 +142,7 @@ pub struct Session {
     last_target: Option<(Element, Selector)>,
     /// The current action may be healed (taps, long presses, typing into a field).
     healable: bool,
-    /// A flow step that could not be found or healed: the driving AI redoes it with graphine_act and the step
+    /// A flow step that could not be found or healed: the driving AI redoes it with graphene_act and the step
     /// is updated from what it did. (file, 0-based flow step, step description, index of the failed run step)
     pub pending_heal: Option<(PathBuf, usize, String, usize)>,
     /// Steps healed in this session, for the summary.
@@ -163,7 +163,7 @@ impl Session {
         let platform = device.platform();
         let app = opts.app.clone().or_else(|| cfg.app_id(platform)).with_context(|| {
             format!(
-                "no app configured for {platform}: set app.{}.{} in graphine.yaml or pass --app",
+                "no app configured for {platform}: set app.{}.{} in graphene.yaml or pass --app",
                 platform,
                 if platform == Platform::Android { "package" } else { "bundle_id" }
             )
@@ -192,7 +192,7 @@ impl Session {
         let _ = device.begin_crash_watch(&app);
         if platform == Platform::Ios {
             // SAFETY: set before any worker threads are spawned by this session.
-            unsafe { std::env::set_var("GRAPHINE_MACOS_NETWORK_SERVICE", &cfg.network.macos_network_service) };
+            unsafe { std::env::set_var("GRAPHENE_MACOS_NETWORK_SERVICE", &cfg.network.macos_network_service) };
         }
         let net = if opts.no_network {
             NetworkCapture::off()
@@ -227,7 +227,7 @@ impl Session {
         };
         let checker = Checker::new(&cfg.checks);
         // Get text recognition ready while the test runs; it is only slow the first time on a machine.
-        if std::env::var("GRAPHINE_OCR").map_or(true, |v| v != "0") {
+        if std::env::var("GRAPHENE_OCR").map_or(true, |v| v != "0") {
             device::ocr::warm_up();
         }
         Ok(Session {
@@ -388,7 +388,7 @@ impl Session {
                 may_heal = false;
                 if let Some(e) = record::heal(&els, sel, screen) {
                     let new_sel = record::stable_selector(&e, &els, screen);
-                    self.note_heal(sel, &new_sel, "graphine");
+                    self.note_heal(sel, &new_sel, "graphene");
                     self.last_target = Some((e.clone(), new_sel));
                     return Ok((Some(e.clone()), e.bounds.center()));
                 }
@@ -426,7 +426,7 @@ impl Session {
     fn rewrite_flow_step(&self, path: &Path, idx: usize, sel: &Selector, note: &str) -> Result<()> {
         let text = std::fs::read_to_string(path)?;
         let step = record::retarget_step(&text, idx, sel).context("cannot find the step in the file")?;
-        let new_text = record::rewrite_step(&text, idx, &step, note).context("the file's layout is not one graphine can edit safely")?;
+        let new_text = record::rewrite_step(&text, idx, &step, note).context("the file's layout is not one graphene can edit safely")?;
         std::fs::write(path, new_text)?;
         Ok(())
     }
@@ -507,7 +507,7 @@ impl Session {
         let shown = path.strip_prefix(&self.cfg.root).map(Path::to_path_buf).unwrap_or(path.clone());
         let body = steps.iter().map(record::step_line).collect::<Vec<_>>().join("\n");
         let mut header = format!(
-            "Recorded by graphine on {} (session: {}, {}, {}).\nReplay it with: graphine run {}",
+            "Recorded by graphene on {} (session: {}, {}, {}).\nReplay it with: graphene run {}",
             &util::now_rfc3339()[..10],
             self.meta.mode,
             self.meta.platform,
@@ -516,7 +516,7 @@ impl Session {
         );
         for var in [record::PIN_PLACEHOLDER, record::SECRET_PLACEHOLDER] {
             if body.contains(var) {
-                header.push_str(&format!("\nSet {} before replaying (environment, or the macOS Keychain: security add-generic-password -U -s graphine -a {} -w).", var.trim_start_matches("${").trim_end_matches('}'), var.trim_start_matches("${").trim_end_matches('}')));
+                header.push_str(&format!("\nSet {} before replaying (environment, or the macOS Keychain: security add-generic-password -U -s graphene -a {} -w).", var.trim_start_matches("${").trim_end_matches('}'), var.trim_start_matches("${").trim_end_matches('}')));
             }
         }
         let text = record::flow_file(&name, self.meta.feature.as_deref().or(self.feature.as_deref()), &header, &steps);
@@ -531,7 +531,7 @@ impl Session {
         }
         if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &text)).is_ok() {
             self.meta.notes.push(format!(
-                "Saved this session as a replayable flow: {} (graphine run {})",
+                "Saved this session as a replayable flow: {} (graphene run {})",
                 shown.display(),
                 shown.display()
             ));
@@ -540,10 +540,10 @@ impl Session {
     }
 
     /// Text found in a screenshot by text recognition, as elements in device coordinates. For UI the
-    /// accessibility tree does not expose. Off with `GRAPHINE_OCR=0`.
+    /// accessibility tree does not expose. Off with `GRAPHENE_OCR=0`.
     fn recognized_elements(&mut self) -> Result<Vec<Element>> {
-        if std::env::var("GRAPHINE_OCR").is_ok_and(|v| v == "0") {
-            bail!("text recognition is off (GRAPHINE_OCR=0)");
+        if std::env::var("GRAPHENE_OCR").is_ok_and(|v| v == "0") {
+            bail!("text recognition is off (GRAPHENE_OCR=0)");
         }
         let png = self.device.screenshot()?;
         let scale = self.device.screenshot_scale().max(0.01);
@@ -661,7 +661,7 @@ impl Session {
             Action::Keypad(keys) => {
                 if keys.is_empty() {
                     bail!(
-                        "no keys to enter: the variable is empty or not set for graphine. Set it in graphine's environment, or \
+                        "no keys to enter: the variable is empty or not set for graphene. Set it in graphene's environment, or \
                          on macOS store it in the Keychain: `security add-generic-password -U -s {} -a <NAME> -w`",
                         crate::util::KEYCHAIN_SERVICE
                     );

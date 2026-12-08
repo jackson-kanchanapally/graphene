@@ -1,14 +1,14 @@
-// graphine hierarchy server: a long-lived UiAutomation connection that dumps the screen's accessibility
+// graphene hierarchy server: a long-lived UiAutomation connection that dumps the screen's accessibility
 // hierarchy in the same XML format as `uiautomator dump --compressed`, once per line read from stdin.
 //
 // `uiautomator dump` starts a new process and waits for the UI to be idle for a second on every call (~2.5 s);
-// this answers in tens of milliseconds. graphine waits for the screen to settle itself.
+// this answers in tens of milliseconds. graphene waits for the screen to settle itself.
 //
-// Built by build.sh into graphine-hierarchy.jar (checked in, so graphine builds without Java or the Android SDK).
-// Run: CLASSPATH=/system/framework/uiautomator.jar:/data/local/tmp/graphine-hierarchy.jar \
-//      app_process /system/bin dev.graphine.HierarchyServer
+// Built by build.sh into graphene-hierarchy.jar (checked in, so graphene builds without Java or the Android SDK).
+// Run: CLASSPATH=/system/framework/uiautomator.jar:/data/local/tmp/graphene-hierarchy.jar \
+//      app_process /system/bin dev.graphene.HierarchyServer
 // Protocol: each input line asks for one dump; each answer is one line, the XML, or "ERR <message>".
-package dev.graphine;
+package dev.graphene;
 
 import android.app.UiAutomation;
 import android.graphics.Point;

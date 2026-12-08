@@ -1,8 +1,8 @@
 //! Record sessions as replayable flows, and heal flow steps whose element changed.
 //!
 //! When an AI (or a plain-English scenario) drives the app, every step is written as a flow step with a stable
-//! selector for the element it touched, so the next run is one deterministic `graphine run` with no AI. When a
-//! replayed step's element cannot be found (a label or id changed), graphine looks for it by the step's other
+//! selector for the element it touched, so the next run is one deterministic `graphene run` with no AI. When a
+//! replayed step's element cannot be found (a label or id changed), graphene looks for it by the step's other
 //! attributes or a close text match, uses it, and rewrites that one step in the flow file.
 
 use serde_yaml::{Mapping, Value};

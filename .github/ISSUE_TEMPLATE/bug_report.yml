@@ -1,5 +1,5 @@
 name: Bug report
-description: Something graphine did wrong (crash, false finding, missed issue, broken report)
+description: Something graphene did wrong (crash, false finding, missed issue, broken report)
 labels: [bug]
 body:
   - type: textarea
@@ -31,7 +31,7 @@ body:
     id: env
     attributes:
       label: Environment
-      description: Output of `graphine --version` and `graphine doctor`.
+      description: Output of `graphene --version` and `graphene doctor`.
       render: text
     validations:
       required: true
@@ -39,4 +39,4 @@ body:
     id: evidence
     attributes:
       label: Evidence
-      description: The relevant part of findings.md or run.json, a screenshot, or `graphine inspect --json` output. Check for secrets before pasting.
+      description: The relevant part of findings.md or run.json, a screenshot, or `graphene inspect --json` output. Check for secrets before pasting.

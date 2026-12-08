@@ -1,11 +1,11 @@
-# graphine
+# graphene
 
-**Lightweight, AI-native testing for Android & iOS apps.** Describe a scenario in plain English, run YAML test cases, or let graphine explore the app on its own. You get screenshot evidence for every failure, issues triaged as *client* (with a ready-to-paste fix prompt) or *backend* (with the exact request/response logs), a `findings.md`, and a PDF report in your own format.
+**Lightweight, AI-native testing for Android & iOS apps.** Describe a scenario in plain English, run YAML test cases, or let graphene explore the app on its own. You get screenshot evidence for every failure, issues triaged as *client* (with a ready-to-paste fix prompt) or *backend* (with the exact request/response logs), a `findings.md`, and a PDF report in your own format.
 
 One ~5 MB Rust binary. No test app to install on the device, no runtime, no telemetry. Works with every AI coding harness through MCP, and from plain shell scripts and CI.
 
 ```text
-$ graphine test "open the app, enter 'qa@example.com' into Email, tap Login and verify 'Welcome' is shown" --pdf
+$ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and verify 'Welcome' is shown" --pdf
 
     1. Launch app
     2. Type "qa@example.com" into "Email"
@@ -26,7 +26,7 @@ $ graphine test "open the app, enter 'qa@example.com' into Email, tap Login and 
 | | |
 |---|---|
 | **Three ways to test** | Plain-English scenarios · YAML flows (test cases) · autonomous exploration (no test cases) |
-| **Record once, replay forever** | Every session an AI (or a plain-English scenario) drives is saved as a flow in `graphine/flows/`. Replays need no AI, run the same steps every time, and heal themselves when a button is renamed or moved |
+| **Record once, replay forever** | Every session an AI (or a plain-English scenario) drives is saved as a flow in `graphene/flows/`. Replays need no AI, run the same steps every time, and heal themselves when a button is renamed or moved |
 | **Android + iOS** | Android through `adb` (emulators and devices). iOS simulators through `simctl` plus [`idb`](https://fbidb.io) for UI, physical iPhones through `idb` |
 | **Finds** | Crashes and ANRs (with stack traces), failed assertions, API failures (5xx, 4xx, timeouts, invalid JSON, slow calls), UI problems (`null`/placeholder text, visible errors, overlapping or cut-off elements, blank screens), accessibility gaps (unlabelled controls, small touch targets) |
 | **Triage** | Each issue is labelled `client` or `backend`. A UI symptom caused by a failing call is linked to that call |
@@ -41,7 +41,7 @@ $ graphine test "open the app, enter 'qa@example.com' into Email, tap Login and 
 
 ```sh
 # from source (Rust 1.85+)
-cargo install --git https://github.com/<org>/graphine     # or: cargo install --path .
+cargo install --git https://github.com/<org>/graphene     # or: cargo install --path .
 ```
 Prebuilt binaries for macOS, Linux and Windows are attached to each [release](../../releases).
 
@@ -49,17 +49,17 @@ Prebuilt binaries for macOS, Linux and Windows are attached to each [release](..
 - Android: [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`)
 - iOS simulators: Xcode. For UI automation also install idb: `brew tap facebook/fb && brew install idb-companion && pipx install fb-idb` (newer Homebrew may first ask you to run `brew trust --formula facebook/fb/idb-companion`)
 
-Run `graphine doctor` to check everything.
+Run `graphene doctor` to check everything.
 
 ## Quick start
 
 ```sh
 cd your-app-repo
-graphine init            # graphine.yaml (app ids auto-detected), examples, AI-harness wiring
-graphine smoke           # launch + health check
-graphine test "tap 'Sign in', enter 'qa@x.com' into Email, enter 'secret' into Password, tap Continue and verify 'Home' is shown"
-graphine run graphine/flows --pdf --feature Authentication
-graphine explore --focus checkout --minutes 5
+graphene init            # graphene.yaml (app ids auto-detected), examples, AI-harness wiring
+graphene smoke           # launch + health check
+graphene test "tap 'Sign in', enter 'qa@x.com' into Email, enter 'secret' into Password, tap Continue and verify 'Home' is shown"
+graphene run graphene/flows --pdf --feature Authentication
+graphene explore --focus checkout --minutes 5
 ```
 
 Each run writes a folder under `test-findings/`:
@@ -85,14 +85,14 @@ Exit codes: `0` passed · `1` issues found · `2` tool or setup error.
 
 ### 1. Plain-English scenarios
 ```sh
-graphine test "Open the app fresh. Tap 'Shop', scroll down to 'Running shoes' and tap it. Tap 'Add to cart' and verify 'Added' is shown."
-graphine run graphine/scenarios/checkout.md        # .md/.txt files work too
+graphene test "Open the app fresh. Tap 'Shop', scroll down to 'Running shoes' and tap it. Tap 'Add to cart' and verify 'Added' is shown."
+graphene run graphene/scenarios/checkout.md        # .md/.txt files work too
 ```
 Clear instructions (tap, enter/type into, verify … is shown or not shown, scroll to, swipe, wait, go back, open link, check the API returns 200 …) compile straight into steps. That path is deterministic, takes milliseconds and needs no LLM.
 
 Vaguer steps ("complete onboarding with any valid details") need interpretation:
 - **From an AI harness** (recommended): the harness's own model drives those steps through MCP. No API key is needed.
-- **Standalone**: graphine's built-in agent drives them. Set it up with `ant auth login` (or `ANTHROPIC_API_KEY`). Any OpenAI-compatible endpoint, including local models, also works through `ai.provider: openai` and `ai.base_url`.
+- **Standalone**: graphene's built-in agent drives them. Set it up with `ant auth login` (or `ANTHROPIC_API_KEY`). Any OpenAI-compatible endpoint, including local models, also works through `ai.provider: openai` and `ai.base_url`.
 
 ### 2. Flows (test cases)
 ```yaml
@@ -114,48 +114,48 @@ steps:
 All steps are listed in [docs/flows.md](docs/flows.md).
 
 ### 3. Exploration (no test cases)
-`graphine explore` fingerprints each screen and taps every untried control, focus keywords first. It fills inputs, backtracks using the routes it has learned, relaunches after crashes and never touches dangerous controls (log out, delete, pay… configurable). Every action is checked like any other step.
+`graphene explore` fingerprints each screen and taps every untried control, focus keywords first. It fills inputs, backtracks using the routes it has learned, relaunches after crashes and never touches dangerous controls (log out, delete, pay… configurable). Every action is checked like any other step.
 
 ## Using it from AI harnesses
 
-`graphine init` writes the config for every supported harness in your repo:
+`graphene init` writes the config for every supported harness in your repo:
 
 | Harness | Wiring | Shortcut |
 |---|---|---|
-| Claude Code | `.mcp.json` + skill `.claude/skills/graphine/SKILL.md` | `/graphine` |
-| Codex | `.codex/config.toml` + `AGENTS.md` + skill `.agents/skills/graphine/SKILL.md` | `$graphine` |
-| OpenCode | `opencode.json` + `AGENTS.md` + command `.opencode/commands/graphine.md` | `/graphine` |
-| Gemini CLI | `.gemini/settings.json` + command `.gemini/commands/graphine.toml` | `/graphine` |
-| Cursor | `.cursor/mcp.json` + command `.cursor/commands/graphine.md` | `/graphine` |
-| Antigravity | `graphine init --harness antigravity`: global MCP config for the app and CLI + global skill `~/.gemini/config/skills/graphine/SKILL.md` | `/graphine` |
-| pi & other CLI agents | `AGENTS.md` → `graphine … --json` | |
+| Claude Code | `.mcp.json` + skill `.claude/skills/graphene/SKILL.md` | `/graphene` |
+| Codex | `.codex/config.toml` + `AGENTS.md` + skill `.agents/skills/graphene/SKILL.md` | `$graphene` |
+| OpenCode | `opencode.json` + `AGENTS.md` + command `.opencode/commands/graphene.md` | `/graphene` |
+| Gemini CLI | `.gemini/settings.json` + command `.gemini/commands/graphene.toml` | `/graphene` |
+| Cursor | `.cursor/mcp.json` + command `.cursor/commands/graphene.md` | `/graphene` |
+| Antigravity | `graphene init --harness antigravity`: global MCP config for the app and CLI + global skill `~/.gemini/config/skills/graphene/SKILL.md` | `/graphene` |
+| pi & other CLI agents | `AGENTS.md` → `graphene … --json` | |
 
-Any other MCP client works too: `{"command": "graphine", "args": ["mcp"]}`.
+Any other MCP client works too: `{"command": "graphene", "args": ["mcp"]}`.
 
-Then use `/graphine` (`$graphine` in Codex) with a verb and what it applies to:
+Then use `/graphene` (`$graphene` in Codex) with a verb and what it applies to:
 
 ```text
-/graphine test "the checkout flow in the iOS app"
-/graphine test "tap Sign in, enter qa@x.com into Email and verify Welcome is shown"
-/graphine explore "checkout"
-/graphine bug "the Pay button does nothing on Android"
-/graphine pdf "test report for Checkout"
-/graphine pdf "release notes for Checkout"
-/graphine findings
-/graphine fix "GF-002"
-/graphine help
+/graphene test "the checkout flow in the iOS app"
+/graphene test "tap Sign in, enter qa@x.com into Email and verify Welcome is shown"
+/graphene explore "checkout"
+/graphene bug "the Pay button does nothing on Android"
+/graphene pdf "test report for Checkout"
+/graphene pdf "release notes for Checkout"
+/graphene findings
+/graphene fix "GF-002"
+/graphene help
 ```
 
-`pdf` builds from the newest run that tested the feature. A test report uses the `report.pdf` layout; any other document (release notes, a QA sign-off, a bug list for the API team) is written by your agent from the findings and rendered in the same branded PDF, followed by the test status and known issues. Plain requests work too: *"Test the checkout flow with graphine on the Android emulator, report issues and give me the PDF."*
+`pdf` builds from the newest run that tested the feature. A test report uses the `report.pdf` layout; any other document (release notes, a QA sign-off, a bug list for the API team) is written by your agent from the findings and rendered in the same branded PDF, followed by the test status and known issues. Plain requests work too: *"Test the checkout flow with graphene on the Android emulator, report issues and give me the PDF."*
 
-MCP tools: `graphine_start`, `graphine_screen` (numbered elements, screenshot on request), `graphine_act`, `graphine_assert`, `graphine_report_issue`, `graphine_network`, `graphine_test_scenario`, `graphine_run_flow`, `graphine_explore`, `graphine_finish`, `graphine_report`, `graphine_devices`. Prompts: `test_feature`, `explore_app`. See [docs/integrations.md](docs/integrations.md).
+MCP tools: `graphene_start`, `graphene_screen` (numbered elements, screenshot on request), `graphene_act`, `graphene_assert`, `graphene_report_issue`, `graphene_network`, `graphene_test_scenario`, `graphene_run_flow`, `graphene_explore`, `graphene_finish`, `graphene_report`, `graphene_devices`. Prompts: `test_feature`, `explore_app`. See [docs/integrations.md](docs/integrations.md).
 
 ## API capture: client vs backend
 
 | Mode | Setup | Captures |
 |---|---|---|
 | `logcat` (Android default) | Enable OkHttp `HttpLoggingInterceptor` (`Level.BODY`) in debug builds | Requests, responses and bodies from OkHttp/Retrofit apps |
-| `proxy` | `graphine ca --install` and trust user CAs in the debug build (see [docs/network.md](docs/network.md)) | All HTTP(S) traffic with full bodies, any platform |
+| `proxy` | `graphene ca --install` and trust user CAs in the debug build (see [docs/network.md](docs/network.md)) | All HTTP(S) traffic with full bodies, any platform |
 
 Triage rules (excerpt):
 
@@ -166,13 +166,13 @@ Triage rules (excerpt):
 | A UI error message or failed step while a backend call failed | backend, linked to that call |
 | A success status whose body reports a failure (`success: false`, `status: "FAILURE"`, `errors: [...]`) | from the server's message |
 
-graphine reads the bodies of every failed call and says why it failed: the server's message and code, and the request fields involved with what the app sent ("The request did not include deliveryAddress"). See [docs/network.md](docs/network.md#why-it-failed).
+graphene reads the bodies of every failed call and says why it failed: the server's message and code, and the request fields involved with what the app sent ("The request did not include deliveryAddress"). See [docs/network.md](docs/network.md#why-it-failed).
 
 Sensitive headers (`authorization`, `cookie`, …) and body fields named like secrets (`pin`, `password`, `otp`, `token`, …) are redacted in every saved log.
 
 ## PDF reports
 
-The PDF layout comes from `report.pdf` in `graphine.yaml`:
+The PDF layout comes from `report.pdf` in `graphene.yaml`:
 
 ```yaml
 report:
@@ -188,9 +188,9 @@ report:
       - { title: Scope, body: "Functional and API verification of {{feature}}." }
     sign_off: [Tested by, Reviewed by, Date]
 ```
-To build a PDF for a feature from the newest run that tested it: `graphine pdf --feature Checkout` (or `graphine report test-findings/<run> --feature Checkout` for a given run).
+To build a PDF for a feature from the newest run that tested it: `graphene pdf --feature Checkout` (or `graphene report test-findings/<run> --feature Checkout` for a given run).
 
-Any Markdown document can be rendered the same way, e.g. release notes: `graphine pdf --feature Checkout --doc release-notes.md`. Its `# Title` becomes the PDF title and each `## Section` a section; by default the run's summary and known issues follow it (`--sections cover,custom` for the document alone).
+Any Markdown document can be rendered the same way, e.g. release notes: `graphene pdf --feature Checkout --doc release-notes.md`. Its `# Title` becomes the PDF title and each `## Section` a section; by default the run's summary and known issues follow it (`--sections cover,custom` for the document alone).
 
 ## Docs
 - [Configuration reference](docs/configuration.md)

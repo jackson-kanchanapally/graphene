@@ -45,36 +45,36 @@ Anywhere a step targets an element:
 
 ### PINs, passwords and other secrets
 
-Keep them out of flow files: reference a variable, e.g. `keypad: "${APP_PIN}"` or `input: { into: Password, text: "${APP_PASSWORD}" }`. graphine looks for `${NAME}` in the flow's `env:`, then its own environment, then (macOS) the Keychain item with service `graphine` and account `NAME`. The Keychain is the easiest place for a PIN: store it once with `security add-generic-password -U -s graphine -a APP_PIN -w` (it prompts for the value), and it works even in an AI harness that started graphine before you set anything. Typed text whose variable name contains PIN, PASS, SECRET, OTP, TOKEN, KEY or CVV is masked as `••••••` in step names, findings, fix prompts and reports, and so is every `keypad` step. Add `secret: true` to mask any other input.
+Keep them out of flow files: reference a variable, e.g. `keypad: "${APP_PIN}"` or `input: { into: Password, text: "${APP_PASSWORD}" }`. graphene looks for `${NAME}` in the flow's `env:`, then its own environment, then (macOS) the Keychain item with service `graphene` and account `NAME`. The Keychain is the easiest place for a PIN: store it once with `security add-generic-password -U -s graphene -a APP_PIN -w` (it prompts for the value), and it works even in an AI harness that started graphene before you set anything. Typed text whose variable name contains PIN, PASS, SECRET, OTP, TOKEN, KEY or CVV is masked as `••••••` in step names, findings, fix prompts and reports, and so is every `keypad` step. Add `secret: true` to mask any other input.
 
 ### Screens hidden from accessibility
 
-Some UI is not in the accessibility tree: secure PIN pads, games, canvases, some cross-platform views. When a text selector finds nothing there, graphine looks for the text in a screenshot with macOS text recognition (Vision) before waiting it out. On phone-style keypads, digits it cannot read are placed from the keypad grid, but only when the digits it did read sit on the standard 1-2-3 layout; shuffled keypads are never guessed. The first recognition on a machine loads the model (~30-50 s, done in the background when a session starts); after that a read takes ~0.2 s. `GRAPHINE_OCR=0` turns it off.
+Some UI is not in the accessibility tree: secure PIN pads, games, canvases, some cross-platform views. When a text selector finds nothing there, graphene looks for the text in a screenshot with macOS text recognition (Vision) before waiting it out. On phone-style keypads, digits it cannot read are placed from the keypad grid, but only when the digits it did read sit on the standard 1-2-3 layout; shuffled keypads are never guessed. The first recognition on a machine loads the model (~30-50 s, done in the background when a session starts); after that a read takes ~0.2 s. `GRAPHENE_OCR=0` turns it off.
 
 On failure the remaining steps are skipped (marked `skipped`), unless `continue_on_failure: true`.
 
 ## Recorded flows
 
-When an AI drives graphine over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes: `graphine/flows/<feature>.yaml` (or the run name). The next run is `graphine run graphine/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
+When an AI drives graphene over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes: `graphene/flows/<feature>.yaml` (or the run name). The next run is `graphene run graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
 
 - Each tapped element is saved by a selector that finds it again: its id and text together when it has both, otherwise its text or description, or a relative point for unlabelled icons. Text with digits (amounts, counts, dates) is left out when there is an id.
 - Text typed from a variable is saved as the variable (`${APP_PIN}`), never its value. A secret typed without a variable is saved as `${APP_SECRET}`, and a keypad entry as `${APP_PIN}`. The file's header says which to set.
 - Recordings start with `stop` and `launch`, so a replay begins from a fresh app start (data and logins are kept).
 - An existing flow is never overwritten: the recording is then kept as `recorded-flow.yaml` in the run folder.
-- Exploration and smoke tests are not recorded. Turn recording off with `flows.record: false`, or per session with `graphine_finish {save_flow: false}`.
+- Exploration and smoke tests are not recorded. Turn recording off with `flows.record: false`, or per session with `graphene_finish {save_flow: false}`.
 
 ## Self-healing
 
-When a replayed step's element is not on the screen (a label or id changed), graphine waits up to 2.5 s for it, then looks for it by the step's other attributes (an id that stayed while the text changed, or the other way round) or a close text match ("Accesibility" → "Accessibility"). If there is exactly one clear candidate, it taps that, and rewrites that one step in the flow file, keeping the rest of the file and its comments as they are:
+When a replayed step's element is not on the screen (a label or id changed), graphene waits up to 2.5 s for it, then looks for it by the step's other attributes (an id that stayed while the text changed, or the other way round) or a close text match ("Accesibility" → "Accessibility"). If there is exactly one clear candidate, it taps that, and rewrites that one step in the flow file, keeping the rest of the file and its comments as they are:
 
 ```yaml
-  # healed by graphine on 2026-12-09: was text="Sign in" id=login
+  # healed by graphene on 2026-12-09: was text="Sign in" id=login
   - tap: { text: "Log in", id: "login" }
 ```
 
 Only taps, long presses and typing into a field are healed. Assertions never are: a changed text there may be the bug.
 
-When graphine cannot find a clear candidate and an AI is driving over MCP, `graphine_run_flow` stops there and tells it which step to redo. The AI performs that step with `graphine_act` on the right element, graphine writes that element into the step, and the flow continues with `graphine_run_flow {path, from_step}`. If the control is really gone, it is a bug, and the flow stays as it is. `flows.heal: false` turns healing off.
+When graphene cannot find a clear candidate and an AI is driving over MCP, `graphene_run_flow` stops there and tells it which step to redo. The AI performs that step with `graphene_act` on the right element, graphene writes that element into the step, and the flow continues with `graphene_run_flow {path, from_step}`. If the control is really gone, it is a bug, and the flow stays as it is. `flows.heal: false` turns healing off.
 
 ## Plain-English scenarios
 

@@ -102,8 +102,8 @@ pub fn mentions_secret_var(s: &str) -> bool {
     false
 }
 
-/// Keychain service under which graphine looks up variables (macOS).
-pub const KEYCHAIN_SERVICE: &str = "graphine";
+/// Keychain service under which graphene looks up variables (macOS).
+pub const KEYCHAIN_SERVICE: &str = "graphene";
 
 /// Names of the `${NAME}` references in a text.
 pub fn var_names(s: &str) -> Vec<String> {
@@ -117,8 +117,8 @@ pub fn var_names(s: &str) -> Vec<String> {
     names
 }
 
-/// A variable's value: from `vars`, then graphine's environment, then (macOS) the Keychain item with service
-/// `graphine` and the variable's name as account. The Keychain works for harnesses that started graphine before
+/// A variable's value: from `vars`, then graphene's environment, then (macOS) the Keychain item with service
+/// `graphene` and the variable's name as account. The Keychain works for harnesses that started graphene before
 /// the variable was exported, and keeps secrets such as PINs out of config files.
 pub fn lookup_var(name: &str, vars: &std::collections::HashMap<String, String>) -> Option<String> {
     vars.get(name).cloned().or_else(|| std::env::var(name).ok()).or_else(|| keychain(name))
@@ -138,22 +138,22 @@ fn keychain(name: &str) -> Option<String> {
     (out.status.success() && !value.is_empty()).then(|| value.to_string())
 }
 
-/// The `${NAME}` references in a text that have no value anywhere graphine looks.
+/// The `${NAME}` references in a text that have no value anywhere graphene looks.
 pub fn missing_vars(s: &str, vars: &std::collections::HashMap<String, String>) -> Vec<String> {
     var_names(s).into_iter().filter(|n| lookup_var(n, vars).is_none()).collect()
 }
 
-/// How to give graphine a variable it could not find, without the value passing through a chat or a file.
+/// How to give graphene a variable it could not find, without the value passing through a chat or a file.
 pub fn missing_var_help(name: &str) -> String {
     let store = if cfg!(target_os = "macos") {
         format!(
-            "Store it once in the macOS Keychain, where graphine reads it on every use (no restart needed): \
+            "Store it once in the macOS Keychain, where graphene reads it on every use (no restart needed): \
              `security add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -w` (it asks for the value without showing it). Or e"
         )
     } else {
         "E".to_string()
     };
-    format!("{name} is not set for graphine. {store}xport {name} in the shell that starts graphine or your AI harness, then restart it.")
+    format!("{name} is not set for graphene. {store}xport {name} in the shell that starts graphene or your AI harness, then restart it.")
 }
 
 /// Substitute `${NAME}` (see [`lookup_var`]); unknown names become empty.
@@ -198,7 +198,7 @@ mod tests {
         m.insert("EMAIL".to_string(), "a@b.c".to_string());
         assert_eq!(expand_vars("u=${EMAIL}!", &m), "u=a@b.c!");
         assert_eq!(var_names("${A} and ${B_2} ${broken"), ["A", "B_2"]);
-        assert_eq!(missing_vars("${EMAIL} ${GRAPHINE_TEST_SURELY_UNSET_9}", &m), ["GRAPHINE_TEST_SURELY_UNSET_9"]);
+        assert_eq!(missing_vars("${EMAIL} ${GRAPHENE_TEST_SURELY_UNSET_9}", &m), ["GRAPHENE_TEST_SURELY_UNSET_9"]);
         assert!(missing_var_help("APP_PIN").contains("APP_PIN"));
         assert_eq!(template("{{feature}} report", &[("feature", "Login")]), "Login report");
     }

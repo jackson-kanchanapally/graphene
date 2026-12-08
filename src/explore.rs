@@ -124,9 +124,9 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                 if e.editable {
                     if e.text.trim().is_empty() || e.password {
                         let text = if e.password {
-                            "Graphine#123".to_string()
+                            "Graphene#123".to_string()
                         } else if label.to_lowercase().contains("mail") {
-                            "qa+graphine@example.com".into()
+                            "qa+graphene@example.com".into()
                         } else {
                             sample.clone()
                         };

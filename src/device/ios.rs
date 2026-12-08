@@ -63,11 +63,11 @@ impl IdbServer {
 
     fn start() -> Option<Self> {
         use std::io::BufRead;
-        if std::env::var("GRAPHINE_IDB_SERVER").is_ok_and(|v| v == "0") {
+        if std::env::var("GRAPHENE_IDB_SERVER").is_ok_and(|v| v == "0") {
             return None;
         }
         let python = Self::python()?;
-        let script = std::env::temp_dir().join(format!("graphine-idb-server-{}.py", env!("CARGO_PKG_VERSION")));
+        let script = std::env::temp_dir().join(format!("graphene-idb-server-{}.py", env!("CARGO_PKG_VERSION")));
         if std::fs::read_to_string(&script).ok().as_deref() != Some(IDB_SERVER) {
             std::fs::write(&script, IDB_SERVER).ok()?;
         }
@@ -347,7 +347,7 @@ impl Device for Ios {
     }
 
     fn screenshot(&mut self) -> Result<Vec<u8>> {
-        let path = std::env::temp_dir().join(format!("graphine-ios-{}.png", std::process::id()));
+        let path = std::env::temp_dir().join(format!("graphene-ios-{}.png", std::process::id()));
         let p = path.to_string_lossy().to_string();
         // idb is about twice as fast as `simctl io screenshot` (same pixels); simctl stays as the simulator fallback.
         if let Err(e) = self.idb(&["screenshot", &p]) {
@@ -499,7 +499,7 @@ impl Device for Ios {
     fn set_proxy(&mut self, port: Option<u16>) -> Result<()> {
         // Simulators share the Mac's network stack, so the macOS system proxy applies.
         // Only done when the user opts in with `network.ios_system_proxy: true`.
-        let svc = std::env::var("GRAPHINE_MACOS_NETWORK_SERVICE").unwrap_or_else(|_| "Wi-Fi".into());
+        let svc = std::env::var("GRAPHENE_MACOS_NETWORK_SERVICE").unwrap_or_else(|_| "Wi-Fi".into());
         match port {
             Some(p) => {
                 let ps = p.to_string();
@@ -524,7 +524,7 @@ impl Device for Ios {
             );
         }
         self.simctl(&["keychain", &self.info.id.clone(), "add-root-cert", pem_path])?;
-        Ok(format!("Installed graphine CA into simulator {} keychain.", self.info.name))
+        Ok(format!("Installed graphene CA into simulator {} keychain.", self.info.name))
     }
 }
 

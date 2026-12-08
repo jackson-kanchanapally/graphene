@@ -425,7 +425,7 @@ impl NetworkCapture {
                     nc.mode = "proxy".into();
                 }
                 #[cfg(not(feature = "proxy"))]
-                nc.notes.push("graphine was built without the `proxy` feature.".into());
+                nc.notes.push("graphene was built without the `proxy` feature.".into());
             }
         }
         Ok(nc)
@@ -518,7 +518,7 @@ mod tests {
         let mut e = ex(422, "/pay");
         e.req_body = r#"{"amount": 6000, "pin": "123456"}"#.into();
         e.resp_body = r#"{"code": "LIMIT", "message": "amount must not exceed 5000"}"#.into();
-        let dir = std::env::temp_dir().join(format!("graphine-evidence-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("graphene-evidence-test-{}", std::process::id()));
         save_evidence(&dir, "GF-001", &e, &cfg, 400).unwrap();
         let why = std::fs::read_to_string(dir.join("api/GF-001/why.txt")).unwrap();
         assert!(why.contains("amount must not exceed 5000") && why.contains("amount = 6000"), "{why}");

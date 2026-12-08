@@ -1,4 +1,4 @@
-# A graphine flow (test case). Run: graphine run graphine/flows/example-login.yaml --pdf
+# A graphene flow (test case). Run: graphene run graphene/flows/example-login.yaml --pdf
 name: Login — happy path
 feature: Authentication
 env:

@@ -165,7 +165,7 @@ pub struct CrashReport {
     pub details: String,
 }
 
-/// Everything graphine needs from a device. Coordinates are in the same unit
+/// Everything graphene needs from a device. Coordinates are in the same unit
 /// space as [`Element::bounds`] (pixels on Android, points on iOS).
 pub trait Device: Send {
     fn info(&self) -> &DeviceInfo;
@@ -248,7 +248,7 @@ pub fn connect(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -
     }
     if devices.is_empty() {
         bail!(
-            "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). Run `graphine doctor` for details."
+            "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). Run `graphene doctor` for details."
         );
     }
     let Some(info) = pick else {

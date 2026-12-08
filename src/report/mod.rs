@@ -265,7 +265,7 @@ pub fn latest_run(cfg: &Config, feature: Option<&str>) -> Result<PathBuf> {
     runs.sort();
     runs.reverse();
     if runs.is_empty() {
-        bail!("no test runs in {}; run a test first (e.g. `graphine test \"…\"`)", root.display());
+        bail!("no test runs in {}; run a test first (e.g. `graphene test \"…\"`)", root.display());
     }
     if let Some(want) = feature {
         for dir in &runs {
@@ -276,7 +276,7 @@ pub fn latest_run(cfg: &Config, feature: Option<&str>) -> Result<PathBuf> {
                 return Ok(dir.clone());
             }
         }
-        bail!("no test run in {} recorded `{want}`; test it first (e.g. `graphine test \"…\" --feature \"{want}\"`)", root.display());
+        bail!("no test run in {} recorded `{want}`; test it first (e.g. `graphene test \"…\" --feature \"{want}\"`)", root.display());
     }
     Ok(runs.remove(0))
 }
@@ -447,7 +447,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                     ("API capture".into(), data.meta.network_capture.clone()),
                     ("Started".into(), data.meta.started_at.clone()),
                     ("Duration".into(), format!("{:.1} s", data.meta.duration_ms as f64 / 1000.0)),
-                    ("Tool".into(), format!("graphine {}", data.meta.tool_version)),
+                    ("Tool".into(), format!("graphene {}", data.meta.tool_version)),
                 ];
                 for n in &data.meta.notes {
                     rows.push(("Note".into(), n.clone()));
@@ -606,7 +606,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                     l.y += 10.0;
                 }
             }
-            other => eprintln!("graphine: unknown report section `{other}` ignored"),
+            other => eprintln!("graphene: unknown report section `{other}` ignored"),
         }
     }
 
@@ -811,7 +811,7 @@ fn render_finding(l: &mut Layout, f: &Finding, pc: &PdfConfig) {
                 }
             }
             "id" | "severity" | "category" | "owner" | "title" | "steps" => {}
-            other => eprintln!("graphine: unknown finding field `{other}`"),
+            other => eprintln!("graphene: unknown finding field `{other}`"),
         }
     }
     // Severity bar on the left (only on the starting page segment).

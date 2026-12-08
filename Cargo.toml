@@ -1,5 +1,5 @@
 [package]
-name = "graphine"
+name = "graphene"
 version = "0.1.0"
 edition = "2024"
 description = "Lightweight AI-native mobile app tester for Android & iOS: flows, autonomous exploration, evidence, triage, PDF reports, MCP server."
@@ -8,11 +8,11 @@ readme = "README.md"
 keywords = ["testing", "android", "ios", "mcp", "automation"]
 categories = ["development-tools::testing", "command-line-utilities"]
 rust-version = "1.85"
-# repository = "https://github.com/<org>/graphine"   # set when the repo is published
+# repository = "https://github.com/<org>/graphene"   # set when the repo is published
 exclude = ["test-findings/", ".github/"]
 
 [[bin]]
-name = "graphine"
+name = "graphene"
 path = "src/main.rs"
 
 [features]
@@ -20,7 +20,7 @@ default = ["proxy", "ai"]
 # Built-in HTTP(S) MITM proxy used to capture API request/response logs.
 proxy = ["dep:rustls", "dep:rcgen", "dep:webpki-roots"]
 # Built-in AI agent for free-form plain-English scenarios (optional: AI
-# harnesses can drive graphine over MCP without it).
+# harnesses can drive graphene over MCP without it).
 ai = ["dep:ureq", "dep:rustls"]
 
 [dependencies]

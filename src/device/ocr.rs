@@ -30,7 +30,7 @@ pub fn warm_up() {
         if marker.exists() {
             return;
         }
-        let png = std::env::temp_dir().join(format!("graphine-ocr-warm-{}.png", std::process::id()));
+        let png = std::env::temp_dir().join(format!("graphene-ocr-warm-{}.png", std::process::id()));
         if image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255])).save(&png).is_ok()
             && std::process::Command::new(&bin).arg(&png).output().is_ok_and(|o| o.status.success())
         {
@@ -47,13 +47,13 @@ fn build() -> Result<PathBuf> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(SOURCE, &mut h);
     let home = std::env::var_os("HOME").context("HOME not set")?;
-    let dir = PathBuf::from(home).join("Library/Caches/graphine");
+    let dir = PathBuf::from(home).join("Library/Caches/graphene");
     let bin = dir.join(format!("ocr-{:016x}", std::hash::Hasher::finish(&h)));
     if bin.is_file() {
         return Ok(bin);
     }
     std::fs::create_dir_all(&dir)?;
-    // Build under per-process names and rename into place, so concurrent graphine runs cannot clash.
+    // Build under per-process names and rename into place, so concurrent graphene runs cannot clash.
     let pid = std::process::id();
     let src = dir.join(format!("ocr-{pid}.swift"));
     let tmp = dir.join(format!("ocr-{pid}.tmp"));
@@ -72,7 +72,7 @@ fn build() -> Result<PathBuf> {
 /// Every text line in a PNG screenshot with its bounds in pixels.
 pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
     let bin = helper()?;
-    let path = std::env::temp_dir().join(format!("graphine-ocr-{}.png", std::process::id()));
+    let path = std::env::temp_dir().join(format!("graphene-ocr-{}.png", std::process::id()));
     std::fs::write(&path, png)?;
     let out = std::process::Command::new(&bin).arg(&path).output();
     let _ = std::fs::remove_file(&path);

@@ -229,7 +229,7 @@ impl Pdf {
             &mut out,
             &mut offsets,
             format!(
-                "<< /Title {} /Producer (graphine) /Creator (graphine {}) >>",
+                "<< /Title {} /Producer (graphene) /Creator (graphene {}) >>",
                 hex(&[&[0xFEu8, 0xFF][..], &utf16be(title)].concat()),
                 env!("CARGO_PKG_VERSION")
             )

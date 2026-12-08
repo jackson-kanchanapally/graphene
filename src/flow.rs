@@ -405,9 +405,9 @@ mod tests {
     #[test]
     fn secrets_are_masked() {
         // SAFETY: test-only variable, not read by other tests.
-        unsafe { std::env::set_var("GRAPHINE_TEST_APP_PIN", "246810") };
+        unsafe { std::env::set_var("GRAPHENE_TEST_APP_PIN", "246810") };
         let f = parse_flow(
-            "steps:\n  - keypad: \"${GRAPHINE_TEST_APP_PIN}\"\n  - input: { into: Password, text: \"${GRAPHINE_TEST_PASSWORD}\" }\n  - input: { into: Name, text: Sam }\n",
+            "steps:\n  - keypad: \"${GRAPHENE_TEST_APP_PIN}\"\n  - input: { into: Password, text: \"${GRAPHENE_TEST_PASSWORD}\" }\n  - input: { into: Name, text: Sam }\n",
             None,
         )
         .unwrap();

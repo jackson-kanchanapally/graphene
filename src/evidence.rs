@@ -24,7 +24,7 @@ impl Evidence {
         self.pending.retain(|h| !h.is_finished());
         self.pending.push(std::thread::spawn(move || {
             if let Err(e) = write_jpeg(&png, &path, mark) {
-                eprintln!("graphine: failed to save {}: {e}", path.display());
+                eprintln!("graphene: failed to save {}: {e}", path.display());
             }
         }));
     }
