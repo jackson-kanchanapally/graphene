@@ -416,7 +416,7 @@ impl Device for Ios {
     }
 
     fn screenshot(&mut self) -> Result<Vec<u8>> {
-        let path = std::env::temp_dir().join(format!("graphene-ios-{}.png", std::process::id()));
+        let path = std::env::temp_dir().join(format!("graphene-ios-{}-{}.png", std::process::id(), self.info.id));
         let p = path.to_string_lossy().to_string();
         // idb is about twice as fast as `simctl io screenshot` (same pixels); simctl stays as the simulator fallback.
         if let Err(e) = self.idb(&["screenshot", &p]) {

@@ -6,6 +6,7 @@
 mod agent;
 mod analysis;
 mod checks;
+mod claim;
 mod compare;
 mod config;
 mod device;
@@ -494,12 +495,13 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Devices { json } => {
             let d = device::list_devices();
             if json {
-                println!("{}", serde_json::to_string_pretty(&d)?);
+                println!("{}", serde_json::to_string_pretty(&claim::with_holders(&d))?);
             } else if d.is_empty() {
                 println!("No devices. Start an Android emulator or boot an iOS simulator.");
             } else {
                 for x in d {
-                    println!("{:<40} {:<8} {:<10} {} ({})", x.id, x.platform, x.kind, x.name, x.os_version);
+                    let busy = claim::holder(&x.id).map(|h| format!("  · in use by \"{}\" (process {})", h.run, h.pid)).unwrap_or_default();
+                    println!("{:<40} {:<8} {:<10} {} ({}){busy}", x.id, x.platform, x.kind, x.name, x.os_version);
                 }
             }
             Ok(0)

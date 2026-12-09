@@ -72,7 +72,9 @@ fn build() -> Result<PathBuf> {
 /// Every text line in a PNG screenshot with its bounds in pixels.
 pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
     let bin = helper()?;
-    let path = std::env::temp_dir().join(format!("graphene-ocr-{}.png", std::process::id()));
+    // Per thread too: several sessions of one MCP server read text at the same time.
+    let path = std::env::temp_dir()
+        .join(format!("graphene-ocr-{}-{:?}.png", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
     std::fs::write(&path, png)?;
     let out = std::process::Command::new(&bin).arg(&path).output();
     let _ = std::fs::remove_file(&path);

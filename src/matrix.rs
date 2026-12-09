@@ -29,7 +29,17 @@ pub fn resolve(cfg: &Config, spec: &str, platform: Option<Platform>) -> Result<V
         if v.is_empty() {
             bail!("no booted devices or simulators for this app (see `graphene devices`)");
         }
-        return Ok(v);
+        // Devices another graphene run is testing on (another harness, another terminal) are left to it.
+        let (busy, free): (Vec<DeviceInfo>, Vec<DeviceInfo>) = v.into_iter().partition(|d| crate::claim::holder(&d.id).is_some());
+        for d in &busy {
+            if let Some(h) = crate::claim::holder(&d.id) {
+                eprintln!("note: {}: left out.", h.describe());
+            }
+        }
+        if free.is_empty() {
+            bail!("every booted device for this app is in use by another graphene run (see the notes above)");
+        }
+        return Ok(free);
     }
     let mut out: Vec<DeviceInfo> = vec![];
     for want in spec.split(',').map(str::trim).filter(|w| !w.is_empty()) {
@@ -38,7 +48,12 @@ pub fn resolve(cfg: &Config, spec: &str, platform: Option<Platform>) -> Result<V
             .find(|d| d.id == want || d.name.eq_ignore_ascii_case(want))
             .or_else(|| all.iter().find(|d| d.name.to_lowercase().contains(&want.to_lowercase())));
         match hit {
-            Some(d) if !out.iter().any(|o| o.id == d.id) => out.push(d.clone()),
+            Some(d) if !out.iter().any(|o| o.id == d.id) => {
+                if let Some(h) = crate::claim::holder(&d.id) {
+                    bail!("{}. Name another device, or wait for that run to finish.", h.describe());
+                }
+                out.push(d.clone())
+            }
             Some(_) => {}
             None => bail!(
                 "no booted device matches `{want}`. Booted: {}",
@@ -47,6 +62,14 @@ pub fn resolve(cfg: &Config, spec: &str, platform: Option<Platform>) -> Result<V
         }
     }
     Ok(out)
+}
+
+/// Simulators capture API calls through the Mac's one system proxy: only one of them can at a time.
+pub fn captures_via_mac_proxy(cfg: &Config, d: &DeviceInfo) -> bool {
+    d.platform == Platform::Ios
+        && d.kind == "simulator"
+        && cfg.network.capture != crate::config::CaptureMode::Off
+        && (cfg.network.ios_system_proxy || crate::network::macproxy::ca_marker(&d.id).is_file())
 }
 
 /// The command line with the device and platform options taken out (each device gets its own).
@@ -97,13 +120,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
     let exe = std::env::current_exe()?;
     let base_args = args_without_device();
     let has_json = base_args.iter().any(|a| a == "--json");
-    // Simulators capture API calls through the Mac's one system proxy: only one of them can at a time.
-    let captures = |d: &DeviceInfo| {
-        d.platform == Platform::Ios
-            && d.kind == "simulator"
-            && cfg.network.capture != crate::config::CaptureMode::Off
-            && (cfg.network.ios_system_proxy || crate::network::macproxy::ca_marker(&d.id).is_file())
-    };
+    let captures = |d: &DeviceInfo| captures_via_mac_proxy(cfg, d);
     let capturing: Vec<&DeviceInfo> = devices.iter().filter(|d| captures(d)).collect();
     let ios_proxy = capturing.len() > 1;
     if !json_out {

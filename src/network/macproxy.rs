@@ -130,6 +130,13 @@ fn alive(pid: u32) -> bool {
     Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
+/// The running graphene process (this one included, for another of its sessions) that has the Mac's proxy
+/// pointed at itself, if any.
+pub fn owner() -> Option<u32> {
+    let snap: Snapshot = serde_json::from_str(&std::fs::read_to_string(restore_file()).ok()?).ok()?;
+    alive(snap.pid).then_some(snap.pid)
+}
+
 /// Settings left behind by a graphene run that did not finish (and whose watchdog did not run): put them back.
 pub fn recover() -> Option<String> {
     let file = restore_file();

@@ -23,6 +23,8 @@ Around a run:
 | `compare.rs` | Compares a run with the previous run of the same test (findings by fingerprint, UI and accessibility ones by title alone; steps, screens, timings, API shapes) → `changes.md/json` |
 | `security.rs` | Scans app logs and API traffic for secrets, card numbers, plain HTTP and secrets in URLs |
 | `matrix.rs` | Runs one command on several devices as child processes and combines their runs; with `run --split`, combines them into one result (flaky flows, one compare for the whole suite) |
+| `mcp.rs` | The MCP server: sessions with ids, and tool calls on their own threads so agents on different devices run in parallel |
+| `claim.rs` | Device claims shared by every graphene process (`~/.graphene/claims/`), so runs from different harnesses never drive the same device |
 | `queue.rs` | The work queue of `run --split`: flows ordered longest first by earlier run times, taken by whichever device is free; a failed flow is queued once more for another device |
 | `analysis.rs` | `analysis.md`: findings grouped by root cause, new vs known, flows to repair, what to re-run (read by the AI after the run) |
 | `map.rs` | The screen map (`graphene/map.json` and `map.md`) built by exploration: screens, elements, routes from launch |

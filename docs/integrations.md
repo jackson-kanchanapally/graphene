@@ -57,7 +57,7 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 | Tool | Purpose |
 |---|---|
 | `graphene_devices` | List devices |
-| `graphene_start` | Start a session (run folder, crash watch, API capture) and launch the app. Returns the first screen |
+| `graphene_start` | Start a session (run folder, crash watch, API capture) and launch the app. Returns the session id and the first screen |
 | `graphene_screen` | Numbered elements and new findings; a screenshot with `screenshot: true` |
 | `graphene_act` | tap / long_press / type / scroll / scroll_to / swipe / back / home / enter / wait / launch / stop / open_link, plus `network` (`offline`, `3g`, `fail:/path:503`, `online`) and `device` (`dark`, `large-text`, `landscape`, `default`…) |
 | `graphene_assert` | Visible or not visible, or an API call made with a given status |
@@ -71,6 +71,15 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 | `graphene_report` | PDF for an existing run |
 | `graphene_verify` | After a fix: replay the flow that found an issue and mark it verified or still present |
 | `graphene_publish` | Send a run's findings to GitHub or Jira issues, or its summary to Slack |
+
+### Several agents at once
+
+graphene works the same whether parallel agents share one MCP server (subagents in Claude Code) or each have their own (Antigravity agents, Cursor, Codex, several windows, the CLI next to them):
+
+- Every run claims its device in `~/.graphene/claims/`. A run with no device named takes a device nobody is using; naming a device that is in use is refused with the run that has it, never taken over. A claim whose process has ended (a crash, a closed harness) no longer counts.
+- A busy proxy port moves to the next free one. iOS simulators share the Mac's proxy, so only one run at a time captures their API calls; the others say so when they start.
+- `graphene_devices` / `graphene devices` show which run is using each device (`in_use_by`).
+- In one server, `graphene_start` returns a session id (`s1`, `s2`…) and the session tools (`graphene_screen`, `graphene_act`, `graphene_assert`, `graphene_report_issue`, `graphene_network`, `graphene_test_scenario`, `graphene_run_flow`, `graphene_explore`, `graphene_finish`) take it as `session`. It can be left out while only one session is active. Calls to different sessions run at the same time.
 
 Prompts: `test_feature` (argument `scenario`, optional `pdf`) and `explore_app` (optional `focus`). In Claude Code they show up as `/mcp__graphene__test_feature`.
 

@@ -25,6 +25,8 @@ Every testing verb ends with `graphene_finish {feature}`. Add `pdf: true` only w
 
 Screenshots are saved only for failed steps and issues, which keeps runs fast. When the user asks for screenshots ("with screenshots", "screenshot each screen"), pass `screenshots: "every_step"` to `graphene_start`, or add a `screenshot` step where they want one.
 
+Several tests at once (subagents or separate agents, one per device): each calls `graphene_start` with its own `device` (or none, and graphene takes a free one) and passes the `session` id it returns to every later call, `graphene_finish` included. A device another run is using, from any harness, is refused, never taken over; `graphene_devices` shows which are free. To run flows that already exist, `graphene_run_suite` is faster than subagents: it splits them between the devices with no AI at all.
+
 ## test
 
 Testing is fastest when you work **before** the run (plan) and **after** it (analyse), and graphene runs on its own in between. Every tool call you make during a run is model time that graphene would spend in milliseconds.

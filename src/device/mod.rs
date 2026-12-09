@@ -311,41 +311,80 @@ fn list(ios_physical: bool) -> Vec<DeviceInfo> {
     v
 }
 
-/// Pick and connect to a device.
-pub fn connect(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<Box<dyn Device>> {
+/// The devices that fit, best first, and whether one was named (a named device is never swapped for another).
+fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<(Vec<DeviceInfo>, bool)> {
     let platform = platform.or(cfg.platform);
-    let wanted = device.map(str::to_string).or_else(|| cfg.device.clone());
-    let matches = |devices: &[DeviceInfo]| {
-        devices
+    let wanted = device.map(str::to_string);
+    let is = |d: &DeviceInfo, w: &str| d.id == w || d.name.eq_ignore_ascii_case(w);
+    let matches = |devices: &[DeviceInfo]| -> Vec<DeviceInfo> {
+        let mut v: Vec<DeviceInfo> = devices
             .iter()
             .filter(|d| platform.is_none_or(|p| d.platform == p))
-            .filter(|d| wanted.as_ref().is_none_or(|w| &d.id == w || d.name.eq_ignore_ascii_case(w)))
-            .find(|d| {
+            .filter(|d| wanted.as_ref().is_none_or(|w| is(d, w)))
+            .filter(|d| {
                 // Without an explicit platform, prefer one the app is configured for.
                 platform.is_some() || cfg.app_id(d.platform).is_some() || cfg.app.android.is_none() && cfg.app.ios.is_none()
             })
             .cloned()
+            .collect();
+        // The configured `device` comes first; the others stay as fallbacks for when it is in use.
+        if let Some(w) = cfg.device.as_deref().filter(|_| wanted.is_none()) {
+            v.sort_by_key(|d| !is(d, w));
+        }
+        v
     };
     // Physical iPhones are only looked up (slow) when no emulator or simulator matches.
     let mut devices = list(false);
-    let mut pick = matches(&devices);
-    if pick.is_none() && platform != Some(Platform::Android) {
+    let mut picks = matches(&devices);
+    if picks.is_empty() && platform != Some(Platform::Android) {
         devices = list(true);
-        pick = matches(&devices);
+        picks = matches(&devices);
     }
     if devices.is_empty() {
         bail!(
             "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). Run `graphene doctor` for details."
         );
     }
-    let Some(info) = pick else {
+    if picks.is_empty() {
         let list: Vec<String> = devices.iter().map(|d| format!("{} ({}, {})", d.id, d.platform, d.name)).collect();
         bail!("no matching device for platform={platform:?} device={wanted:?}. Available: {}", list.join(", "));
-    };
+    }
+    Ok((picks, device.is_some()))
+}
+
+fn open(info: DeviceInfo) -> Result<Box<dyn Device>> {
     Ok(match info.platform {
         Platform::Android => Box::new(android::Android::new(info)?),
         Platform::Ios => Box::new(ios::Ios::new(info)?),
     })
+}
+
+/// Pick and connect to a device, without claiming it (for looking at a device, not testing on it).
+pub fn connect(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<Box<dyn Device>> {
+    let (picks, _) = candidates(cfg, platform, device)?;
+    open(picks.into_iter().next().expect("candidates are never empty"))
+}
+
+/// Pick a device no other graphene process is testing on, claim it for `run` and connect to it. A named device
+/// that is in use is an error (never another device instead); otherwise the first free one is taken.
+pub fn connect_claimed(
+    cfg: &Config,
+    platform: Option<Platform>,
+    device: Option<&str>,
+    run: &str,
+) -> Result<(Box<dyn Device>, crate::claim::Claim)> {
+    let (picks, named) = candidates(cfg, platform, device)?;
+    let mut busy = vec![];
+    for info in picks.into_iter().take(if named { 1 } else { usize::MAX }) {
+        match crate::claim::take(&info.id, &info.name, run) {
+            Ok(claim) => return Ok((open(info)?, claim)),
+            Err(e) => busy.push(e.to_string()),
+        }
+    }
+    if named {
+        bail!("{}. Name another device, or wait for that run to finish.", busy.join("; "));
+    }
+    bail!("every device that fits is in use by another graphene run: {}. Boot another simulator or emulator, or wait.", busy.join("; "))
 }
 
 /// Copy a folder tree (files, folders, symlinks). `to` must not exist yet.

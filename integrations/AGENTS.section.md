@@ -8,6 +8,7 @@ Use **graphene** to test the Android/iOS app on a connected device, emulator or 
 - Fastest: write flows from `graphene/map.md` and the app's code (shared sign-in steps in `graphene/setup/<name>.yaml`, named with `setup: <name>`), run them all in one command, then read the run's `analysis.md`
 - PDF for a feature: add `--pdf --feature "<feature>"`, or `graphene report <run-dir> --feature "<feature>"`
 - Current screen: `graphene inspect`
+- Several agents at once (any harness, or the CLI): each run takes a device no other graphene run is using; over MCP, pass the `session` id from `graphene_start` to every call. `graphene devices` shows which devices are free
 - Other device settings: `--variants dark,large-text`; several devices: `-d "<device>,<device>"`
 - After fixing an issue: rebuild and install the app, then `graphene verify GF-xxx --json` (verified, still present or not reached)
 - What changed since the previous run: `graphene compare --json`

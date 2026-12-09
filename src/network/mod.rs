@@ -403,6 +403,20 @@ impl Condition {
     }
 }
 
+/// Start the proxy on `proxy_port`, or the next free port when another graphene run (or anything else) has it.
+#[cfg(feature = "proxy")]
+fn start_proxy(cfg: &NetworkConfig, store: Arc<Mutex<Vec<Exchange>>>) -> Result<(proxy::ProxyHandle, u16)> {
+    let mut last = None;
+    for port in cfg.proxy_port..cfg.proxy_port.saturating_add(40) {
+        match proxy::start(port, cfg.mitm, cfg.passthrough_hosts.clone(), store.clone()) {
+            Ok(h) => return Ok((h, port)),
+            Err(e) if format!("{e:#}").contains("is busy") => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no free proxy port")))
+}
+
 /// Live capture attached to a session.
 pub struct NetworkCapture {
     source: Source,
@@ -444,11 +458,24 @@ impl NetworkCapture {
             CaptureMode::Proxy => {
                 #[cfg(feature = "proxy")]
                 {
-                    let handle = proxy::start(cfg.proxy_port, cfg.mitm, cfg.passthrough_hosts.clone(), nc.store.clone())?;
                     let sim = device.info().kind == "simulator";
+                    // Simulators share the Mac's one system proxy: while another graphene process has it, this
+                    // session runs without API capture rather than taking it over.
+                    if platform == Platform::Ios && sim {
+                        if let Some(pid) = macproxy::owner() {
+                            nc.notes.push(format!(
+                                "API capture is off for this run: another graphene session (process {pid}) is capturing simulator traffic through the Mac's proxy, which all simulators share."
+                            ));
+                            return Ok(nc);
+                        }
+                    }
+                    let (handle, port) = start_proxy(cfg, nc.store.clone())?;
+                    if port != cfg.proxy_port {
+                        nc.notes.push(format!("Proxy port {} is in use (another graphene run?): capturing on port {port}.", cfg.proxy_port));
+                    }
                     if platform == Platform::Ios && !sim {
-                        nc.notes.push("Proxy running but a physical iPhone's traffic is not routed through it: set the iPhone's Wi-Fi proxy to this Mac (port {}) and trust the CA (`graphene ca`).".replace("{}", &cfg.proxy_port.to_string()));
-                    } else if let Err(e) = device.set_proxy(Some(cfg.proxy_port)) {
+                        nc.notes.push("Proxy running but a physical iPhone's traffic is not routed through it: set the iPhone's Wi-Fi proxy to this Mac (port {}) and trust the CA (`graphene ca`).".replace("{}", &port.to_string()));
+                    } else if let Err(e) = device.set_proxy(Some(port)) {
                         nc.notes.push(format!("Could not set device proxy: {e:#}"));
                     } else if platform == Platform::Ios {
                         // The Mac's own traffic now goes through graphene too: leave it alone.
@@ -526,6 +553,19 @@ mod tests {
 
     fn ex(status: u16, path: &str) -> Exchange {
         Exchange { method: "POST".into(), url: format!("https://api.x.com{path}"), status, duration_ms: 120, ..Default::default() }
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn the_proxy_moves_to_the_next_port_when_its_port_is_taken() {
+        // Another run's proxy on the configured port.
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let cfg = NetworkConfig { proxy_port: port, ..Default::default() };
+        let (mut h, got) = start_proxy(&cfg, Default::default()).unwrap();
+        assert_ne!(got, port);
+        assert!(got > port && u32::from(got) < u32::from(port) + 40);
+        h.stop();
     }
 
     #[test]

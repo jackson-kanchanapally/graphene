@@ -262,11 +262,16 @@ pub struct Session {
     screen: Option<(i32, i32)>,
     finished: bool,
     pub quiet: bool,
+    /// This process's hold on the device (see claim.rs), let go when the session is dropped.
+    _claim: crate::claim::Claim,
 }
 
 impl Session {
     pub fn start(cfg: Config, opts: StartOptions) -> Result<Session> {
-        let mut device = device::connect(&cfg, opts.platform, opts.device.as_deref())?;
+        let run_label = if opts.name.trim().is_empty() { opts.feature.clone().unwrap_or_else(|| "run".into()) } else { opts.name.clone() };
+        // Claimed for as long as the session lives, so no other graphene process (another harness, the CLI) drives
+        // this device at the same time.
+        let (mut device, claim) = device::connect_claimed(&cfg, opts.platform, opts.device.as_deref(), &run_label)?;
         let platform = device.platform();
         let app = opts.app.clone().or_else(|| cfg.app_id(platform)).with_context(|| {
             format!(
@@ -384,6 +389,7 @@ impl Session {
             screen: None,
             finished: false,
             quiet: false,
+            _claim: claim,
         })
     }
 
@@ -803,7 +809,17 @@ impl Session {
                 if !self.secrets.contains(keys) {
                     self.secrets.push(keys.clone());
                 }
-                let pos = self.keypad_keys(keys)?;
+                // A PIN pad often opens a moment after the tap before it (a sheet sliding up, a call to the
+                // server): wait for its keys as for any element, instead of failing on the screen before it.
+                let deadline = Instant::now() + Duration::from_millis(el_timeout);
+                let pos = loop {
+                    let pos = self.keypad_keys(keys)?;
+                    if keys.chars().all(|c| pos.contains_key(&c)) || Instant::now() >= deadline {
+                        break pos;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                    self.invalidate();
+                };
                 let n = keys.chars().count();
                 for (i, c) in keys.chars().enumerate() {
                     // Never name the key itself: it is usually part of a PIN.

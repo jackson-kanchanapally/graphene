@@ -5,12 +5,19 @@
 //! The harness's own model acts as the tester: it reads the screen, drives
 //! actions, judges what it sees and reports issues, while graphene handles
 //! evidence, crash/API/UI detection, triage, findings files and PDFs.
+//!
+//! Several agents (subagents of one harness share its server) can test at once, each on its own device: every
+//! `graphene_start` opens a session with an id, the other tools take that id, and each call runs on its own thread,
+//! so one session's calls never wait for another's. Devices, proxy ports and the Mac's proxy are shared out through
+//! claims every graphene process respects, so it works the same when each agent has a server of its own.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::config::Config;
 use crate::device::{self, Key, Platform};
@@ -27,15 +34,61 @@ Elements are referenced by the numbers shown in the latest screen listing. \
 graphene_finish says what changed since the last run of the same test (new and fixed issues, steps that broke, screens and API responses that changed, slower launches and calls): lead with regressions when you report. \
 Beyond the UI it checks for PINs, passwords, tokens and card numbers in the app's logs and URLs, plain-HTTP calls, unprotected PIN screens (Android) and memory growth. \
 graphene_act also takes `network` (offline, slow, 2g, online, fail:/path:503) and `device` (dark, large-text, landscape, default) to test bad networks and device settings; both are restored when the session ends. \
+Several agents can test at once on different devices: each calls graphene_start (with its own `device`, or graphene picks a free one) and passes the `session` it returns to every later call. \
 After a fix, graphene_verify replays the steps behind a finding and marks it verified or still present. graphene_publish files issues on GitHub or Jira or posts to Slack: only when the user asks.";
 
 pub struct Server {
     cfg: Config,
+    /// Active sessions, at most one per device.
+    slots: Mutex<Vec<Arc<Slot>>>,
+    next_id: AtomicUsize,
+}
+
+/// One session. Its device is claimed (claim.rs) like any graphene run's, so sessions of this server, of other
+/// servers (other harnesses, other agents) and CLI runs all keep to their own devices.
+struct Slot {
+    id: String,
+    /// Device id and name (empty while it starts).
+    device: Mutex<(String, String)>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// None once finished (or while starting failed).
     session: Option<Session>,
     seen_findings: usize,
 }
 
+/// A poisoned lock (a call that panicked) still holds usable data: keep serving the other calls.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const FINISHED: &str = "this session was finished: call graphene_start for a new one";
+
+/// Tools that act on a session (and take `session`).
+const SESSION_TOOLS: [&str; 9] = [
+    "graphene_screen",
+    "graphene_act",
+    "graphene_assert",
+    "graphene_report_issue",
+    "graphene_network",
+    "graphene_test_scenario",
+    "graphene_run_flow",
+    "graphene_explore",
+    "graphene_finish",
+];
+
+fn session_prop() -> Value {
+    json!({"type": "string", "description": "The session id graphene_start returned. Needed only while several sessions are active (several agents testing on different devices)."})
+}
+
 fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
+    let mut props = props;
+    if SESSION_TOOLS.contains(&name) {
+        props["session"] = session_prop();
+    }
     json!({
         "name": name,
         "description": description,
@@ -45,15 +98,20 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 
 fn tools() -> Value {
     json!([
-        tool("graphene_devices", "List connected Android devices/emulators and booted iOS simulators/devices.", json!({}), &[]),
+        tool(
+            "graphene_devices",
+            "List connected Android devices/emulators and booted iOS simulators/devices. A device a graphene run is testing on (from any harness or terminal) has `in_use_by`.",
+            json!({}),
+            &[]
+        ),
         tool(
             "graphene_start",
-            "Start a test session (run folder, evidence, crash watch, API capture) and launch the app. Returns the first screen.",
+            "Start a test session (run folder, evidence, crash watch, API capture) and launch the app. Returns the session id and the first screen. Agents testing in parallel each start their own session on their own device and pass its id as `session` to every later call.",
             json!({
                 "name": {"type": "string", "description": "Run name, e.g. 'Checkout regression'"},
                 "feature": {"type": "string", "description": "Feature under test (used for findings and the PDF)"},
                 "platform": {"type": "string", "enum": ["android", "ios"]},
-                "device": {"type": "string", "description": "Device serial/UDID or name"},
+                "device": {"type": "string", "description": "Device serial/UDID or name. Left out while other sessions are active, a free booted device is picked. A device another session is using is refused."},
                 "app": {"type": "string", "description": "Package name / bundle id (default from graphene.yaml)"},
                 "launch": {"type": "boolean", "description": "Launch the app (default true)"},
                 "screenshots": {"type": "string", "enum": ["on_issue", "every_step", "off"], "description": "Which steps get a screenshot in the run folder and reports. Default on_issue (failed steps and steps with findings). Use every_step only when the user asks for screenshots of the flow."},
@@ -244,44 +302,125 @@ fn prompt_text(name: &str, args: &Value) -> Option<String> {
 
 impl Server {
     pub fn new(cfg: Config) -> Server {
-        Server { cfg, session: None, seen_findings: 0 }
+        Server { cfg, slots: Mutex::new(vec![]), next_id: AtomicUsize::new(0) }
     }
 
-    fn session(&mut self) -> Result<&mut Session> {
-        if self.session.is_none() {
-            self.start(&json!({"name": "mcp session"}))?;
-        }
-        Ok(self.session.as_mut().unwrap())
+    fn active(slots: &[Arc<Slot>]) -> String {
+        slots
+            .iter()
+            .map(|s| {
+                let d = lock(&s.device);
+                if d.1.is_empty() { format!("{} (starting)", s.id) } else { format!("{} on {}", s.id, d.1) }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
-    fn start(&mut self, args: &Value) -> Result<String> {
-        if let Some(mut old) = self.session.take() {
-            let _ = old.finish();
+    /// The session a call is for: the one named by `session`, else the only active one. With none active, a call
+    /// that needs one starts one (as before sessions had ids).
+    fn slot(&self, args: &Value, start_if_none: bool) -> Result<Arc<Slot>> {
+        {
+            let slots = lock(&self.slots);
+            if let Some(id) = args.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                return slots.iter().find(|s| s.id == id).cloned().with_context(|| {
+                    format!(
+                        "session {id} is not active: it was finished (or never started). {}",
+                        if slots.is_empty() {
+                            "No session is active: call graphene_start.".to_string()
+                        } else {
+                            format!("Active: {}.", Self::active(&slots))
+                        }
+                    )
+                });
+            }
+            match slots.len() {
+                1 => return Ok(slots[0].clone()),
+                0 if start_if_none => {}
+                0 => bail!("no active session"),
+                _ => bail!(
+                    "{} sessions are active ({}): pass `session` to say which one this call is for",
+                    slots.len(),
+                    Self::active(&slots)
+                ),
+            }
         }
+        Ok(self.start(&json!({"name": "mcp session"}))?.0)
+    }
+
+    /// Start a session on a device no other session is using. Returns it and the message for the agent.
+    fn start(&self, args: &Value) -> Result<(Arc<Slot>, String)> {
         let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let platform = s("platform").map(|p| p.parse::<Platform>()).transpose()?;
         let mut cfg = self.cfg.clone();
         if let Some(m) = args.get("screenshots").filter(|v| !v.is_null()) {
             cfg.evidence.screenshots = serde_json::from_value(m.clone()).context("screenshots must be every_step, on_issue or off")?;
         }
-        let mut sess = Session::start(
+        let wanted = s("device");
+        let slot = {
+            let mut slots = lock(&self.slots);
+            // A device this server's own session has: say which session, so the agent can finish it.
+            if let Some(w) = wanted.as_deref().map(str::to_lowercase) {
+                let held = slots.iter().find(|x| {
+                    let d = lock(&x.device);
+                    !d.0.is_empty() && (d.0.to_lowercase() == w || d.1.to_lowercase() == w || d.1.to_lowercase().contains(&w))
+                });
+                if let Some(x) = held {
+                    bail!(
+                        "{} is in use by session {}. Finish it first (graphene_finish with session \"{}\") or start on another device.",
+                        lock(&x.device).1,
+                        x.id,
+                        x.id
+                    );
+                }
+            }
+            let slot = Arc::new(Slot {
+                id: format!("s{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1),
+                device: Mutex::new(Default::default()),
+                state: Mutex::new(State::default()),
+            });
+            slots.push(slot.clone());
+            slot
+        };
+        let mut st = lock(&slot.state);
+        // Without a device, the first one no graphene run has claimed is taken (claims are atomic, so two sessions
+        // starting together get different devices). Proxy ports and the Mac's proxy are shared out the same way.
+        let started = Session::start(
             cfg,
             StartOptions {
                 name: s("name").unwrap_or_else(|| "mcp session".into()),
                 feature: s("feature"),
                 platform,
-                device: s("device"),
+                device: wanted,
                 app: s("app"),
                 mode: "agent (mcp)".into(),
                 install: false,
                 no_network: false,
             },
-        )?;
+        );
+        let mut sess = match started {
+            Ok(x) => x,
+            Err(e) => {
+                drop(st);
+                lock(&self.slots).retain(|x| !Arc::ptr_eq(x, &slot));
+                return Err(e);
+            }
+        };
+        *lock(&slot.device) = (sess.meta.device_id.clone(), sess.meta.device.clone());
         sess.quiet = true;
-        self.seen_findings = 0;
+        let others = {
+            let slots = lock(&self.slots);
+            let o: Vec<Arc<Slot>> = slots.iter().filter(|x| !Arc::ptr_eq(x, &slot)).cloned().collect();
+            Self::active(&o)
+        };
         let mut msg = format!(
-            "Session started: {}\nDevice: {} ({}, {})\nApp: {}\nAPI capture: {}\n",
+            "Session started: {}\nSession id: {}{}\nDevice: {} ({}, {})\nApp: {}\nAPI capture: {}\n",
             sess.dir.display(),
+            slot.id,
+            if others.is_empty() {
+                String::new()
+            } else {
+                format!(" (other sessions are active: {others}. Pass session: \"{}\" to every call of this test.)", slot.id)
+            },
             sess.meta.device,
             sess.meta.os_version,
             sess.meta.platform,
@@ -297,14 +436,17 @@ impl Server {
                 msg.push_str(&format!("Launch failed: {e}\n"));
             }
         }
-        self.session = Some(sess);
-        Ok(msg)
+        st.session = Some(sess);
+        st.seen_findings = 0;
+        drop(st);
+        Ok((slot, msg))
     }
 
-    fn new_findings_text(&mut self) -> String {
-        let Some(s) = &self.session else { return String::new() };
-        let items = &s.findings.items[self.seen_findings.min(s.findings.items.len())..];
-        self.seen_findings = s.findings.items.len();
+    fn new_findings_text(st: &mut State) -> String {
+        let State { session, seen_findings } = st;
+        let Some(s) = session else { return String::new() };
+        let items = &s.findings.items[(*seen_findings).min(s.findings.items.len())..];
+        *seen_findings = s.findings.items.len();
         if items.is_empty() {
             return String::new();
         }
@@ -315,8 +457,8 @@ impl Server {
         t
     }
 
-    fn screen_content(&mut self, with_shot: bool) -> Result<Vec<Value>> {
-        let s = self.session()?;
+    fn screen_content(st: &mut State, with_shot: bool) -> Result<Vec<Value>> {
+        let s = st.session.as_mut().context(FINISHED)?;
         let text = s.describe_screen()?;
         let mut content = vec![json!({"type": "text", "text": text})];
         if with_shot {
@@ -328,7 +470,7 @@ impl Server {
                 }
             }
         }
-        let nf = self.new_findings_text();
+        let nf = Self::new_findings_text(st);
         if !nf.is_empty() {
             content.push(json!({"type": "text", "text": nf}));
         }
@@ -356,25 +498,146 @@ impl Server {
         t
     }
 
-    fn call(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
+    fn call(&self, name: &str, args: &Value) -> Result<Vec<Value>> {
         let text = |t: String| Ok(vec![json!({"type": "text", "text": t})]);
         let s_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+        if SESSION_TOOLS.contains(&name) {
+            let slot = self.slot(args, name != "graphene_finish")?;
+            let mut st = lock(&slot.state);
+            return self.session_call(&slot, &mut st, name, args);
+        }
         match name {
             "graphene_devices" => {
                 let d = device::list_devices();
+                let slots = lock(&self.slots);
                 text(if d.is_empty() {
                     "No devices found. Start an emulator or boot a simulator.".into()
+                } else if slots.is_empty() {
+                    serde_json::to_string_pretty(&crate::claim::with_holders(&d))?
                 } else {
-                    serde_json::to_string_pretty(&d)?
+                    format!(
+                        "{}\nSessions of this server: {}",
+                        serde_json::to_string_pretty(&crate::claim::with_holders(&d))?,
+                        Self::active(&slots)
+                    )
                 })
             }
             "graphene_start" => {
-                let msg = self.start(args)?;
+                let (slot, msg) = self.start(args)?;
                 let mut c = vec![json!({"type": "text", "text": msg})];
-                c.extend(self.screen_content(false)?);
+                c.extend(Self::screen_content(&mut lock(&slot.state), false)?);
                 Ok(c)
             }
-            "graphene_screen" => self.screen_content(args.get("screenshot").and_then(Value::as_bool).unwrap_or(false)),
+            "graphene_report" => {
+                let feature = args.get("feature").and_then(Value::as_str);
+                let dir = match s_arg("run_dir") {
+                    Some(d) => PathBuf::from(d),
+                    None => crate::report::latest_run(&self.cfg, feature)?,
+                };
+                let data = crate::session::RunData::load(&dir)?;
+                let out = s_arg("out").map(PathBuf::from);
+                let sections = args
+                    .get("sections")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+                let cfg = crate::report::with_doc(
+                    &self.cfg,
+                    &crate::report::DocOptions {
+                        markdown: args.get("doc").and_then(Value::as_str),
+                        title: args.get("title").and_then(Value::as_str),
+                        sections,
+                    },
+                );
+                let p = crate::report::build(&cfg, crate::report::ReportInput { data: &data, run_dir: &dir, feature }, out.as_deref())?;
+                text(format!("PDF written: {}", p.display()))
+            }
+            "graphene_run_suite" => {
+                if !lock(&self.slots).is_empty() {
+                    bail!("a session is active: call graphene_finish first, then graphene_run_suite");
+                }
+                let path = s_arg("path").unwrap_or_else(|| self.cfg.flows.dir.clone());
+                let mut cmd = std::process::Command::new(std::env::current_exe()?);
+                cmd.current_dir(&self.cfg.root).args(["run", &path, "--split", "--json"]);
+                for (flag, key) in [("-d", "devices"), ("-p", "platform"), ("--feature", "feature")] {
+                    if let Some(v) = s_arg(key) {
+                        cmd.args([flag, &v]);
+                    }
+                }
+                if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
+                    cmd.arg("--pdf");
+                }
+                let out = cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output()?;
+                let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    bail!("the suite did not finish: {}", crate::util::short(err.trim().lines().last().unwrap_or("no output"), 400));
+                };
+                let g = |k: &str| v.get(k).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).unwrap_or_default();
+                let mut msg = format!("Suite {}: {}\nRun folder: {}\n", path, g("status").to_uppercase(), g("run_dir"));
+                if let Some(devs) = v.get("devices").and_then(Value::as_array) {
+                    for d in devs {
+                        msg.push_str(&format!(
+                            "  {} ({}): {}, {} findings\n",
+                            d["device"].as_str().unwrap_or(""),
+                            d["platform"].as_str().unwrap_or(""),
+                            d["status"].as_str().unwrap_or(""),
+                            d["findings"]
+                        ));
+                    }
+                } else if let Some(fs) = v.get("findings").and_then(Value::as_array) {
+                    msg.push_str(&format!("{} findings\n", fs.len()));
+                }
+                if let Some(st) = v.get("stuck").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    msg.push_str(&format!(
+                        "{} flow step(s) could not find their element (listed in analysis.md with what was on screen)\n",
+                        st.len()
+                    ));
+                }
+                if let Some(p) = v.get("pdf").and_then(Value::as_str) {
+                    msg.push_str(&format!("PDF: {p}\n"));
+                }
+                msg.push_str(&format!(
+                    "\nRead {} to analyse the run: root causes, new vs known issues, flows to repair, what to re-run.",
+                    g("analysis_file")
+                ));
+                text(msg)
+            }
+            "graphene_verify" => {
+                if !lock(&self.slots).is_empty() {
+                    bail!("a session is active: call graphene_finish first, then graphene_verify");
+                }
+                let id = s_arg("finding").context("finding is required")?;
+                let dir = match s_arg("run_dir") {
+                    Some(d) => PathBuf::from(d),
+                    None => crate::report::latest_run(&self.cfg, None)?,
+                };
+                let o = crate::verify::verify(&self.cfg, &dir, &id, StartOptions { device: s_arg("device"), ..Default::default() })?;
+                text(format!("{}\nStatus: {}\nVerification run: {}", o.message, o.status, o.run_dir.display()))
+            }
+            "graphene_publish" => {
+                let targets: Vec<String> = args
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                if targets.is_empty() {
+                    bail!("targets is required (github, jira, slack)");
+                }
+                let dir = match s_arg("run_dir") {
+                    Some(d) => PathBuf::from(d),
+                    None => crate::report::latest_run(&self.cfg, None)?,
+                };
+                let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                text(crate::publish::publish(&self.cfg, &targets, &dir, s_arg("min_severity").as_deref(), dry)?)
+            }
+            o => bail!("unknown tool {o}"),
+        }
+    }
+
+    fn session_call(&self, slot: &Arc<Slot>, st: &mut State, name: &str, args: &Value) -> Result<Vec<Value>> {
+        let text = |t: String| Ok(vec![json!({"type": "text", "text": t})]);
+        let s_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+        match name {
+            "graphene_screen" => Self::screen_content(st, args.get("screenshot").and_then(Value::as_bool).unwrap_or(false)),
             "graphene_act" => {
                 let act = s_arg("action").context("action is required")?;
                 let raw = s_arg("text").unwrap_or_default();
@@ -428,7 +691,7 @@ impl Server {
                     "device" => Action::Device(crate::flow::preset(&txt)?),
                     o => bail!("unknown action {o}"),
                 };
-                let s = self.session()?;
+                let s = st.session.as_mut().context(FINISHED)?;
                 let label = match (&sel_label(s, args), &action) {
                     (Some(l), Action::Tap(_)) => Some(format!("Tap \"{l}\"")),
                     (Some(l), Action::LongPress(_)) => Some(format!("Long-press \"{l}\"")),
@@ -452,7 +715,7 @@ impl Server {
                 let mut c = vec![
                     json!({"type": "text", "text": format!("Step {}: {} → {}{}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default(), healed.map(|h| format!("\n{h}. Continue the flow with graphene_run_flow and from_step set to the next step.")).unwrap_or_default())}),
                 ];
-                c.extend(self.screen_content(shot)?);
+                c.extend(Self::screen_content(st, shot)?);
                 Ok(c)
             }
             "graphene_assert" => {
@@ -472,9 +735,9 @@ impl Server {
                         Action::AssertNotVisible { target, timeout: timeout.or(Some(3000)) }
                     }
                 };
-                let s = self.session()?;
+                let s = st.session.as_mut().context(FINISHED)?;
                 let out = s.perform(&action);
-                let nf = self.new_findings_text();
+                let nf = Self::new_findings_text(st);
                 text(format!(
                     "{} → {}{}{}",
                     out.action,
@@ -484,7 +747,7 @@ impl Server {
                 ))
             }
             "graphene_report_issue" => {
-                let s = self.session()?;
+                let s = st.session.as_mut().context(FINISHED)?;
                 let id = s.report_issue(
                     &s_arg("title").unwrap_or_default(),
                     &s_arg("description").unwrap_or_default(),
@@ -501,7 +764,7 @@ impl Server {
                         String::new()
                     }
                 });
-                self.seen_findings = self.session()?.findings.items.len();
+                st.seen_findings = st.session.as_ref().map_or(0, |s| s.findings.items.len());
                 text(match id {
                     Some(id) => format!("Recorded {id}. {}", detail.unwrap_or_default()),
                     None => "Already recorded (duplicate).".into(),
@@ -510,7 +773,7 @@ impl Server {
             "graphene_network" => {
                 let failed_only = args.get("failed_only").and_then(Value::as_bool).unwrap_or(true);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-                let s = self.session()?;
+                let s = st.session.as_mut().context(FINISHED)?;
                 let all = s.net.all();
                 let mut lines: Vec<String> = all
                     .iter()
@@ -540,14 +803,14 @@ impl Server {
                 let feature = s_arg("feature");
                 let builtin = args.get("use_builtin_ai").and_then(Value::as_bool).unwrap_or(false);
                 let compiled = scenario::compile(&scen);
-                let s = self.session()?;
+                let s = st.session.as_mut().context(FINISHED)?;
                 if compiled.complete() || builtin {
                     let r = runner::run_scenario(s, &name, feature, &scen, false)?;
                     let sum = Self::summary(s);
                     let mut c = vec![
                         json!({"type": "text", "text": format!("Scenario \"{}\" {} ({} mode, {} steps){}\n\n{sum}", r.name, if r.passed { "PASSED" } else { "FAILED" }, r.mode, r.steps, r.failed_step.map(|f| format!("\nFailed at: {f}")).unwrap_or_default())}),
                     ];
-                    c.extend(self.screen_content(!r.passed)?);
+                    c.extend(Self::screen_content(st, !r.passed)?);
                     return Ok(c);
                 }
                 // Run the clear steps before the first one that needs interpretation now: the AI only drives the rest.
@@ -579,11 +842,11 @@ impl Server {
                     )
                 };
                 let mut c = vec![json!({"type": "text", "text": msg})];
-                c.extend(self.screen_content(!r.passed)?);
+                c.extend(Self::screen_content(st, !r.passed)?);
                 Ok(c)
             }
             "graphene_run_flow" => {
-                let s = self.session()?;
+                let s = st.session.as_mut().context(FINISHED)?;
                 let from = args.get("from_step").and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
                 let healed_before = s.heals.len();
                 let stuck_before = s.meta.stuck.len();
@@ -637,7 +900,7 @@ impl Server {
                 text(format!("{}{extra}\n\n{sum}", lines.join("\n")))
             }
             "graphene_explore" => {
-                let s = self.session()?;
+                let s = st.session.as_mut().context(FINISHED)?;
                 let focus: Vec<String> = args
                     .get("focus")
                     .and_then(Value::as_array)
@@ -661,12 +924,15 @@ impl Server {
                 text(format!("Explored {} screens with {} actions ({}).{map}\n\n{sum}", r.screens, r.actions, r.stopped_because))
             }
             "graphene_finish" => {
-                let mut s = self.session.take().context("no active session")?;
+                let mut s = st.session.take().context(FINISHED)?;
                 if args.get("save_flow").and_then(Value::as_bool) == Some(false) {
                     s.record = false;
                     s.cfg.flows.record = false;
                 }
-                let data = s.finish()?;
+                let data = s.finish();
+                // The device is free again once its settings are put back.
+                lock(&self.slots).retain(|x| !Arc::ptr_eq(x, slot));
+                let data = data?;
                 let mut msg = format!(
                     "Finished: {}\nStatus: {}\nFindings: {}\n  {}/findings.md\n",
                     data.meta.dir,
@@ -725,112 +991,11 @@ impl Server {
                 }
                 text(msg)
             }
-            "graphene_report" => {
-                let feature = args.get("feature").and_then(Value::as_str);
-                let dir = match s_arg("run_dir") {
-                    Some(d) => PathBuf::from(d),
-                    None => crate::report::latest_run(&self.cfg, feature)?,
-                };
-                let data = crate::session::RunData::load(&dir)?;
-                let out = s_arg("out").map(PathBuf::from);
-                let sections = args
-                    .get("sections")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
-                let cfg = crate::report::with_doc(
-                    &self.cfg,
-                    &crate::report::DocOptions {
-                        markdown: args.get("doc").and_then(Value::as_str),
-                        title: args.get("title").and_then(Value::as_str),
-                        sections,
-                    },
-                );
-                let p = crate::report::build(&cfg, crate::report::ReportInput { data: &data, run_dir: &dir, feature }, out.as_deref())?;
-                text(format!("PDF written: {}", p.display()))
-            }
-            "graphene_run_suite" => {
-                if self.session.is_some() {
-                    bail!("a session is active: call graphene_finish first, then graphene_run_suite");
-                }
-                let path = s_arg("path").unwrap_or_else(|| self.cfg.flows.dir.clone());
-                let mut cmd = std::process::Command::new(std::env::current_exe()?);
-                cmd.current_dir(&self.cfg.root).args(["run", &path, "--split", "--json"]);
-                for (flag, key) in [("-d", "devices"), ("-p", "platform"), ("--feature", "feature")] {
-                    if let Some(v) = s_arg(key) {
-                        cmd.args([flag, &v]);
-                    }
-                }
-                if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
-                    cmd.arg("--pdf");
-                }
-                let out = cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output()?;
-                let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    bail!("the suite did not finish: {}", crate::util::short(err.trim().lines().last().unwrap_or("no output"), 400));
-                };
-                let g = |k: &str| v.get(k).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).unwrap_or_default();
-                let mut msg = format!("Suite {}: {}\nRun folder: {}\n", path, g("status").to_uppercase(), g("run_dir"));
-                if let Some(devs) = v.get("devices").and_then(Value::as_array) {
-                    for d in devs {
-                        msg.push_str(&format!(
-                            "  {} ({}): {}, {} findings\n",
-                            d["device"].as_str().unwrap_or(""),
-                            d["platform"].as_str().unwrap_or(""),
-                            d["status"].as_str().unwrap_or(""),
-                            d["findings"]
-                        ));
-                    }
-                } else if let Some(fs) = v.get("findings").and_then(Value::as_array) {
-                    msg.push_str(&format!("{} findings\n", fs.len()));
-                }
-                if let Some(st) = v.get("stuck").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-                    msg.push_str(&format!(
-                        "{} flow step(s) could not find their element (listed in analysis.md with what was on screen)\n",
-                        st.len()
-                    ));
-                }
-                if let Some(p) = v.get("pdf").and_then(Value::as_str) {
-                    msg.push_str(&format!("PDF: {p}\n"));
-                }
-                msg.push_str(&format!(
-                    "\nRead {} to analyse the run: root causes, new vs known issues, flows to repair, what to re-run.",
-                    g("analysis_file")
-                ));
-                text(msg)
-            }
-            "graphene_verify" => {
-                if self.session.is_some() {
-                    bail!("a session is active: call graphene_finish first, then graphene_verify");
-                }
-                let id = s_arg("finding").context("finding is required")?;
-                let dir = match s_arg("run_dir") {
-                    Some(d) => PathBuf::from(d),
-                    None => crate::report::latest_run(&self.cfg, None)?,
-                };
-                let o = crate::verify::verify(&self.cfg, &dir, &id, StartOptions { device: s_arg("device"), ..Default::default() })?;
-                text(format!("{}\nStatus: {}\nVerification run: {}", o.message, o.status, o.run_dir.display()))
-            }
-            "graphene_publish" => {
-                let targets: Vec<String> = args
-                    .get("targets")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                    .unwrap_or_default();
-                if targets.is_empty() {
-                    bail!("targets is required (github, jira, slack)");
-                }
-                let dir = match s_arg("run_dir") {
-                    Some(d) => PathBuf::from(d),
-                    None => crate::report::latest_run(&self.cfg, None)?,
-                };
-                let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-                text(crate::publish::publish(&self.cfg, &targets, &dir, s_arg("min_severity").as_deref(), dry)?)
-            }
             o => bail!("unknown tool {o}"),
         }
     }
 
-    fn handle(&mut self, msg: &Value) -> Option<Value> {
+    fn handle(&self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -878,10 +1043,15 @@ fn sel_label(s: &Session, args: &Value) -> Option<String> {
 }
 
 pub fn serve(cfg: Config) -> Result<()> {
-    let mut server = Server::new(cfg);
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
+    let server = Arc::new(Server::new(cfg));
+    let stdout = Arc::new(Mutex::new(std::io::stdout()));
+    let write = |out: &Mutex<std::io::Stdout>, v: &Value| {
+        let mut o = lock(out);
+        let _ = writeln!(o, "{v}");
+        let _ = o.flush();
+    };
+    let mut calls = vec![];
+    for line in std::io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -889,24 +1059,87 @@ pub fn serve(cfg: Config) -> Result<()> {
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}});
-                writeln!(stdout, "{err}")?;
-                stdout.flush()?;
+                write(&stdout, &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}));
                 continue;
             }
         };
+        // Tool calls run on their own threads, so agents driving different sessions do not wait for each other
+        // (calls to one session still run one at a time). Replies go out as each finishes, matched by id.
+        if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+            let (server, stdout) = (server.clone(), stdout.clone());
+            calls.push(std::thread::spawn(move || {
+                if let Some(r) = server.handle(&msg) {
+                    write(&stdout, &r);
+                }
+            }));
+            calls.retain(|h| !h.is_finished());
+            continue;
+        }
         // Batches are allowed by older protocol revisions.
         let replies: Vec<Value> = match &msg {
             Value::Array(items) => items.iter().filter_map(|m| server.handle(m)).collect(),
             m => server.handle(m).into_iter().collect(),
         };
         for r in replies {
-            writeln!(stdout, "{r}")?;
-            stdout.flush()?;
+            write(&stdout, &r);
         }
     }
-    if let Some(mut s) = server.session.take() {
-        let _ = s.finish();
+    for h in calls {
+        let _ = h.join();
+    }
+    let slots = std::mem::take(&mut *lock(&server.slots));
+    for slot in slots {
+        if let Some(mut s) = lock(&slot.state).session.take() {
+            let _ = s.finish();
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_slots(ids: &[(&str, &str)]) -> Server {
+        let server = Server::new(Config::default());
+        for (i, (id, dev)) in ids.iter().enumerate() {
+            lock(&server.slots).push(Arc::new(Slot {
+                id: id.to_string(),
+                device: Mutex::new((format!("udid-{i}"), dev.to_string())),
+                state: Mutex::new(State::default()),
+            }));
+        }
+        server
+    }
+
+    #[test]
+    fn a_call_goes_to_the_session_it_names_or_the_only_one() {
+        let one = with_slots(&[("s1", "iPhone Air")]);
+        assert_eq!(one.slot(&json!({}), false).unwrap().id, "s1");
+
+        let two = with_slots(&[("s1", "iPhone Air"), ("s2", "iPhone 17e")]);
+        assert_eq!(two.slot(&json!({"session": "s2"}), false).unwrap().id, "s2");
+        let e = two.slot(&json!({}), true).err().unwrap().to_string();
+        assert!(e.contains("2 sessions are active (s1 on iPhone Air, s2 on iPhone 17e)"), "{e}");
+        // A finished session is never restarted behind the agent's back.
+        let e = two.slot(&json!({"session": "s3"}), true).err().unwrap().to_string();
+        assert!(e.contains("session s3 is not active") && e.contains("Active: s1 on iPhone Air"), "{e}");
+    }
+
+    #[test]
+    fn session_tools_take_a_session_id() {
+        let tools = tools();
+        for t in tools.as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            assert_eq!(t["inputSchema"]["properties"].get("session").is_some(), SESSION_TOOLS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_call_on_a_finished_session_says_so() {
+        let server = with_slots(&[("s1", "iPhone Air")]);
+        let reply = server.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "graphene_screen", "arguments": {"session": "s1"}}}));
+        let text = reply.unwrap()["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("this session was finished"), "{text}");
+    }
 }

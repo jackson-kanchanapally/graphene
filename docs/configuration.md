@@ -6,7 +6,7 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 |---|---|---|
 | `project` | app name | Shown in reports |
 | `platform` | – | `android` / `ios` default when several devices are connected |
-| `device` | – | Default serial / UDID / name |
+| `device` | – | Default serial / UDID / name. Preferred, not required: when another graphene run is using it, another device is taken (`-d` names one that must be used) |
 | `app.android.package` | – | Android application id |
 | `app.android.activity` | launcher | Activity to start |
 | `app.android.apk` | – | Installed with `--install` |
@@ -23,7 +23,7 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 | `evidence.screenshots` | `on_issue` | `on_issue`: failed steps and steps with findings. `every_step`: a screenshot of every step (slower). `off`: none except `screenshot` steps and findings. `--screenshots every-step` on the command line, or `screenshots` in `graphene_start`, overrides it for one run |
 | `evidence.annotate` | true | Box the element acted on |
 | `network.capture` | `auto` | `auto` / `proxy` / `logcat` / `off` |
-| `network.proxy_port` | 8899 | |
+| `network.proxy_port` | 8899 | The first port tried: when another run has it, the next free one is used |
 | `network.mitm` | true | Decrypt HTTPS in proxy mode |
 | `network.backend_hosts` | `[]` | Only these hosts are triaged (empty = all) |
 | `network.ignore_hosts` | analytics… | Never reported (substring) |
