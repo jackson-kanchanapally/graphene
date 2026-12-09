@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::findings::{Finding, fingerprint};
+use crate::findings::{Finding, issue_key};
 use crate::network::Exchange;
 use crate::session::{RunData, StepStatus};
 
@@ -289,10 +289,10 @@ fn keyed(data: &RunData) -> Vec<(StepKey, &crate::session::StepRecord)> {
 pub fn compare(base: &RunData, base_dir: &Path, cur: &RunData, base_api: &[ApiCall], cur_api: &[ApiCall]) -> Changes {
     let mut c = Changes { baseline_run: base.meta.run_id.clone(), baseline_dir: base_dir.display().to_string(), ..Default::default() };
 
-    let base_fp: BTreeSet<String> = base.findings.iter().map(fingerprint).collect();
-    let cur_fp: BTreeSet<String> = cur.findings.iter().map(fingerprint).collect();
+    let base_fp: BTreeSet<String> = base.findings.iter().map(issue_key).collect();
+    let cur_fp: BTreeSet<String> = cur.findings.iter().map(issue_key).collect();
     for f in &cur.findings {
-        if base_fp.contains(&fingerprint(f)) {
+        if base_fp.contains(&issue_key(f)) {
             c.unchanged_findings += 1;
         } else {
             c.new_findings.push(fref(f));
@@ -302,7 +302,7 @@ pub fn compare(base: &RunData, base_dir: &Path, cur: &RunData, base_api: &[ApiCa
     let ran: BTreeSet<(Option<String>, String)> =
         cur.steps.iter().filter(|s| s.status != StepStatus::Skipped).map(|s| (s.flow.clone(), s.action.clone())).collect();
     for f in &base.findings {
-        if cur_fp.contains(&fingerprint(f)) {
+        if cur_fp.contains(&issue_key(f)) {
             continue;
         }
         let reached = f.step.and_then(|i| base.steps.get(i - 1)).is_none_or(|s| ran.contains(&(s.flow.clone(), s.action.clone())));
@@ -415,6 +415,19 @@ fn compare_api(base: &[ApiCall], cur: &[ApiCall]) -> Vec<ApiChange> {
     out
 }
 
+/// Mark the new findings on steps that passed in the baseline run as regressions.
+pub fn mark_regressions(findings: &mut [Finding], steps: &[crate::session::StepRecord], changes: &Changes) {
+    let broke: BTreeSet<(Option<String>, String)> = changes.now_failing.iter().map(|c| (c.flow.clone(), c.action.clone())).collect();
+    let new: BTreeSet<&str> = changes.new_findings.iter().map(|f| f.id.as_str()).collect();
+    for f in findings.iter_mut() {
+        let step = f.step.and_then(|i| steps.get(i.wrapping_sub(1)));
+        if new.contains(f.id.as_str()) && step.is_some_and(|s| broke.contains(&(s.flow.clone(), s.action.clone()))) {
+            f.regression = true;
+            f.description.push_str(&format!("\n\nRegression: this step passed in the previous run ({}).", changes.baseline_run));
+        }
+    }
+}
+
 pub fn load_api(dir: &Path) -> Vec<ApiCall> {
     std::fs::read_to_string(dir.join("api.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -462,6 +475,21 @@ mod tests {
 
     fn run(id: &str, steps: Vec<StepRecord>, findings: Vec<Finding>) -> RunData {
         RunData { meta: RunMeta { run_id: id.into(), name: "login".into(), ..Default::default() }, steps, findings }
+    }
+
+    #[test]
+    fn a_screen_issue_seen_from_another_flow_is_the_same_issue() {
+        let steps = || vec![step(1, "Tap \"Edit\"", StepStatus::Passed, 500, &[])];
+        let mut ui = finding("GF-001", "Small touch target: \"Edit\"", 1);
+        let mut crash = finding("GF-002", "Checkout failed", 1);
+        crash.category = Category::Functional;
+        let base = run("1", steps(), vec![ui.clone(), crash.clone()]);
+        // The next run reached the same screen from another flow first.
+        ui.flow = Some("Profile".into());
+        crash.flow = Some("Profile".into());
+        let c = compare(&base, Path::new("x"), &run("2", steps(), vec![ui, crash]), &[], &[]);
+        assert_eq!(c.unchanged_findings, 1);
+        assert_eq!(c.new_findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["Checkout failed"]);
     }
 
     #[test]

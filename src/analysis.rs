@@ -102,7 +102,8 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
     }
 
     if data.findings.is_empty() && m.stuck.is_empty() && failed_steps.is_empty() {
-        s.push_str("Nothing to fix: no findings, no failed steps.\n");
+        s.push_str("Nothing to fix: no findings, no failed steps.\n\n");
+        flaky_section(&mut s, data);
         return s;
     }
 
@@ -195,6 +196,8 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
         s.push('\n');
     }
 
+    flaky_section(&mut s, data);
+
     if !m.stuck.is_empty() {
         s.push_str(
             "## Flows to repair\n\nThese steps could not find their element, even by a close match. The run went on without them.\n\n",
@@ -261,6 +264,27 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
         let _ = writeln!(s, "## Re-run what failed\n\n```sh\ngraphene run {}\n```", rerun.join(" "));
     }
     s
+}
+
+/// Flows that failed once and passed when run again: not counted as failures, but worth a look when one keeps
+/// showing up (a race, a slow screen, an animation).
+fn flaky_section(s: &mut String, data: &RunData) {
+    if data.meta.flaky.is_empty() {
+        return;
+    }
+    s.push_str("## Flaky: failed once, passed when run again\n\nNot counted as failures. Each passed on another device, so either it is timing (a race, a slow screen) or it depends on the device (its data, screen size or OS version): check which.\n\n");
+    for f in &data.meta.flaky {
+        let _ = writeln!(
+            s,
+            "- {} (`{}`): failed on {}, passed on {}. First failure: {}",
+            f.flow,
+            f.file,
+            f.failed_on,
+            f.passed_on,
+            util::short(&one_line(&f.error), 200)
+        );
+    }
+    s.push('\n');
 }
 
 /// Text on one line (element labels can span several).
@@ -379,6 +403,24 @@ mod tests {
         // The stuck step is listed once, under repairs, not again as a failed step.
         assert!(!md.contains("## Failed steps"), "{md}");
         assert!(md.contains("graphene run /app/graphene/flows/feed.yaml"));
+    }
+
+    #[test]
+    fn lists_flaky_flows() {
+        let mut meta = RunMeta { name: "Shop".into(), status: "passed".into(), ..Default::default() };
+        meta.flaky.push(crate::session::Flaky {
+            flow: "Checkout".into(),
+            file: "/app/graphene/flows/checkout.yaml".into(),
+            failed_on: "Pixel 8".into(),
+            passed_on: "Pixel 8 #2".into(),
+            error: "Tap \"Pay\": not found within 8000 ms".into(),
+        });
+        let md = render(&RunData { meta, steps: vec![], findings: vec![] }, None);
+        assert!(
+            md.contains("Nothing to fix")
+                && md.contains("- Checkout (`/app/graphene/flows/checkout.yaml`): failed on Pixel 8, passed on Pixel 8 #2"),
+            "{md}"
+        );
     }
 
     #[test]

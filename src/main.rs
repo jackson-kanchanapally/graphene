@@ -19,6 +19,7 @@ mod matrix;
 mod mcp;
 mod network;
 mod publish;
+mod queue;
 mod record;
 mod report;
 mod runner;
@@ -312,6 +313,51 @@ fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Valu
     })
 }
 
+/// Run flows from a split run's queue until it is empty. A flow that fails is put back once for another device.
+fn run_queue(
+    cfg: &Config,
+    s: &mut Session,
+    q: &mut queue::Queue,
+    variants: &[(String, Vec<(device::Setting, String)>)],
+    ai: bool,
+    results: &mut Vec<serde_json::Value>,
+) {
+    let mut current: Option<String> = None;
+    while let Some(item) = q.next() {
+        if current.as_deref() != Some(item.variant.as_str()) {
+            s.restore_device();
+            s.variant = (!item.variant.is_empty()).then(|| item.variant.clone());
+            let settings = variants.iter().find(|(v, _)| *v == item.variant).map(|(_, x)| x.clone()).unwrap_or_default();
+            if let Err(e) = settings.iter().try_for_each(|(k, v)| s.change_setting(*k, v)) {
+                eprintln!("✗ variant {}: {e:#}", item.variant);
+                s.meta.errors.push(format!("variant {}: {e:#}", item.variant));
+                q.done();
+                continue;
+            }
+            current = Some(item.variant.clone());
+        }
+        match runner::run_file(s, &item.file, ai) {
+            Ok(r) => {
+                if let Some(fr) = s.meta.flow_runs.last_mut() {
+                    fr.attempt = item.attempt;
+                }
+                if !r.passed && item.attempt == 1 && cfg.flows.retry {
+                    eprintln!("  ↻ {} failed: it runs once more, on another device if one is free", r.name);
+                    q.retry(&item);
+                }
+                results.push(serde_json::to_value(&r).unwrap_or_default());
+            }
+            Err(e) => {
+                eprintln!("✗ {}: {e:#}", item.file.display());
+                s.meta.errors.push(format!("{}: {e:#}", item.file.display()));
+                results.push(json!({"name": item.file.display().to_string(), "passed": false, "error": format!("{e:#}")}));
+            }
+        }
+        q.done();
+    }
+    s.restore_device();
+}
+
 fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::Path>, as_json: bool, flows: Vec<serde_json::Value>) {
     if as_json {
         let findings: Vec<serde_json::Value> = data
@@ -411,12 +457,18 @@ fn flow_notes(data: &RunData) -> Vec<String> {
 
 fn real_main(cli: Cli) -> Result<i32> {
     let cfg = Config::load(cli.config.as_deref())?;
-    // `run --split`: this process hands a share of the files to one graphene per device (see matrix.rs).
-    if let Cmd::Run { split: true, opts, .. } = &cli.cmd {
-        if std::env::var_os("GRAPHENE_SHARD").is_none() {
+    // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
+    if let Cmd::Run { split: true, opts, paths, variants, .. } = &cli.cmd {
+        if std::env::var_os(queue::ENV).is_none() {
             let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or("all"), opts.platform)?;
             if devices.len() > 1 {
-                return matrix::run(&cfg, devices, opts.json, opts.pdf, true);
+                let files = flow::collect_files(paths);
+                if files.is_empty() {
+                    anyhow::bail!("no flow/scenario files found in {:?}", paths);
+                }
+                let variants: Vec<String> = variants.iter().map(|v| v.trim().to_string()).collect();
+                let items = queue::plan(&cfg.output_root(), &files, &variants);
+                return matrix::run(&cfg, devices, opts.json, opts.pdf, Some(items));
             }
         }
     }
@@ -456,7 +508,7 @@ fn real_main(cli: Cli) -> Result<i32> {
             if matrix::is_multi(opts.device.as_deref()) =>
         {
             let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or_default(), opts.platform)?;
-            matrix::run(&cfg, devices, opts.json, opts.pdf, false)
+            matrix::run(&cfg, devices, opts.json, opts.pdf, None)
         }
         Cmd::Run { paths, ai, variants, opts, .. } => {
             let files = flow::collect_files(&paths);
@@ -466,10 +518,6 @@ fn real_main(cli: Cli) -> Result<i32> {
             // Named after the whole set, so every device's part of a split run has the same name.
             let default_name =
                 files.first().and_then(|f| f.file_stem()).map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "run".into());
-            let files = match std::env::var("GRAPHENE_SHARD").ok().and_then(|v| matrix::parse_shard(&v)) {
-                Some((i, n)) => matrix::shard(&files, i, n),
-                None => files,
-            };
             // Check the variant names before starting.
             let variants: Vec<(String, Vec<(device::Setting, String)>)> = variants
                 .iter()
@@ -481,6 +529,12 @@ fn real_main(cli: Cli) -> Result<i32> {
                 .collect::<Result<_>>()?;
             let mut s = start(&cfg, &opts, &default_name, "flows")?;
             let mut results = vec![];
+            // One device of a split run: flows come from the shared queue instead.
+            if let Some(mut q) = queue::Queue::from_env(&s.meta.device_id) {
+                run_queue(&cfg, &mut s, &mut q, &variants, ai, &mut results);
+                s.variant = None;
+                return finish(&cfg, s, &opts, results);
+            }
             let passes = if variants.is_empty() { vec![(String::new(), vec![])] } else { variants };
             for (variant, settings) in &passes {
                 s.variant = (!variant.is_empty()).then(|| variant.clone());

@@ -193,6 +193,19 @@ pub fn fingerprint(f: &Finding) -> String {
     format!("{}|{}|{}", f.category.as_str(), f.flow.as_deref().unwrap_or(""), t)
 }
 
+/// What makes two findings the same issue. UI and accessibility issues belong to a screen, and the flow they carry
+/// is only whichever one reached that screen first, which changes with the order flows run in (and, in a split
+/// run, with the device each flow lands on). So they match on category and title alone.
+pub fn issue_key(f: &Finding) -> String {
+    if matches!(f.category, Category::Ui | Category::Accessibility) {
+        let mut g = f.clone();
+        g.flow = None;
+        fingerprint(&g)
+    } else {
+        fingerprint(f)
+    }
+}
+
 fn default_source() -> String {
     "graphene".into()
 }

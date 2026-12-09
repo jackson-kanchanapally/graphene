@@ -46,6 +46,7 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 | `flows.record` | true | Save AI-driven and plain-English sessions as replayable flows |
 | `flows.heal` | true | Heal replayed steps whose element changed, and update the flow file |
 | `flows.setup_dir` | `graphene/setup` | Where setup flows named by `setup:` are found (also a `setup/` folder next to the flow) |
+| `flows.retry` | true | In a split run (`run --split`), run a failed flow once more, on another device when one is free; if it passes, report it as flaky instead of failed |
 | `explore.max_actions` | 60 | |
 | `explore.max_depth` | 6 | |
 | `explore.max_minutes` | 10 | |

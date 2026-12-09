@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::flow::{self, Action, Flow};
 use crate::scenario;
-use crate::session::{Session, SetupState, StuckStep};
+use crate::session::{FlowRun, Session, SetupState, StuckStep};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FlowResult {
@@ -254,8 +254,27 @@ pub fn run_file(s: &mut Session, path: &Path, force_ai: bool) -> Result<FlowResu
     run_file_from(s, path, force_ai, 0)
 }
 
-/// Like [`run_file`], starting a YAML flow at step `start` (0-based).
+/// Like [`run_file`], starting a YAML flow at step `start` (0-based). A whole run is recorded with its time in
+/// `flow_runs`.
 pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<FlowResult> {
+    let (t0, first_step) = (std::time::Instant::now(), s.steps.len() + 1);
+    let r = run_file_inner(s, path, force_ai, start)?;
+    if start == 0 {
+        s.meta.flow_runs.push(FlowRun {
+            name: r.name.clone(),
+            file: std::fs::canonicalize(path).unwrap_or(path.to_path_buf()).display().to_string(),
+            variant: s.variant.clone().unwrap_or_default(),
+            attempt: 1,
+            passed: r.passed,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            first_step,
+            last_step: s.steps.len(),
+        });
+    }
+    Ok(r)
+}
+
+fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<FlowResult> {
     let text = std::fs::read_to_string(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let source = std::fs::canonicalize(path).unwrap_or(path.to_path_buf()).display().to_string();

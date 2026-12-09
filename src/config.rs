@@ -320,11 +320,14 @@ pub struct FlowsConfig {
     pub heal: bool,
     /// Where setup flows named by `setup:` are looked up (also a `setup/` folder next to the flow).
     pub setup_dir: String,
+    /// Split runs: run a flow that failed once more, on another device when one is free. A flow that passes then
+    /// is reported as flaky instead of failed.
+    pub retry: bool,
 }
 
 impl Default for FlowsConfig {
     fn default() -> Self {
-        Self { dir: "graphene/flows".into(), record: true, heal: true, setup_dir: "graphene/setup".into() }
+        Self { dir: "graphene/flows".into(), record: true, heal: true, setup_dir: "graphene/setup".into(), retry: true }
     }
 }
 

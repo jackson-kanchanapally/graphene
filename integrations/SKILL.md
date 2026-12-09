@@ -121,7 +121,7 @@ Never ask the user to paste a PIN, password or OTP into the chat, and never writ
 ```sh
 graphene test "tap 'Sign in', enter 'qa@x.com' into Email and verify 'Welcome' is shown" --feature Login --json
 graphene run graphene/flows --json
-graphene run graphene/flows --split --json                          # every booted device in parallel
+graphene run graphene/flows --split --json                          # every booted device in parallel; a failed flow reruns once on another device (flaky if it passes)
 graphene explore --focus "checkout" --feature "Checkout" --json     # also updates graphene/map.md
 graphene pdf --feature "Checkout"                                   # test report from the newest run
 graphene pdf --feature "Checkout" --doc release-notes.md            # a document, e.g. release notes

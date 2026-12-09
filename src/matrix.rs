@@ -11,8 +11,8 @@ use std::process::{Command, Stdio};
 
 use crate::config::Config;
 use crate::device::{self, DeviceInfo, Platform};
-use crate::findings::{FindingStore, fingerprint};
-use crate::session::{RunData, RunMeta, StepStatus};
+use crate::findings::{Category, FindingStore, Severity, fingerprint, issue_key};
+use crate::session::{Flaky, FlowRun, RunData, RunMeta, StepStatus};
 use crate::util;
 
 /// Is this `--device` value a list of devices (or `all`)?
@@ -82,39 +82,18 @@ struct Child {
     summary: Option<Value>,
 }
 
-/// `GRAPHENE_SHARD=i/n`: this process runs part `i` of `n`.
-pub fn parse_shard(v: &str) -> Option<(usize, usize)> {
-    let (i, n) = v.split_once('/')?;
-    let (i, n) = (i.trim().parse().ok()?, n.trim().parse().ok()?);
-    (n > 0 && i < n).then_some((i, n))
-}
-
-/// Part `i` of `n` of the files, the parts about equally long: the longest files are dealt first, each to the part
-/// with the fewest steps so far. Files keep their order within a part.
-pub fn shard(files: &[PathBuf], i: usize, n: usize) -> Vec<PathBuf> {
-    let weight = |p: &PathBuf| -> usize {
-        let text = std::fs::read_to_string(p).unwrap_or_default();
-        let steps = crate::flow::parse_flow(&text, Some(p)).map(|f| f.steps.len()).unwrap_or_else(|_| text.lines().count());
-        steps.max(1)
-    };
-    let mut order: Vec<(usize, usize)> = files.iter().enumerate().map(|(k, p)| (k, weight(p))).collect();
-    order.sort_by_key(|&(k, w)| (std::cmp::Reverse(w), k));
-    let mut load = vec![0usize; n];
-    let mut mine = vec![];
-    for (k, w) in order {
-        let part = (0..n).min_by_key(|&j| (load[j], j)).unwrap_or(0);
-        load[part] += w;
-        if part == i {
-            mine.push(k);
+/// Run the command once per device in parallel and combine the results. Returns the exit code. With a `split`
+/// queue (`run --split`), the devices share out its flows instead of each running all of them.
+pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, split: Option<Vec<crate::queue::Item>>) -> Result<i32> {
+    let queue_dir = match &split {
+        Some(items) => {
+            let d = cfg.output_root().join(format!(".queue-{}-{}", util::run_stamp(), std::process::id()));
+            crate::queue::create(&d, items)?;
+            Some(d)
         }
-    }
-    mine.sort();
-    mine.into_iter().map(|k| files[k].clone()).collect()
-}
-
-/// Run the command once per device in parallel and combine the results. Returns the exit code. With `split`,
-/// each device runs its own share of the files (`run --split`) instead of all of them.
-pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, split: bool) -> Result<i32> {
+        None => None,
+    };
+    let split = queue_dir.is_some();
     let exe = std::env::current_exe()?;
     let base_args = args_without_device();
     let has_json = base_args.iter().any(|a| a == "--json");
@@ -149,8 +128,8 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             args.push("--json".into());
         }
         let mut cmd = Command::new(&exe);
-        if split {
-            cmd.env("GRAPHENE_SHARD", format!("{i}/{}", devices.len()));
+        if let Some(q) = &queue_dir {
+            cmd.env(crate::queue::ENV, q);
         }
         cmd.args(&args)
             .env("GRAPHENE_DEVICE_LABEL", &d.name)
@@ -173,19 +152,25 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
                 }
             }
         });
-        handles.push((d.clone(), child, errs));
+        // Waited for side by side: a device that ends (or crashes) leaves the queue at once, so no other waits for it.
+        let (info, q) = (d.clone(), queue_dir.clone());
+        handles.push(std::thread::spawn(move || {
+            let mut out = String::new();
+            if let Some(mut o) = child.stdout.take() {
+                use std::io::Read;
+                let _ = o.read_to_string(&mut out);
+            }
+            let status = child.wait().ok().and_then(|s| s.code());
+            if let Some(q) = &q {
+                crate::queue::leave(q, &info.id);
+            }
+            let _ = errs.join();
+            Child { info, status, summary: serde_json::from_str::<Value>(&out).ok() }
+        }));
     }
-    let mut children = vec![];
-    for (info, mut child, errs) in handles {
-        let mut out = String::new();
-        if let Some(mut o) = child.stdout.take() {
-            use std::io::Read;
-            let _ = o.read_to_string(&mut out);
-        }
-        let status = child.wait().ok().and_then(|s| s.code());
-        let _ = errs.join();
-        let summary = serde_json::from_str::<Value>(&out).ok();
-        children.push(Child { info, status, summary });
+    let children: Vec<Child> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    if let Some(q) = &queue_dir {
+        let _ = std::fs::remove_dir_all(q);
     }
 
     let (dir, data) = combine(cfg, &children, split)?;
@@ -213,7 +198,9 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "status": data.meta.status, "run_dir": dir, "summary_file": dir.join("devices.md"),
-                "analysis_file": dir.join(crate::analysis::FILE), "stuck": data.meta.stuck, "pdf": pdf_path, "devices": rows,
+                "analysis_file": dir.join(crate::analysis::FILE), "stuck": data.meta.stuck, "flaky": data.meta.flaky,
+                "changes_since_last_run": data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)).map(|c| c.headline()),
+                "pdf": pdf_path, "devices": rows,
             }))?
         );
     } else {
@@ -228,8 +215,22 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             };
             eprintln!("{icon} {:<28} {:<20} {} findings", r["device"].as_str().unwrap_or(""), status, r["findings"]);
         }
+        if split {
+            let icon = match data.meta.status.as_str() {
+                "passed" => "✅",
+                "passed_with_issues" => "🟡",
+                _ => "❌",
+            };
+            eprintln!("\n{icon} whole suite: {}", data.meta.status.to_uppercase());
+        }
+        for f in &data.meta.flaky {
+            eprintln!("  ↻ flaky: {} failed on {}, passed on {}", f.flow, f.failed_on, f.passed_on);
+        }
         if !data.meta.stuck.is_empty() {
             eprintln!("\n{} flow step(s) could not find their element: see analysis.md", data.meta.stuck.len());
+        }
+        if let Some(c) = data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)) {
+            eprintln!("{}", c.headline());
         }
         eprintln!("\ncombined: {}", dir.join("devices.md").display());
         eprintln!("analysis: {}", dir.join(crate::analysis::FILE).display());
@@ -240,7 +241,42 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
     Ok(code)
 }
 
-/// One run folder for all devices: steps and findings labelled with their device.
+/// Retried flows across the devices of a split run: for each device, the run steps of first attempts that failed
+/// and then passed on the retry (forgiven), and what is reported about them.
+fn flaky_attempts(runs: &[(&DeviceInfo, Option<(PathBuf, RunData)>)]) -> (Vec<(usize, usize, usize)>, Vec<Flaky>) {
+    let mut forgiven = vec![];
+    let mut flaky = vec![];
+    for (i, (d, r)) in runs.iter().enumerate() {
+        let Some((_, r)) = r else { continue };
+        for first in r.meta.flow_runs.iter().filter(|f| f.attempt == 1 && !f.passed) {
+            let retry = runs.iter().filter_map(|(d2, r2)| Some((d2, r2.as_ref()?))).find_map(|(d2, (_, r2))| {
+                r2.meta.flow_runs.iter().find(|f| f.attempt == 2 && f.file == first.file && f.variant == first.variant).map(|f| (d2, f))
+            });
+            let Some((d2, again)) = retry else { continue };
+            if !again.passed {
+                continue;
+            }
+            let error = r.steps[first.first_step.saturating_sub(1)..first.last_step.min(r.steps.len())]
+                .iter()
+                .find(|s| s.status == StepStatus::Failed)
+                .map(|s| format!("{}: {}", s.action, s.error.clone().unwrap_or_default()))
+                .unwrap_or_default();
+            forgiven.push((i, first.first_step, first.last_step));
+            flaky.push(Flaky {
+                flow: first.name.clone(),
+                file: first.file.clone(),
+                failed_on: d.name.clone(),
+                passed_on: d2.name.clone(),
+                error,
+            });
+        }
+    }
+    (forgiven, flaky)
+}
+
+/// One run folder for all devices. Several devices running the same test: steps and findings labelled with their
+/// device. A split run: one run of the whole suite, its flows under their own names (so it lines up with earlier
+/// runs of the suite), flows that only failed once marked flaky, and compared with the previous run.
 fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, RunData)> {
     let runs: Vec<(&DeviceInfo, Option<(PathBuf, RunData)>)> = children
         .iter()
@@ -256,6 +292,8 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
     let run_id = format!("{}-{}-{}", util::run_stamp(), util::slug(&base_name), if split { "split" } else { "devices" });
     let dir = cfg.output_root().join(&run_id);
     std::fs::create_dir_all(&dir)?;
+    let (forgiven, flaky) = if split && cfg.flows.retry { flaky_attempts(&runs) } else { (vec![], vec![]) };
+    let in_forgiven = |dev: usize, step: usize| forgiven.iter().any(|&(i, a, b)| i == dev && (a..=b).contains(&step));
 
     let mut steps = vec![];
     let mut store = FindingStore::default();
@@ -264,12 +302,14 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
     let mut stuck = vec![];
     let mut sources = BTreeMap::new();
     let mut flows: Vec<String> = vec![];
+    let mut flow_runs = vec![];
+    let mut api = vec![];
     let mut md = format!(
         "# {base_name} {} {} devices\n\n| Device | Platform | Status | Steps failed | Findings | Run folder |\n|---|---|---|---|---|---|\n",
         if split { "split across" } else { "on" },
         runs.len()
     );
-    for (d, r) in &runs {
+    for (dev, (d, r)) in runs.iter().enumerate() {
         let Some((rdir, r)) = r else {
             statuses.push("error".to_string());
             md.push_str(&format!("| {} | {} | error (did not finish) | - | - | - |\n", d.name, d.platform));
@@ -290,33 +330,65 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         let offset = steps.len();
         for s in &r.steps {
             let mut s = s.clone();
+            let own = s.index;
             s.index += offset;
-            s.flow = Some(format!("{} · {}", d.name, s.flow.clone().unwrap_or_else(|| r.meta.name.clone())));
             s.screenshot = s.screenshot.as_deref().map(abs);
             s.findings.clear();
+            if !split {
+                s.flow = Some(format!("{} · {}", d.name, s.flow.clone().unwrap_or_else(|| r.meta.name.clone())));
+            } else if s.status == StepStatus::Failed && in_forgiven(dev, own) {
+                s.status = StepStatus::Skipped;
+                s.error = Some(format!("failed on {}, then passed when run again: {}", d.name, s.error.unwrap_or_default()));
+            } else if s.status == StepStatus::Failed {
+                s.error = Some(format!("on {}: {}", d.name, s.error.unwrap_or_default()));
+            }
             steps.push(s);
         }
         for f in &r.findings {
+            // A step failure of an attempt that passed when run again is not an app issue; anything else it found
+            // (a crash, a failing API call) still is.
+            if split && f.category == Category::Functional && f.step.is_some_and(|st| in_forgiven(dev, st)) {
+                continue;
+            }
             let devs = &mut by_issue.entry(fingerprint_without_flow(f)).or_insert_with(|| (f.title.clone(), vec![])).1;
             if !devs.contains(&d.name) {
                 devs.push(d.name.clone());
             }
             let mut f = f.clone();
-            // Split runs: devices ran different flows, so the same issue twice (in a shared setup flow, say) is one.
-            let same_issue = fingerprint(&f);
-            f.title = format!("{} [{}]", f.title, d.name);
             f.step = f.step.map(|i| i + offset);
             f.evidence = f.evidence.iter().map(|p| abs(p)).collect();
             f.fix_prompt_file = f.fix_prompt_file.as_deref().map(abs);
-            f.key = if split { same_issue } else { format!("{}|{}", d.id, fingerprint(&f)) };
+            if split {
+                // Devices ran different flows: the same issue twice (on a screen both reached, in a shared setup
+                // flow, in a retry) is one, naming every device it was seen on.
+                f.key = issue_key(&f);
+                if let Some(seen) = store.items.iter_mut().find(|x| x.key == f.key) {
+                    if !seen.description.contains(&format!("Also on {}.", d.name))
+                        && !seen.description.contains(&format!("Device: {} (", d.name))
+                    {
+                        seen.description.push_str(&format!(" Also on {}.", d.name));
+                    }
+                    continue;
+                }
+                f.description.push_str(&format!("\n\nDevice: {} ({} {}).", d.name, d.platform, r.meta.os_version));
+            } else {
+                f.title = format!("{} [{}]", f.title, d.name);
+                f.key = format!("{}|{}", d.id, fingerprint(&f));
+            }
             store.add(f);
         }
         for st in &r.meta.stuck {
+            if split && in_forgiven(dev, st.run_step) {
+                continue;
+            }
             let mut st = st.clone();
             st.flow = format!("{} · {}", d.name, st.flow);
             st.run_step += offset;
             st.screenshot = st.screenshot.as_deref().map(abs);
             stuck.push(st);
+        }
+        for fr in &r.meta.flow_runs {
+            flow_runs.push(FlowRun { first_step: fr.first_step + offset, last_step: fr.last_step + offset, ..fr.clone() });
         }
         sources.extend(r.meta.sources.clone());
         for fl in &r.meta.flows {
@@ -324,6 +396,7 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
                 flows.push(fl.clone());
             }
         }
+        api.extend(crate::compare::load_api(rdir));
     }
     if !by_issue.is_empty() && !split {
         let n = runs.len();
@@ -341,10 +414,34 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
             }
         }
     }
+    if !flaky.is_empty() {
+        md.push_str("\n## Flaky: failed once, passed when run again\n\n");
+        for f in &flaky {
+            md.push_str(&format!("- {}: failed on {}, passed on {} ({})\n", f.flow, f.failed_on, f.passed_on, util::short(&f.error, 160)));
+        }
+    }
     std::fs::write(dir.join("devices.md"), &md)?;
 
     let worst = ["error", "failed", "passed_with_issues", "passed"].iter().find(|s| statuses.iter().any(|x| x == *s)).unwrap_or(&"error");
+    // A split run's status is that of the whole suite, after flaky attempts are set aside (as in Session::finish).
+    let status = if !split || *worst == "error" {
+        worst.to_string()
+    } else if steps.iter().any(|s| s.status == StepStatus::Failed) || store.items.iter().any(|f| f.severity <= Severity::High) {
+        "failed".into()
+    } else if store.items.iter().any(|f| f.severity <= Severity::Low) {
+        "passed_with_issues".into()
+    } else {
+        "passed".into()
+    };
     let first = runs.iter().find_map(|(_, r)| r.as_ref().map(|(_, r)| r.meta.clone())).unwrap_or_default();
+    let mut notes = vec![format!(
+        "Combined from {} device runs{}; see devices.md.",
+        runs.len(),
+        if split { ", which took the flows from one queue" } else { "" }
+    )];
+    if !flaky.is_empty() {
+        notes.push(format!("{} flow(s) failed once and passed when run again: flaky, not counted as failures.", flaky.len()));
+    }
     let meta = RunMeta {
         run_id: run_id.clone(),
         name: base_name.clone(),
@@ -359,22 +456,34 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         started_at: first.started_at.clone(),
         finished_at: Some(util::now_rfc3339()),
         duration_ms: runs.iter().filter_map(|(_, r)| r.as_ref().map(|(_, r)| r.meta.duration_ms)).max().unwrap_or(0),
-        status: worst.to_string(),
+        status,
         mode: if split { "split" } else { "devices" }.into(),
         flows: if split { flows } else { first.flows.clone() },
         sources,
         stuck,
+        flow_runs,
+        flaky,
         network_capture: unique(runs.iter().filter_map(|(_, r)| r.as_ref().map(|(_, r)| r.meta.network_capture.clone()))),
-        notes: vec![format!(
-            "Combined from {} device runs{}; see devices.md.",
-            runs.len(),
-            if split { ", each running its share of the flows" } else { "" }
-        )],
+        notes,
         tool_version: env!("CARGO_PKG_VERSION").into(),
         dir: dir.display().to_string(),
         ..Default::default()
     };
-    let data = RunData { meta, steps, findings: store.items.clone() };
+    let mut data = RunData { meta, steps, findings: store.items.clone() };
+    // The parts of a split run are not compared on their own (each got different flows): the whole run is.
+    if split && data.meta.status != "error" {
+        if !api.is_empty() {
+            let _ = std::fs::write(dir.join("api.json"), serde_json::to_vec_pretty(&api).unwrap_or_default());
+        }
+        if let Some((base_dir, base)) = crate::compare::previous_run(&cfg.output_root(), &data) {
+            let changes = crate::compare::compare(&base, &base_dir, &data, &crate::compare::load_api(&base_dir), &api);
+            crate::compare::mark_regressions(&mut data.findings, &data.steps, &changes);
+            data.meta.compared_with = Some(base.meta.run_id.clone());
+            data.meta.notes.push(changes.headline());
+            let _ = crate::compare::write(&dir, &changes);
+            store = FindingStore::from_items(data.findings.clone());
+        }
+    }
     std::fs::write(dir.join("run.json"), serde_json::to_vec_pretty(&data)?)?;
     let mut meta_json = serde_json::to_value(&data.meta)?;
     meta_json["feature"] = Value::String(data.meta.feature.clone().unwrap_or_else(|| "-".into()));
@@ -400,29 +509,59 @@ fn unique(it: impl Iterator<Item = String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::StepRecord;
 
     #[test]
-    fn shards_cover_every_file_once_and_balance() {
-        let dir = std::env::temp_dir().join(format!("graphene-shard-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut files = vec![];
-        for (name, steps) in [("a", 10), ("b", 2), ("c", 7), ("d", 3), ("e", 5)] {
-            let p = dir.join(format!("{name}.yaml"));
-            std::fs::write(&p, format!("steps:\n{}", "  - launch\n".repeat(steps))).unwrap();
-            files.push(p);
-        }
-        let parts: Vec<Vec<PathBuf>> = (0..2).map(|i| shard(&files, i, 2)).collect();
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut all: Vec<&PathBuf> = parts.iter().flatten().collect();
-        all.sort();
-        assert_eq!(all, files.iter().collect::<Vec<_>>());
-        let names = |v: &Vec<PathBuf>| v.iter().map(|p| p.file_stem().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
-        // The longest first, each to the lighter part: a(10) | c(7), e(5) → 10 | 12, d(3) → 13 | 12, b(2) → 13 | 14.
-        assert_eq!(names(&parts[0]), ["a", "d"]);
-        assert_eq!(names(&parts[1]), ["b", "c", "e"]);
-        assert_eq!(parse_shard("1/3"), Some((1, 3)));
-        assert_eq!(parse_shard("3/3"), None);
+    fn a_flow_that_passes_when_run_again_is_flaky() {
+        let dev = |id: &str| DeviceInfo {
+            id: id.into(),
+            platform: Platform::Ios,
+            name: id.into(),
+            os_version: "26".into(),
+            kind: "simulator".into(),
+        };
+        let (a, b) = (dev("A"), dev("B"));
+        let step = |i, status| StepRecord {
+            index: i,
+            flow: Some("Pay".into()),
+            feature: None,
+            action: format!("Tap \"B{i}\""),
+            status,
+            duration_ms: 1,
+            screenshot: None,
+            screen: None,
+            error: (status == StepStatus::Failed).then(|| "not found".into()),
+            findings: vec![],
+            started_ms: 0,
+            controls: vec![],
+        };
+        let fr = |file: &str, attempt, passed, first, last| FlowRun {
+            name: file.into(),
+            file: file.into(),
+            attempt,
+            passed,
+            first_step: first,
+            last_step: last,
+            ..Default::default()
+        };
+        let run = |steps, flow_runs| RunData { meta: RunMeta { flow_runs, ..Default::default() }, steps, findings: vec![] };
+        // A: pay.yaml fails (steps 1-2), cart.yaml fails twice. B: pay.yaml passes on the retry, cart.yaml fails again.
+        let ra = run(
+            vec![step(1, StepStatus::Passed), step(2, StepStatus::Failed), step(3, StepStatus::Failed)],
+            vec![fr("pay.yaml", 1, false, 1, 2), fr("cart.yaml", 1, false, 3, 3)],
+        );
+        let rb = run(
+            vec![step(1, StepStatus::Passed), step(2, StepStatus::Failed)],
+            vec![fr("pay.yaml", 2, true, 1, 1), fr("cart.yaml", 2, false, 2, 2)],
+        );
+        let runs = vec![(&a, Some((PathBuf::from("/a"), ra))), (&b, Some((PathBuf::from("/b"), rb)))];
+        let (forgiven, flaky) = flaky_attempts(&runs);
+        assert_eq!(forgiven, [(0, 1, 2)]);
+        assert_eq!(flaky.len(), 1);
+        assert_eq!((flaky[0].file.as_str(), flaky[0].failed_on.as_str(), flaky[0].passed_on.as_str()), ("pay.yaml", "A", "B"));
+        assert!(flaky[0].error.contains("not found"), "{:?}", flaky[0]);
     }
+
     #[test]
     fn device_lists() {
         assert!(super::is_multi(Some("iPhone SE, Pixel 9a")));

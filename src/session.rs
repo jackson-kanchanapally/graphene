@@ -99,6 +99,41 @@ pub struct RunMeta {
     /// (see analysis.md).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stuck: Vec<StuckStep>,
+    /// Each flow file run, with its time: what the next split run orders its queue by, and how a retried flow's
+    /// attempts are told apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_runs: Vec<FlowRun>,
+    /// Flows that failed once and passed when run again on another device (split runs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky: Vec<Flaky>,
+}
+
+/// One run of one flow file.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FlowRun {
+    pub name: String,
+    /// The flow file, as an absolute path.
+    pub file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variant: String,
+    /// 1, or 2 for the retry of a flow that failed.
+    pub attempt: u32,
+    pub passed: bool,
+    pub duration_ms: u64,
+    /// The run steps it took (1-based, inclusive): setup steps included.
+    pub first_step: usize,
+    pub last_step: usize,
+}
+
+/// A flow that failed on one device and passed when retried on another.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Flaky {
+    pub flow: String,
+    pub file: String,
+    pub failed_on: String,
+    pub passed_on: String,
+    /// Why the first attempt failed.
+    pub error: String,
 }
 
 /// A flow step that could not find its element, even by a close match: the flow is out of date or the control is
@@ -1584,15 +1619,7 @@ impl Session {
         let Ok(cur) = self.data() else { return };
         let Some((base_dir, base)) = compare::previous_run(&self.cfg.output_root(), &cur) else { return };
         let changes = compare::compare(&base, &base_dir, &cur, &compare::load_api(&base_dir), &compare::load_api(&self.dir));
-        let broke: Vec<(Option<String>, String)> = changes.now_failing.iter().map(|c| (c.flow.clone(), c.action.clone())).collect();
-        let new: HashSet<String> = changes.new_findings.iter().map(|f| f.id.clone()).collect();
-        for f in &mut self.findings.items {
-            let step = f.step.and_then(|i| self.steps.get(i - 1));
-            if new.contains(&f.id) && step.is_some_and(|s| broke.contains(&(s.flow.clone(), s.action.clone()))) {
-                f.regression = true;
-                f.description.push_str(&format!("\n\nRegression: this step passed in the previous run ({}).", base.meta.run_id));
-            }
-        }
+        compare::mark_regressions(&mut self.findings.items, &self.steps, &changes);
         self.meta.compared_with = Some(base.meta.run_id.clone());
         let _ = compare::write(&self.dir, &changes);
         self.meta.notes.push(changes.headline());
@@ -1632,7 +1659,8 @@ impl Session {
         } else {
             "passed".into()
         };
-        if self.meta.errors.is_empty() {
+        // One part of a split run is compared as part of the whole run (see matrix.rs), not on its own.
+        if self.meta.errors.is_empty() && std::env::var_os(crate::queue::ENV).is_none() {
             self.compare_with_previous();
         }
         let data = self.data()?;
