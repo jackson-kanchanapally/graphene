@@ -151,10 +151,9 @@ impl Action {
             Action::CheckUi => "Run UI checks".into(),
             Action::Note(n) => n.clone(),
             Action::Network(c) => c.describe(),
-            Action::Device(changes) => format!(
-                "Set {}",
-                changes.iter().map(|(s, v)| format!("{} to {v}", s.name())).collect::<Vec<_>>().join(", ")
-            ),
+            Action::Device(changes) => {
+                format!("Set {}", changes.iter().map(|(s, v)| format!("{} to {v}", s.name())).collect::<Vec<_>>().join(", "))
+            }
         }
     }
 
@@ -184,6 +183,9 @@ pub struct Flow {
     pub steps: Vec<Action>,
     pub continue_on_failure: bool,
     pub source: Option<PathBuf>,
+    /// A setup flow to start from (`setup: logged-in`): run once per test run, its app state saved and put back
+    /// before each flow that names it, instead of repeating the same login or onboarding steps in every flow.
+    pub setup: Option<String>,
 }
 
 pub fn parse_ms(v: &Value) -> Option<u64> {
@@ -446,10 +448,12 @@ pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
         steps: actions,
         continue_on_failure: get_bool(&meta, "continue_on_failure").unwrap_or(false),
         source: source.map(Path::to_path_buf),
+        setup: get_str(&meta, "setup").filter(|x| !x.trim().is_empty()),
     })
 }
 
-/// Expand files/directories into flow files (YAML, or plain-text scenarios).
+/// Expand files/directories into flow files (YAML, or plain-text scenarios). A `setup` folder found inside a
+/// folder holds setup flows (see [`Flow::setup`]), which run when a flow needs them, not as tests.
 pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = vec![];
     for p in paths {
@@ -458,6 +462,9 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
             entries.sort();
             for e in entries {
                 if e.is_dir() {
+                    if e.file_name().is_some_and(|n| n == "setup") {
+                        continue;
+                    }
                     out.extend(collect_files(&[e]));
                 } else if matches!(e.extension().and_then(|x| x.to_str()), Some("yaml" | "yml" | "md" | "txt")) {
                     out.push(e);
@@ -525,6 +532,27 @@ steps:
         }
         assert!(matches!(f.steps[7], Action::Wait(2000)));
         assert!(matches!(f.steps[8], Action::AssertVisible { timeout: Some(10000), .. }));
+    }
+
+    #[test]
+    fn reads_setup() {
+        let f = parse_flow("name: Cart\nsetup: logged-in\nsteps:\n  - tap: Cart\n", None).unwrap();
+        assert_eq!(f.setup.as_deref(), Some("logged-in"));
+        assert!(parse_flow("steps:\n  - tap: Cart\n", None).unwrap().setup.is_none());
+    }
+
+    #[test]
+    fn setup_folders_are_not_tests() {
+        let dir = std::env::temp_dir().join(format!("graphene-collect-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("setup")).unwrap();
+        std::fs::create_dir_all(dir.join("cart")).unwrap();
+        for f in ["a.yaml", "setup/login.yaml", "cart/b.yaml", "notes.json"] {
+            std::fs::write(dir.join(f), "steps: [launch]").unwrap();
+        }
+        let got: Vec<String> =
+            collect_files(std::slice::from_ref(&dir)).iter().map(|p| p.strip_prefix(&dir).unwrap().display().to_string()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, ["a.yaml", "cart/b.yaml"]);
     }
 
     #[test]

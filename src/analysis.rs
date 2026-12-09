@@ -1,0 +1,393 @@
+//! `analysis.md`: everything needed to review a finished run in one read, written for the AI that analyses it
+//! after the run (the run itself needs no AI). Findings are grouped by their likely root cause, new issues are
+//! told apart from ones the previous run already had, and flows whose steps could not find their element come
+//! with the elements that were on screen, so they can be repaired without going back to the device.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::compare::{self, Changes};
+use crate::findings::{Category, Finding, Owner};
+use crate::session::{RunData, StepStatus};
+use crate::util;
+
+pub const FILE: &str = "analysis.md";
+
+/// Write `analysis.md` into the run folder. Returns its path.
+pub fn write(dir: &Path, data: &RunData) -> std::io::Result<PathBuf> {
+    let path = dir.join(FILE);
+    std::fs::write(&path, render(data, compare::load(dir).as_ref()))?;
+    Ok(path)
+}
+
+/// A group of findings with one likely cause.
+struct Cause {
+    label: String,
+    findings: Vec<usize>,
+}
+
+/// Findings grouped by what probably causes them: the same failing API endpoint, a finding they are linked to, the
+/// same crash. Anything else is its own group. Worst groups first.
+fn root_causes(fs: &[Finding], skip: &BTreeSet<usize>) -> Vec<Cause> {
+    let by_id: HashMap<&str, usize> = fs.iter().enumerate().map(|(i, f)| (f.id.as_str(), i)).collect();
+    let key = |i: usize| -> (String, String) {
+        let mut f = &fs[i];
+        // Follow "probably caused by" links to the finding at the root.
+        for _ in 0..4 {
+            match f.related.iter().find_map(|r| by_id.get(r.as_str())) {
+                Some(&j) if j != i => f = &fs[j],
+                _ => break,
+            }
+        }
+        if let Some(b) = f.backend.as_ref().filter(|_| f.owner == Owner::Backend || f.category == Category::Api) {
+            let ep = compare::endpoint(&b.url);
+            return (
+                format!("api {} {ep}", b.method),
+                format!("API {} {ep} ({})", b.method, if b.status == 0 { "no response".into() } else { b.status.to_string() }),
+            );
+        }
+        match f.category {
+            Category::Crash | Category::Anr => (format!("crash {}", f.title), f.title.clone()),
+            // The same kind of check failing on several elements ("Small touch target: …") is one thing to fix.
+            Category::Ui | Category::Accessibility | Category::Performance | Category::Security => {
+                let kind = f.title.split([':', '(']).next().unwrap_or(&f.title).trim().to_string();
+                (format!("kind {} {kind}", f.category.as_str()), kind)
+            }
+            _ => (format!("id {}", f.id), f.title.clone()),
+        }
+    };
+    let mut order: Vec<String> = vec![];
+    let mut groups: HashMap<String, Cause> = HashMap::new();
+    for i in (0..fs.len()).filter(|i| !skip.contains(i)) {
+        let (k, label) = key(i);
+        if !groups.contains_key(&k) {
+            order.push(k.clone());
+        }
+        groups.entry(k).or_insert_with(|| Cause { label, findings: vec![] }).findings.push(i);
+    }
+    let mut out: Vec<Cause> = order.into_iter().filter_map(|k| groups.remove(&k)).collect();
+    out.sort_by_key(|c| (c.findings.iter().map(|&i| fs[i].severity).min(), std::cmp::Reverse(c.findings.len())));
+    out
+}
+
+pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
+    let m = &data.meta;
+    let mut s = String::new();
+    let failed_steps: Vec<_> = data.steps.iter().filter(|x| x.status == StepStatus::Failed).collect();
+    let _ = writeln!(s, "# Analysis: {}\n", m.name);
+    let _ = writeln!(
+        s,
+        "{} · {} steps ({} failed) · {} findings · {:.1}s · {} {} ({}) · `{}`\n",
+        m.status.to_uppercase(),
+        data.steps.len(),
+        failed_steps.len(),
+        data.findings.len(),
+        m.duration_ms as f64 / 1000.0,
+        m.platform,
+        m.device,
+        m.os_version,
+        m.dir
+    );
+    let new: BTreeSet<&str> = changes.map(|c| c.new_findings.iter().map(|f| f.id.as_str()).collect()).unwrap_or_default();
+    match changes {
+        Some(c) => {
+            let _ = writeln!(s, "Compared with {}: {}\n", c.baseline_run, c.headline());
+            if !c.fixed_findings.is_empty() {
+                let _ =
+                    writeln!(s, "Fixed since then: {}\n", c.fixed_findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join("; "));
+            }
+        }
+        None => s.push_str("No earlier run of this test to compare with: every finding is new.\n\n"),
+    }
+
+    if data.findings.is_empty() && m.stuck.is_empty() && failed_steps.is_empty() {
+        s.push_str("Nothing to fix: no findings, no failed steps.\n");
+        return s;
+    }
+
+    s.push_str("## What to do\n\n");
+    s.push_str("1. Work through the root causes below, worst first. One fix often clears every finding in a group.\n");
+    s.push_str("2. `client`: read the fix prompt, find the code in this repository and fix it (or write the prompt for whoever does, with file and line). `backend`: hand the request/response logs to the API team; never hide a server error in the app.\n");
+    if !m.stuck.is_empty() {
+        s.push_str("3. Repair the flows under *Flows to repair* by editing the step in the file to target one of the listed elements. If the control is really missing, it is a bug: leave the flow and report it.\n");
+    }
+    s.push_str("4. Re-run only what failed (command at the end), then `graphene verify GF-xxx` for each fix.\n\n");
+
+    // A step that could not find its element is listed under the flows to repair, not as an app bug.
+    let stuck_steps: BTreeSet<usize> = m.stuck.iter().map(|x| x.run_step).collect();
+    let repairs: BTreeSet<usize> = data
+        .findings
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.category == Category::Functional && f.step.is_some_and(|st| stuck_steps.contains(&st)))
+        .map(|(i, _)| i)
+        .collect();
+    let causes = root_causes(&data.findings, &repairs);
+    if !causes.is_empty() {
+        s.push_str("## Root causes\n\n");
+    }
+    for (n, c) in causes.iter().enumerate() {
+        let fs: Vec<&Finding> = c.findings.iter().map(|&i| &data.findings[i]).collect();
+        let why = |f: &Finding| one_line(f.description.split("\n\n").next().unwrap_or(""));
+        // What the findings of a group have in common is said once.
+        let shared = Some(why(fs[0])).filter(|w| fs.len() > 1 && !w.is_empty() && fs.iter().all(|f| why(f) == *w));
+        let mut last_shot: Option<&String> = None;
+        let worst = fs.iter().map(|f| f.severity).min().map(|x| x.as_str()).unwrap_or("-");
+        let owners: BTreeSet<&str> = fs.iter().map(|f| f.owner.as_str()).collect();
+        let fresh = fs.iter().any(|f| new.contains(f.id.as_str()) || f.regression);
+        let _ = writeln!(
+            s,
+            "### {}. {} ({} finding{}, {worst}, {}){}\n",
+            n + 1,
+            util::short(&one_line(&c.label), 90),
+            fs.len(),
+            if fs.len() == 1 { "" } else { "s" },
+            owners.into_iter().collect::<Vec<_>>().join("+"),
+            if fs.iter().any(|f| f.regression) {
+                " REGRESSION"
+            } else if fresh && changes.is_some() {
+                " NEW"
+            } else if changes.is_some() {
+                " (also in the last run)"
+            } else {
+                ""
+            }
+        );
+        if let Some(w) = &shared {
+            let _ = writeln!(s, "{}\n", util::short(w, 400));
+        }
+        for f in fs {
+            let step = f.step.and_then(|i| data.steps.get(i.wrapping_sub(1)));
+            let _ =
+                writeln!(s, "- **{}** [{}|{}|{}] {}", f.id, f.severity.as_str(), f.owner.as_str(), f.category.as_str(), one_line(&f.title));
+            if let Some(st) = step {
+                let _ = writeln!(
+                    s,
+                    "  - at step {} `{}`{} on screen \"{}\"",
+                    st.index,
+                    st.action,
+                    st.flow.as_ref().map(|x| format!(" of {x}")).unwrap_or_default(),
+                    st.screen.clone().unwrap_or_default()
+                );
+            }
+            let w = why(f);
+            if shared.is_none() && !w.is_empty() {
+                let _ = writeln!(s, "  - {}", util::short(&w, 400));
+            }
+            if let Some(b) = &f.backend {
+                let _ = writeln!(s, "  - logs: `{}` · `{}` · `{}`", b.request_file, b.response_file, b.curl_file);
+            }
+            if let Some(p) = &f.fix_prompt_file {
+                let _ = writeln!(s, "  - fix prompt: `{p}`");
+            }
+            if let Some(t) = &f.stack_trace {
+                let top: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).take(4).collect();
+                let _ = writeln!(s, "  - stack: `{}`", top.join(" ⏎ ").replace('`', "'"));
+            }
+            if let Some(e) = f.evidence.iter().find(|e| e.ends_with(".jpg") || e.ends_with(".png")) {
+                if last_shot != Some(e) {
+                    let _ = writeln!(s, "  - screenshot: `{e}`");
+                }
+                last_shot = Some(e);
+            }
+        }
+        s.push('\n');
+    }
+
+    if !m.stuck.is_empty() {
+        s.push_str(
+            "## Flows to repair\n\nThese steps could not find their element, even by a close match. The run went on without them.\n\n",
+        );
+        for st in &m.stuck {
+            let _ = writeln!(
+                s,
+                "### {} · step {} `{}`\n\nFile: `{}` · run step {}{} · screen \"{}\"{}\n\nOn screen:\n\n```\n{}```\n",
+                st.flow,
+                st.step,
+                st.action,
+                st.file,
+                st.run_step,
+                data.findings
+                    .iter()
+                    .find(|f| f.step == Some(st.run_step) && f.category == Category::Functional)
+                    .map(|f| format!(" · {} (drop it if the flow was only out of date)", f.id))
+                    .unwrap_or_default(),
+                st.screen,
+                st.screenshot.as_ref().map(|p| format!(" · screenshot `{p}`")).unwrap_or_default(),
+                st.elements
+            );
+        }
+    }
+
+    let other_failures: Vec<_> = failed_steps.iter().filter(|x| !stuck_steps.contains(&x.index)).collect();
+    if !other_failures.is_empty() {
+        s.push_str("## Failed steps\n\n");
+        for st in other_failures {
+            let _ = writeln!(
+                s,
+                "- {}step {} `{}`: {}{}",
+                st.flow.as_ref().map(|x| format!("{x} · ")).unwrap_or_default(),
+                st.index,
+                st.action,
+                util::short(st.error.as_deref().unwrap_or("failed"), 300),
+                st.screenshot.as_ref().map(|p| format!(" (screenshot `{p}`)")).unwrap_or_default()
+            );
+        }
+        s.push('\n');
+    }
+
+    // Screens shot during the run (with `--screenshots every-step`), one per screen, to look over for visual
+    // problems the automatic checks do not catch.
+    let mut seen = BTreeSet::new();
+    let shots: Vec<_> = data
+        .steps
+        .iter()
+        .filter(|x| x.status == StepStatus::Passed)
+        .filter_map(|x| Some((x.screen.clone()?, x.screenshot.clone()?)))
+        .filter(|(name, _)| seen.insert(name.clone()))
+        .take(40)
+        .collect();
+    if shots.len() > 1 {
+        s.push_str("## Screens to look over\n\nOne screenshot per screen, for visual problems the checks do not catch:\n\n");
+        for (name, p) in shots {
+            let _ = writeln!(s, "- {name}: `{p}`");
+        }
+        s.push('\n');
+    }
+
+    let rerun = rerun_files(data);
+    if !rerun.is_empty() {
+        let _ = writeln!(s, "## Re-run what failed\n\n```sh\ngraphene run {}\n```", rerun.join(" "));
+    }
+    s
+}
+
+/// Text on one line (element labels can span several).
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The flow files of flows with a failed step.
+fn rerun_files(data: &RunData) -> Vec<String> {
+    let failed: BTreeSet<&str> = data.steps.iter().filter(|x| x.status == StepStatus::Failed).filter_map(|x| x.flow.as_deref()).collect();
+    let mut out: Vec<String> = vec![];
+    for (name, file) in &data.meta.sources {
+        let hit = failed.iter().any(|f| f == name || f.ends_with(&format!(" · {name}")) || f.starts_with(&format!("{name} [")));
+        if hit && !out.contains(file) {
+            out.push(file.clone());
+        }
+    }
+    for st in &data.meta.stuck {
+        if !out.contains(&st.file) {
+            out.push(st.file.clone());
+        }
+    }
+    out.iter().map(|f| if f.contains(' ') { format!("\"{f}\"") } else { f.clone() }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::findings::{BackendEvidence, Severity};
+    use crate::session::{RunMeta, StepRecord, StuckStep};
+
+    fn finding(id: &str, title: &str, sev: Severity, cat: Category, owner: Owner) -> Finding {
+        let mut f = Finding::new(title, sev, cat, owner, format!("{title} because of a reason.\n\nMore detail."));
+        f.id = id.into();
+        f
+    }
+
+    fn step(i: usize, flow: &str, status: StepStatus) -> StepRecord {
+        StepRecord {
+            index: i,
+            flow: Some(flow.into()),
+            feature: None,
+            action: format!("Tap \"B{i}\""),
+            status,
+            duration_ms: 10,
+            screenshot: None,
+            screen: Some("Home".into()),
+            error: (status == StepStatus::Failed).then(|| "\"Pay\" not found within 5000 ms".into()),
+            findings: vec![],
+            started_ms: 0,
+            controls: vec![],
+        }
+    }
+
+    #[test]
+    fn groups_by_cause_and_lists_repairs() {
+        let backend = |url: &str| BackendEvidence {
+            method: "GET".into(),
+            url: url.into(),
+            status: 500,
+            duration_ms: 20,
+            request_file: "api/GF-001/request.http".into(),
+            response_file: "api/GF-001/response.http".into(),
+            curl_file: "api/GF-001/curl.sh".into(),
+            request_excerpt: String::new(),
+            response_excerpt: String::new(),
+        };
+        let mut api = finding("GF-001", "Server error 500: GET /v1/feed", Severity::High, Category::Api, Owner::Backend);
+        api.backend = Some(backend("https://api.example.com/v1/feed?page=1"));
+        let mut api2 = finding("GF-003", "Server error 500: GET /v1/feed/42", Severity::Medium, Category::Api, Owner::Backend);
+        api2.backend = Some(backend("https://api.example.com/v1/feed?page=2"));
+        let mut shown = finding("GF-002", "Error message shown: \"Feed failed\"", Severity::Medium, Category::Ui, Owner::Backend);
+        shown.related = vec!["GF-001".into()];
+        let mut ui = finding("GF-004", "Placeholder text: \"null\"", Severity::Low, Category::Ui, Owner::Client);
+        ui.fix_prompt_file = Some("fix-prompts/GF-004.md".into());
+        let small = |id: &str, what: &str| {
+            let mut f =
+                finding(id, &format!("Small touch target: \"{what}\" (30x30pt)"), Severity::Low, Category::Accessibility, Owner::Client);
+            f.description = "Minimum recommended size is 44pt.".into();
+            f
+        };
+        let mut lost = finding("GF-007", "Step failed: Tap \"Pay\"", Severity::High, Category::Functional, Owner::Client);
+        lost.step = Some(2);
+        let mut meta = RunMeta { name: "Feed".into(), status: "failed".into(), ..Default::default() };
+        meta.sources.insert("Feed".into(), "/app/graphene/flows/feed.yaml".into());
+        meta.stuck.push(StuckStep {
+            flow: "Feed".into(),
+            file: "/app/graphene/flows/feed.yaml".into(),
+            step: 3,
+            action: "Tap \"Pay\"".into(),
+            run_step: 2,
+            screen: "Home".into(),
+            screenshot: None,
+            elements: "[0] Button \"Pay now\" [tap]\n".into(),
+        });
+        let data = RunData {
+            meta,
+            steps: vec![step(1, "Feed", StepStatus::Passed), step(2, "Feed", StepStatus::Failed)],
+            findings: vec![api, shown, api2, ui, small("GF-005", "Add"), small("GF-006", "Edit"), lost],
+        };
+        let md = render(&data, None);
+        // The 500, the error it put on screen, and the same endpoint with another id are one cause.
+        assert!(md.contains("### 1. API GET api.example.com/v1/feed"), "{md}");
+        assert!(md.contains("(3 findings, high, backend)"), "{md}");
+        // Same worst severity: the bigger group first.
+        assert!(
+            md.contains("### 2. Small touch target (2 findings, low, client)\n\nMinimum recommended size is 44pt.\n\n- **GF-005**"),
+            "{md}"
+        );
+        assert_eq!(md.matches("Minimum recommended size").count(), 1, "{md}");
+        assert!(md.contains("### 3. Placeholder text"), "{md}");
+        // The step that lost its element is a flow to repair, not root cause #1.
+        assert!(!md.contains("**GF-007**") && md.contains("GF-007 (drop it if the flow was only out of date)"), "{md}");
+        assert!(md.contains("fix prompt: `fix-prompts/GF-004.md`"));
+        assert!(md.contains("## Flows to repair") && md.contains("[0] Button \"Pay now\""));
+        // The stuck step is listed once, under repairs, not again as a failed step.
+        assert!(!md.contains("## Failed steps"), "{md}");
+        assert!(md.contains("graphene run /app/graphene/flows/feed.yaml"));
+    }
+
+    #[test]
+    fn clean_run_says_so() {
+        let data = RunData {
+            meta: RunMeta { name: "Login".into(), status: "passed".into(), ..Default::default() },
+            steps: vec![],
+            findings: vec![],
+        };
+        assert!(render(&data, None).contains("Nothing to fix"));
+    }
+}

@@ -215,6 +215,50 @@ impl Android {
         Ok(out.stdout)
     }
 
+    /// Run an adb command with `input` on its stdin.
+    fn raw_in(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+        use std::io::Write;
+        let mut child = Command::new(&self.adb)
+            .arg("-s")
+            .arg(&self.info.id)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("failed to run adb")?;
+        let mut stdin = child.stdin.take().context("no stdin")?;
+        let data = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&data));
+        let out = child.wait_with_output()?;
+        let _ = writer.join();
+        if !out.status.success() {
+            bail!("adb {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.stdout)
+    }
+
+    /// The app's own data folders (`files`, `shared_prefs`, `databases`…), when its build allows `run-as` (debug
+    /// builds). Caches and the native-library link are left out.
+    fn data_dirs(&self, app: &str) -> Result<Option<Vec<String>>> {
+        if !app.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+            return Ok(None);
+        }
+        let probe = self.shell(&format!("run-as {app} ls -a /data/data/{app} 2>&1; echo graphene-rc=$?"))?;
+        if !probe.contains("graphene-rc=0") {
+            return Ok(None);
+        }
+        Ok(Some(
+            probe
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("graphene-rc="))
+                .filter(|l| !matches!(*l, "." | ".." | "lib" | "cache" | "code_cache"))
+                .map(str::to_string)
+                .collect(),
+        ))
+    }
+
     fn shell(&self, cmd: &str) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.raw(&["shell", cmd])?).to_string())
     }
@@ -459,6 +503,47 @@ impl Device for Android {
         self.shell(&format!("am force-stop {app}")).map(|_| ())
     }
 
+    fn save_app_data(&mut self, app: &str, to: &std::path::Path) -> Result<bool> {
+        let Some(dirs) = self.data_dirs(app)? else { return Ok(false) };
+        self.stop(app)?;
+        std::fs::create_dir_all(to)?;
+        let tar = if dirs.is_empty() {
+            vec![]
+        } else {
+            let cmd = format!("run-as {app} tar -cf - -C /data/data/{app} {}", dirs.join(" "));
+            let bytes = self.raw(&["exec-out", &cmd])?;
+            // A tar archive starts with a file name, not an error message.
+            if bytes.len() < 512 || bytes.get(257..262) != Some(b"ustar".as_slice()) {
+                bail!("saving the app data failed: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).trim());
+            }
+            bytes
+        };
+        std::fs::write(to.join("data.tar"), tar)?;
+        Ok(true)
+    }
+
+    fn restore_app_data(&mut self, app: &str, from: &std::path::Path) -> Result<bool> {
+        let Some(dirs) = self.data_dirs(app)? else { return Ok(false) };
+        let tar = std::fs::read(from.join("data.tar"))?;
+        self.stop(app)?;
+        if !dirs.is_empty() {
+            self.shell(&format!(
+                "run-as {app} rm -rf {}",
+                dirs.iter().map(|d| format!("/data/data/{app}/{d}")).collect::<Vec<_>>().join(" ")
+            ))?;
+        }
+        if !tar.is_empty() {
+            let cmd = format!("run-as {app} tar -xf - -C /data/data/{app}");
+            if self.raw_in(&["exec-in", &cmd], &tar).is_err() {
+                // adb older than exec-in: go through a world-readable file.
+                let tmp = format!("/data/local/tmp/graphene-{app}.tar");
+                self.raw(&["push", &from.join("data.tar").to_string_lossy(), &tmp])?;
+                self.shell(&format!("chmod 644 {tmp}; run-as {app} tar -xf {tmp} -C /data/data/{app}; rm -f {tmp}"))?;
+            }
+        }
+        Ok(true)
+    }
+
     fn install(&mut self, path: &str) -> Result<()> {
         self.raw(&["install", "-r", "-g", path]).map(|_| ())
     }
@@ -491,7 +576,11 @@ impl Device for Android {
     fn setting(&mut self, s: Setting) -> Result<String> {
         Ok(match s {
             Setting::Appearance => {
-                if self.shell("cmd uimode night")?.to_ascii_lowercase().contains("yes") { "dark".into() } else { "light".into() }
+                if self.shell("cmd uimode night")?.to_ascii_lowercase().contains("yes") {
+                    "dark".into()
+                } else {
+                    "light".into()
+                }
             }
             Setting::TextSize => match self.shell("settings get system font_scale")?.trim() {
                 "" | "null" => "1.0".into(),

@@ -276,6 +276,16 @@ pub trait Device: Send {
     fn window_secure(&mut self, _app: &str) -> Result<Option<bool>> {
         Ok(None)
     }
+    /// Save the app's data (sign-in, settings, local database) into the folder `to`, with the app stopped, so
+    /// [`Device::restore_app_data`] can put it back. `Ok(false)` when this device can't (release builds on
+    /// Android, physical iPhones): flows then repeat their setup steps instead.
+    fn save_app_data(&mut self, _app: &str, _to: &std::path::Path) -> Result<bool> {
+        Ok(false)
+    }
+    /// Put back app data saved by [`Device::save_app_data`]; the app is left stopped.
+    fn restore_app_data(&mut self, _app: &str, _from: &std::path::Path) -> Result<bool> {
+        Ok(false)
+    }
     fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>>;
     /// Raw log lines for the given tags (used for logcat network capture).
     fn read_logs(&mut self, _tags: &[String]) -> Result<String> {
@@ -336,4 +346,56 @@ pub fn connect(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -
         Platform::Android => Box::new(android::Android::new(info)?),
         Platform::Ios => Box::new(ios::Ios::new(info)?),
     })
+}
+
+/// Copy a folder tree (files, folders, symlinks). `to` must not exist yet.
+pub fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
+        } else if ft.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Empty a folder, keeping the folder itself.
+pub fn empty_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_and_empties_trees() {
+        let root = std::env::temp_dir().join(format!("graphene-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(a.join("Library/Preferences")).unwrap();
+        std::fs::write(a.join("Library/Preferences/app.plist"), "signed-in").unwrap();
+        std::fs::write(a.join("top.db"), "rows").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("top.db", a.join("link")).unwrap();
+        copy_tree(&a, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("Library/Preferences/app.plist")).unwrap(), "signed-in");
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(b.join("link")).unwrap(), std::path::PathBuf::from("top.db"));
+        empty_dir(&a).unwrap();
+        assert!(a.is_dir() && std::fs::read_dir(&a).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

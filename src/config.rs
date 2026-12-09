@@ -318,11 +318,13 @@ pub struct FlowsConfig {
     /// When a replayed step's element is gone, find it by its other attributes or a close text match, and
     /// update the step in the flow file.
     pub heal: bool,
+    /// Where setup flows named by `setup:` are looked up (also a `setup/` folder next to the flow).
+    pub setup_dir: String,
 }
 
 impl Default for FlowsConfig {
     fn default() -> Self {
-        Self { dir: "graphene/flows".into(), record: true, heal: true }
+        Self { dir: "graphene/flows".into(), record: true, heal: true, setup_dir: "graphene/setup".into() }
     }
 }
 

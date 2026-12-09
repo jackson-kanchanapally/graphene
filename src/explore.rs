@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::device::{Element, Key};
 use crate::flow::Action;
+use crate::map::{self, MapEdge, MapScreen};
 use crate::session::Session;
 use crate::ui::{self, Selector};
 
@@ -21,6 +22,9 @@ pub struct ExploreResult {
     pub screens: usize,
     pub relaunches: usize,
     pub stopped_because: String,
+    /// The screen map updated with what this exploration saw (`graphene/map.md`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_file: Option<String>,
 }
 
 pub struct ExploreOptions {
@@ -67,6 +71,12 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
     // Untried elements left per screen, and taps known to lead to other screens.
     let mut pending: HashMap<String, usize> = HashMap::new();
     let mut edges: HashMap<String, Vec<(Element, String)>> = HashMap::new();
+    // For the screen map: each screen as first seen, the way there from launch, and what was typed on it.
+    let mut seen: Vec<MapScreen> = vec![];
+    let mut route: HashMap<String, Vec<String>> = HashMap::new();
+    let mut typed: HashMap<String, Vec<String>> = HashMap::new();
+    let platform = s.meta.platform.clone();
+    let today = crate::util::now_rfc3339().chars().take(10).collect::<String>();
 
     s.perform(&Action::Launch { clear_state: false });
     let reason = loop {
@@ -95,6 +105,19 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
             continue;
         }
         let sig = ui::signature(&els);
+        if !seen.iter().any(|m| m.signature == sig) {
+            seen.push(MapScreen {
+                platform: platform.clone(),
+                signature: sig.clone(),
+                name: ui::screen_name(&els),
+                route: route.get(&sig).cloned().unwrap_or_default(),
+                // The first screen is the launch screen; later ones are known only when a tap led there.
+                route_known: seen.is_empty() || route.contains_key(&sig),
+                elements: map::elements(&ui::interesting(&els, screen)),
+                leads_to: vec![],
+                seen: today.clone(),
+            });
+        }
         depth = *depth_of.entry(sig.clone()).or_insert(depth);
         let done = tried.entry(sig.clone()).or_default();
 
@@ -139,6 +162,7 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                             )),
                         );
                         actions += 1;
+                        typed.entry(sig.clone()).or_default().push(format!("type into \"{}\"", crate::util::short(&label, 40)));
                     }
                     continue;
                 }
@@ -148,6 +172,12 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                     let after = s.hierarchy().map(|h| ui::signature(&h)).unwrap_or_default();
                     let app_alive = s.device.is_running(&s.app.clone()).unwrap_or(true);
                     if after != sig && app_alive {
+                        if !route.contains_key(&after) {
+                            let mut r = route.get(&sig).cloned().unwrap_or_default();
+                            r.extend(typed.get(&sig).cloned().unwrap_or_default());
+                            r.push(format!("tap \"{}\"", crate::util::short(&label, 40)));
+                            route.insert(after.clone(), r);
+                        }
                         depth_of.entry(after.clone()).or_insert(depth + 1);
                         edges.entry(sig.clone()).or_default().push((e.clone(), after));
                         stuck = 0;
@@ -195,5 +225,32 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
     if !s.quiet {
         eprintln!("■ Exploration finished: {reason}; {} actions, {} screens", actions, tried.len());
     }
-    ExploreResult { actions, screens: tried.len(), relaunches, stopped_because: reason }
+    map::distinct_names(&mut seen);
+    // Where each tap led, by screen name.
+    let names: HashMap<String, String> = seen.iter().map(|m| (m.signature.clone(), m.name.clone())).collect();
+    for m in &mut seen {
+        for (e, to) in edges.get(&m.signature).into_iter().flatten() {
+            let edge = MapEdge { tap: crate::util::short(&e.label(), 40), to: names.get(to).cloned().unwrap_or_else(|| "?".into()) };
+            if !m.leads_to.contains(&edge) {
+                m.leads_to.push(edge);
+            }
+        }
+    }
+    let map_file = if seen.is_empty() {
+        None
+    } else {
+        match map::save(&map::dir(&s.cfg), &s.cfg.project_name(), seen) {
+            Ok(p) => Some(p.display().to_string()),
+            Err(e) => {
+                s.meta.notes.push(format!("Could not save the screen map: {e}"));
+                None
+            }
+        }
+    };
+    if let Some(p) = &map_file {
+        if !s.quiet {
+            eprintln!("  screen map: {p}");
+        }
+    }
+    ExploreResult { actions, screens: tried.len(), relaunches, stopped_because: reason, map_file }
 }

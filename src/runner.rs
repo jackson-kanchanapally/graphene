@@ -2,11 +2,11 @@
 
 use anyhow::{Result, bail};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::flow::{self, Action, Flow};
 use crate::scenario;
-use crate::session::Session;
+use crate::session::{Session, SetupState, StuckStep};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FlowResult {
@@ -23,9 +23,32 @@ pub fn run_flow(s: &mut Session, f: &Flow) -> FlowResult {
 
 /// Run a flow from step `start` (0-based), e.g. to continue after a step was redone by hand.
 pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
+    // A flow that starts from a setup state begins with the app open in that state.
+    let mut start = start;
+    if start == 0 {
+        if let Some(name) = &f.setup {
+            if let Err(why) = prepare(s, name, f.source.as_deref()) {
+                s.set_flow(Some(f.name.clone()), f.feature.clone());
+                if !s.quiet {
+                    eprintln!("▶ {}  ✗ skipped: {why}", f.name);
+                }
+                for a in &f.steps {
+                    s.skip(a);
+                }
+                return FlowResult { name: f.name.clone(), passed: false, steps: 0, failed_step: Some(why), mode: "flow".into() };
+            }
+            // The app is already open in that state: relaunching (or clearing it) would only undo that.
+            start = f.steps.iter().take_while(|a| matches!(a, Action::Stop | Action::Launch { .. })).count();
+        }
+    }
     s.set_flow(Some(f.name.clone()), f.feature.clone());
     if !s.quiet {
-        eprintln!("▶ {}{}", f.name, f.feature.as_ref().map(|x| format!("  [{x}]")).unwrap_or_default());
+        eprintln!(
+            "▶ {}{}{}",
+            f.name,
+            f.feature.as_ref().map(|x| format!("  [{x}]")).unwrap_or_default(),
+            f.setup.as_ref().map(|x| format!("  (from setup \"{x}\")")).unwrap_or_default()
+        );
     }
     let mut failed: Option<String> = None;
     let mut ran = 0;
@@ -40,17 +63,150 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
         let out = s.perform(a);
         ran += 1;
         if !out.ok && failed.is_none() {
-            failed = Some(out.action);
-            // An element that is gone and could not be healed: the driving AI can redo the step by hand.
+            failed = Some(out.action.clone());
+            // An element that is gone and could not be healed: noted with the screen it was looked for on, so the
+            // flow can be repaired after the run (or the driving AI redoes the step by hand).
             let lost = out.error.as_deref().is_some_and(|e| e.contains("not found within"));
             if let (true, Some(path), Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. }) = (lost, &f.source, a)
             {
                 s.pending_heal = Some((path.clone(), i, a.describe(), out.index));
+                let (screen, elements) = s.screen_listing();
+                s.meta.stuck.push(StuckStep {
+                    flow: f.name.clone(),
+                    file: std::fs::canonicalize(path).unwrap_or(path.clone()).display().to_string(),
+                    step: i + 1,
+                    action: out.action.clone(),
+                    run_step: out.index,
+                    screen,
+                    screenshot: out.screenshot.clone(),
+                    elements,
+                });
             }
         }
     }
     s.replaying = None;
     FlowResult { name: f.name.clone(), passed: failed.is_none(), steps: ran, failed_step: failed, mode: "flow".into() }
+}
+
+/// Bring the app into the state the setup flow `name` leaves it in: put back the state saved earlier in this run,
+/// or run the setup flow (once) and save the state it leaves. Leaves the app open.
+fn prepare(s: &mut Session, name: &str, flow_file: Option<&Path>) -> std::result::Result<(), String> {
+    let app = s.app.clone();
+    match s.states.get(name).cloned() {
+        Some(SetupState::Failed(why)) => return Err(why),
+        Some(SetupState::Saved(dir)) => {
+            let t0 = std::time::Instant::now();
+            match s.device.restore_app_data(&app, &dir) {
+                Ok(true) => {
+                    launch_quietly(s, format!("Launch app (setup \"{name}\" restored)"));
+                    // The setup's last check tells whether the restored state is still good (a sign-in can expire).
+                    let ready = setup_flow(s, name, flow_file).ok().and_then(|f| ready_check(&f));
+                    match ready {
+                        Some((sel, ms)) if !s.visible_within(&sel, ms) => {
+                            s.meta.notes.push(format!(
+                                "The saved state of setup \"{name}\" no longer showed {}: ran the setup again.",
+                                sel.describe()
+                            ));
+                        }
+                        _ => {
+                            if !s.quiet {
+                                eprintln!("  ↺ setup \"{name}\" restored in {:.1}s", t0.elapsed().as_secs_f64());
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => s.meta.notes.push(format!("Could not restore setup \"{name}\" ({e:#}): ran the setup again.")),
+            }
+        }
+        Some(SetupState::NotSaved) | None => {}
+    }
+    let f = match setup_flow(s, name, flow_file) {
+        Ok(f) => f,
+        Err(e) => {
+            let why = format!("{e:#}");
+            s.states.insert(name.into(), SetupState::Failed(why.clone()));
+            return Err(why);
+        }
+    };
+    // Marked failed while it runs, so a setup that names itself does not loop.
+    s.states.insert(name.into(), SetupState::Failed(format!("setup \"{name}\" needs itself")));
+    let mut setup = f.clone();
+    setup.name = format!("Setup: {}", f.name);
+    let r = run_flow_from(s, &setup, 0);
+    if !r.passed {
+        let why = format!("setup \"{name}\" failed at: {}", r.failed_step.unwrap_or_default());
+        s.states.insert(name.into(), SetupState::Failed(why.clone()));
+        return Err(why);
+    }
+    // Save the state it leaves, for the next flow that needs it.
+    let dir = s.states_dir().join(crate::util::slug(name));
+    let state = match s.device.save_app_data(&app, &dir) {
+        Ok(true) => {
+            launch_quietly(s, format!("Launch app (setup \"{name}\" saved)"));
+            SetupState::Saved(dir)
+        }
+        Ok(false) => {
+            s.meta.notes.push(format!(
+                "This device can't save app data (Android needs a debug build; physical iPhones can't), so flows using setup \"{name}\" repeat its steps."
+            ));
+            SetupState::NotSaved
+        }
+        Err(e) => {
+            s.meta.notes.push(format!("Could not save the app state after setup \"{name}\" ({e:#}): flows using it repeat its steps."));
+            let _ = s.device.launch(&app, false);
+            SetupState::NotSaved
+        }
+    };
+    s.states.insert(name.into(), state);
+    Ok(())
+}
+
+/// Launch the app as a step of its own that is not recorded: it is not part of any flow.
+fn launch_quietly(s: &mut Session, label: String) {
+    let was = std::mem::replace(&mut s.record, false);
+    s.perform_labeled(&Action::Launch { clear_state: false }, Some(label));
+    s.record = was;
+}
+
+/// The setup flow `name`: a path, or `<name>.yaml` in a `setup/` folder next to the flow or in `flows.setup_dir`.
+fn setup_flow(s: &Session, name: &str, flow_file: Option<&Path>) -> Result<Flow> {
+    let flow_dir = flow_file.and_then(Path::parent).map(Path::to_path_buf);
+    let mut candidates = vec![];
+    if name.ends_with(".yaml") || name.ends_with(".yml") {
+        if let Some(d) = &flow_dir {
+            candidates.push(d.join(name));
+        }
+        candidates.push(s.cfg.resolve(name));
+    } else {
+        let slug = crate::util::slug(name);
+        let dirs: Vec<PathBuf> = flow_dir.iter().map(|d| d.join("setup")).chain([s.cfg.resolve(&s.cfg.flows.setup_dir)]).collect();
+        for d in dirs {
+            for n in [name, slug.as_str()] {
+                for ext in ["yaml", "yml"] {
+                    candidates.push(d.join(format!("{n}.{ext}")));
+                }
+            }
+        }
+    }
+    let Some(path) = candidates.iter().find(|p| p.is_file()) else {
+        bail!(
+            "no setup flow named \"{name}\": put it in {}",
+            candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" or ")
+        );
+    };
+    flow::parse_flow(&std::fs::read_to_string(path)?, Some(path))
+}
+
+/// What a restored state must show: the setup flow's last check.
+fn ready_check(f: &Flow) -> Option<(crate::ui::Selector, u64)> {
+    f.steps.iter().rev().find_map(|a| match a {
+        Action::AssertVisible { target, timeout } | Action::WaitFor { target, timeout } => {
+            Some((target.clone(), timeout.unwrap_or(5000).max(5000)))
+        }
+        _ => None,
+    })
 }
 
 /// Run a plain-English scenario: deterministic when every clause compiles,

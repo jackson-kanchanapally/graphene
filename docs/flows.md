@@ -98,6 +98,41 @@ When an AI drives graphene over MCP, or you run a plain-English scenario, the se
 - An existing flow is never overwritten: the recording is then kept as `recorded-flow.yaml` in the run folder.
 - Exploration and smoke tests are not recorded. Turn recording off with `flows.record: false`, or per session with `graphene_finish {save_flow: false}`.
 
+## Setup flows: log in once, not in every flow
+
+Most flows start the same way: log in, finish onboarding, pick an account. Put those steps in a setup flow and name it with `setup:`:
+
+```yaml
+# graphene/setup/logged-in.yaml
+name: Logged in
+steps:
+  - launch: { clear_state: true }
+  - input: { into: "Email", text: "${TEST_EMAIL}" }
+  - input: { into: "Password", text: "${TEST_PASSWORD}" }
+  - tap: "Sign in"
+  - assert_visible: "Home"        # the last check: what a good state shows
+```
+
+```yaml
+# graphene/flows/cart.yaml
+name: Add to cart
+setup: logged-in
+steps:
+  - tap: "Shop"
+  - tap: "Add to cart"
+  - assert_visible: "Added"
+```
+
+The first flow that names `logged-in` runs the setup flow. graphene then saves the app's data (sign-in, settings, local database) and, before each later flow that names it, puts that data back and launches the app, which skips every setup step. A run of 30 flows that each start with a 40-second login does the login once.
+
+- Setup flows are looked up as `<name>.yaml` in a `setup/` folder next to the flow, then in `flows.setup_dir` (default `graphene/setup`). `setup: path/to/file.yaml` works too. Files in a `setup/` folder are not run as tests by `graphene run <folder>`.
+- After putting the data back, graphene checks the setup flow's last `assert_visible` or `wait_for`. If that is not on screen (a session that expired), it runs the setup flow again and saves the new state.
+- The flow starts with the app open in the setup's state, so `stop` and `launch` steps at the start of the flow are skipped.
+- If the setup flow fails, the flows that need it are skipped with that reason, without trying it again.
+- Saved states only live for the run. Each device of a split run (`--split`) makes its own.
+- Saving app data works on iOS simulators (the app's data folder and its settings) and on Android for debug builds (through `run-as`). On release builds and physical iPhones, graphene says so and runs the setup steps before each flow instead.
+- On iOS simulators the keychain is not part of the saved state. An app that keeps its sign-in token in the keychain stays signed in, but a flow that signs out also signs out the flows after it; the check above then runs the setup again.
+
 ## Self-healing
 
 When a replayed step's element is not on the screen (a label or id changed), graphene waits up to 2.5 s for it, then looks for it by the step's other attributes (an id that stayed while the text changed, or the other way round) or a close text match ("Accesibility" → "Accessibility"). If there is exactly one clear candidate, it taps that, and rewrites that one step in the flow file, keeping the rest of the file and its comments as they are:
@@ -109,7 +144,9 @@ When a replayed step's element is not on the screen (a label or id changed), gra
 
 Only taps, long presses and typing into a field are healed. Assertions never are: a changed text there may be the bug.
 
-When graphene cannot find a clear candidate and an AI is driving over MCP, `graphene_run_flow` stops there and tells it which step to redo. The AI performs that step with `graphene_act` on the right element, graphene writes that element into the step, and the flow continues with `graphene_run_flow {path, from_step}`. If the control is really gone, it is a bug, and the flow stays as it is. `flows.heal: false` turns healing off.
+When graphene cannot find a clear candidate, that flow stops there and the run goes on with the next flow: nothing waits for a person or an AI. The step is listed in the run summary and in `analysis.md` under *Flows to repair*, with the elements that were on screen and a screenshot, so the flow can be fixed afterwards by editing that one step (or reported as a bug if the control is really gone). `analysis.md` ends with the command that re-runs just those files.
+
+An AI driving over MCP can also repair the last such step on the device: it performs it with `graphene_act` on the right element, graphene writes that element into the step, and the flow continues with `graphene_run_flow {path, from_step}`. `flows.heal: false` turns healing off.
 
 ## Plain-English scenarios
 

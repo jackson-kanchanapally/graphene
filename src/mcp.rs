@@ -120,7 +120,7 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_test_scenario",
-            "Test a scenario described in plain English. Clear steps run immediately (no AI needed). If some steps need interpretation, returns a plan so YOU drive them with graphene_screen/graphene_act/graphene_assert (or set use_builtin_ai to let graphene's own agent do it).",
+            "Test a scenario described in plain English. Clear steps run immediately (no AI needed). If some steps need interpretation, the clear steps before the first of them run straight away and the rest comes back as a plan for YOU to drive with graphene_screen/graphene_act/graphene_assert (or set use_builtin_ai to let graphene's own agent do it).",
             json!({
                 "scenario": {"type": "string", "description": "e.g. 'Open the app, tap Sign in, enter \"qa@x.com\" into Email, enter \"secret\" into Password, tap Continue and verify \"Welcome\" is shown'"},
                 "name": {"type": "string"},
@@ -131,7 +131,7 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_run_flow",
-            "Run YAML flow(s) (test cases) from a file/folder path or inline YAML. No AI needed: steps whose element changed are healed (found by their other attributes or a close text match) and updated in the file.",
+            "Run YAML flow(s) (test cases) from a file/folder path or inline YAML: a whole folder in one call is the fast way. No AI needed: steps whose element changed are healed (found by their other attributes or a close text match) and updated in the file. A flow with `setup: <name>` starts from the app state its setup flow leaves (run once, then restored). A step that cannot be found does not stop the run: it is listed with the elements on screen, to repair after.",
             json!({
                 "path": {"type": "string"},
                 "yaml": {"type": "string", "description": "Inline flow YAML (name, feature, steps)"},
@@ -140,8 +140,20 @@ fn tools() -> Value {
             &[]
         ),
         tool(
+            "graphene_run_suite",
+            "Run a folder of flows with no AI and no session, split between every booted device (or the ones named) and run in parallel: the fastest way to run many flows. Returns the status and analysis.md, which holds everything to analyse afterwards. Finish any active session first. It can take minutes for a big suite.",
+            json!({
+                "path": {"type": "string", "description": "Folder or file of flows (default: graphene/flows)"},
+                "devices": {"type": "string", "description": "Comma-separated device names or ids, or `all` (default: all booted devices for the app)"},
+                "platform": {"type": "string", "enum": ["android", "ios"]},
+                "feature": {"type": "string"},
+                "pdf": {"type": "boolean"}
+            }),
+            &[]
+        ),
+        tool(
             "graphene_explore",
-            "Explore the app autonomously without test cases (taps through screens, fills inputs, finds crashes/UI/API issues).",
+            "Explore the app autonomously without test cases (taps through screens, fills inputs, finds crashes/UI/API issues). Also updates the screen map (graphene/map.md: each screen, its elements and how to reach it), from which flows can be written without driving the app.",
             json!({
                 "max_actions": {"type": "integer"},
                 "focus": {"type": "array", "items": {"type": "string"}, "description": "Keywords to prioritise, e.g. the feature name"},
@@ -151,7 +163,7 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_finish",
-            "Finish the session: write findings.md/json, fix prompts and backend logs; optionally build the PDF report. The steps you drove are saved as a replayable flow (graphene/flows/<feature>.yaml) unless one exists.",
+            "Finish the session: write findings.md/json, fix prompts, backend logs and analysis.md (findings grouped by root cause, new vs known, flows to repair: read it to analyse the run); optionally build the PDF report. The steps you drove are saved as a replayable flow (graphene/flows/<feature>.yaml) unless one exists.",
             json!({
                 "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphene.yaml report.pdf)"},
                 "feature": {"type": "string", "description": "Limit the PDF to this feature"},
@@ -538,16 +550,43 @@ impl Server {
                     c.extend(self.screen_content(!r.passed)?);
                     return Ok(c);
                 }
-                s.set_flow(Some(name.clone()), feature);
-                text(format!(
-                    "This scenario needs interpretation, so drive it yourself (you are the tester):\n\n{}\n\nFor each step: call graphene_screen, choose the element number, call graphene_act; verify expected results with graphene_assert; report defects with graphene_report_issue. Call graphene_finish when done.",
-                    compiled.plan()
-                ))
+                // Run the clear steps before the first one that needs interpretation now: the AI only drives the rest.
+                let lead: Vec<Action> = compiled.clauses.iter().map_while(|c| c.action.clone()).collect();
+                if lead.is_empty() {
+                    s.set_flow(Some(name.clone()), feature);
+                    return text(format!(
+                        "This scenario needs interpretation, so drive it yourself (you are the tester):\n\n{}\n\nFor each step: call graphene_screen, choose the element number, call graphene_act; verify expected results with graphene_assert; report defects with graphene_report_issue. Call graphene_finish when done.",
+                        compiled.plan()
+                    ));
+                }
+                let mut steps = lead.clone();
+                if !matches!(steps.first(), Some(Action::Launch { .. })) {
+                    steps.insert(0, Action::Launch { clear_state: false });
+                }
+                let r = runner::run_flow(s, &flow::Flow { name: name.clone(), feature, steps, ..Default::default() });
+                let rest: Vec<String> = compiled.plan().lines().skip(lead.len()).map(str::to_string).collect();
+                let msg = if r.passed {
+                    format!(
+                        "Ran steps 1-{} without AI (passed). Drive the rest yourself (you are the tester), starting from the screen below:\n\n{}\n\nFor each step: choose the element number, call graphene_act; verify expected results with graphene_assert; report defects with graphene_report_issue. Call graphene_finish when done.",
+                        lead.len(),
+                        rest.join("\n")
+                    )
+                } else {
+                    format!(
+                        "Ran the clear steps first and one failed: {}. Look at the screen below: report it if it is a bug, or redo the step with graphene_act. Then drive the rest:\n\n{}",
+                        r.failed_step.unwrap_or_default(),
+                        rest.join("\n")
+                    )
+                };
+                let mut c = vec![json!({"type": "text", "text": msg})];
+                c.extend(self.screen_content(!r.passed)?);
+                Ok(c)
             }
             "graphene_run_flow" => {
                 let s = self.session()?;
                 let from = args.get("from_step").and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
                 let healed_before = s.heals.len();
+                let stuck_before = s.meta.stuck.len();
                 s.pending_heal = None;
                 let mut results = vec![];
                 if let Some(y) = s_arg("yaml") {
@@ -575,6 +614,16 @@ impl Server {
                 let mut extra = String::new();
                 for h in &s.heals[healed_before..] {
                     extra.push_str(&format!("\n↻ {h}"));
+                }
+                let stuck = &s.meta.stuck[stuck_before.min(s.meta.stuck.len())..];
+                if stuck.len() > 1 {
+                    extra.push_str(&format!(
+                        "\n\n{} steps could not find their element; the other flows still ran. Repair them in one go after this call: each is listed in analysis.md (after graphene_finish) with the elements that were on screen, so edit the step in its file, then run just those files again.",
+                        stuck.len()
+                    ));
+                    for st in stuck {
+                        extra.push_str(&format!("\n  ✗ {} step {}: {} (screen \"{}\")", st.file, st.step, st.action, st.screen));
+                    }
                 }
                 if let Some((path, idx, desc, _)) = &s.pending_heal {
                     extra.push_str(&format!(
@@ -608,7 +657,8 @@ impl Server {
                     },
                 );
                 let sum = Self::summary(s);
-                text(format!("Explored {} screens with {} actions ({}).\n\n{sum}", r.screens, r.actions, r.stopped_because))
+                let map = r.map_file.as_ref().map(|p| format!("\nScreen map: {p}")).unwrap_or_default();
+                text(format!("Explored {} screens with {} actions ({}).{map}\n\n{sum}", r.screens, r.actions, r.stopped_because))
             }
             "graphene_finish" => {
                 let mut s = self.session.take().context("no active session")?;
@@ -642,6 +692,19 @@ impl Server {
                 }
                 if let Some(c) = crate::compare::load(&s.dir) {
                     msg.push_str(&format!("\n{}\nDetails: {}/changes.md\n", c.headline(), data.meta.dir));
+                }
+                if !data.meta.stuck.is_empty() {
+                    msg.push_str(&format!(
+                        "\n{} flow step(s) could not find their element: repair them from analysis.md.\n",
+                        data.meta.stuck.len()
+                    ));
+                }
+                if !data.findings.is_empty() || !data.meta.stuck.is_empty() {
+                    msg.push_str(&format!(
+                        "\nTo analyse the run, read {}/{} (root causes, new vs known, repairs, what to re-run).\n",
+                        data.meta.dir,
+                        crate::analysis::FILE
+                    ));
                 }
                 if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
                     let p = crate::report::build(
@@ -685,6 +748,56 @@ impl Server {
                 let p = crate::report::build(&cfg, crate::report::ReportInput { data: &data, run_dir: &dir, feature }, out.as_deref())?;
                 text(format!("PDF written: {}", p.display()))
             }
+            "graphene_run_suite" => {
+                if self.session.is_some() {
+                    bail!("a session is active: call graphene_finish first, then graphene_run_suite");
+                }
+                let path = s_arg("path").unwrap_or_else(|| self.cfg.flows.dir.clone());
+                let mut cmd = std::process::Command::new(std::env::current_exe()?);
+                cmd.current_dir(&self.cfg.root).args(["run", &path, "--split", "--json"]);
+                for (flag, key) in [("-d", "devices"), ("-p", "platform"), ("--feature", "feature")] {
+                    if let Some(v) = s_arg(key) {
+                        cmd.args([flag, &v]);
+                    }
+                }
+                if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
+                    cmd.arg("--pdf");
+                }
+                let out = cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output()?;
+                let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    bail!("the suite did not finish: {}", crate::util::short(err.trim().lines().last().unwrap_or("no output"), 400));
+                };
+                let g = |k: &str| v.get(k).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).unwrap_or_default();
+                let mut msg = format!("Suite {}: {}\nRun folder: {}\n", path, g("status").to_uppercase(), g("run_dir"));
+                if let Some(devs) = v.get("devices").and_then(Value::as_array) {
+                    for d in devs {
+                        msg.push_str(&format!(
+                            "  {} ({}): {}, {} findings\n",
+                            d["device"].as_str().unwrap_or(""),
+                            d["platform"].as_str().unwrap_or(""),
+                            d["status"].as_str().unwrap_or(""),
+                            d["findings"]
+                        ));
+                    }
+                } else if let Some(fs) = v.get("findings").and_then(Value::as_array) {
+                    msg.push_str(&format!("{} findings\n", fs.len()));
+                }
+                if let Some(st) = v.get("stuck").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    msg.push_str(&format!(
+                        "{} flow step(s) could not find their element (listed in analysis.md with what was on screen)\n",
+                        st.len()
+                    ));
+                }
+                if let Some(p) = v.get("pdf").and_then(Value::as_str) {
+                    msg.push_str(&format!("PDF: {p}\n"));
+                }
+                msg.push_str(&format!(
+                    "\nRead {} to analyse the run: root causes, new vs known issues, flows to repair, what to re-run.",
+                    g("analysis_file")
+                ));
+                text(msg)
+            }
             "graphene_verify" => {
                 if self.session.is_some() {
                     bail!("a session is active: call graphene_finish first, then graphene_verify");
@@ -698,8 +811,11 @@ impl Server {
                 text(format!("{}\nStatus: {}\nVerification run: {}", o.message, o.status, o.run_dir.display()))
             }
             "graphene_publish" => {
-                let targets: Vec<String> =
-                    args.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                let targets: Vec<String> = args
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
                 if targets.is_empty() {
                     bail!("targets is required (github, jira, slack)");
                 }

@@ -63,10 +63,11 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 | `graphene_assert` | Visible or not visible, or an API call made with a given status |
 | `graphene_report_issue` | Record a defect the model saw (client → fix prompt, backend → logs attached) |
 | `graphene_network` | Recent (failed) API calls |
-| `graphene_test_scenario` | Plain-English scenario. Clear steps run directly, unclear ones come back as a plan for the model to drive |
-| `graphene_run_flow` | YAML flows (path or inline) |
-| `graphene_explore` | Autonomous exploration |
-| `graphene_finish` | Write findings and fix prompts, optional PDF. Says what changed since the previous run of the same test |
+| `graphene_test_scenario` | Plain-English scenario. Clear steps run directly; from the first unclear one, the rest comes back as a plan for the model to drive, with the current screen |
+| `graphene_run_flow` | YAML flows (path, folder or inline). Steps that cannot find their element are listed for repair and the run goes on |
+| `graphene_run_suite` | A folder of flows split between every booted device and run in parallel, with no session and no AI. Returns the status and `analysis.md` |
+| `graphene_explore` | Autonomous exploration; updates the screen map `graphene/map.md` |
+| `graphene_finish` | Write findings, fix prompts and `analysis.md`, optional PDF. Says what changed since the previous run of the same test |
 | `graphene_report` | PDF for an existing run |
 | `graphene_verify` | After a fix: replay the flow that found an issue and mark it verified or still present |
 | `graphene_publish` | Send a run's findings to GitHub or Jira issues, or its summary to Slack |

@@ -4,6 +4,7 @@
 #![cfg_attr(not(feature = "proxy"), allow(dead_code))]
 
 mod agent;
+mod analysis;
 mod checks;
 mod compare;
 mod config;
@@ -13,6 +14,7 @@ mod explore;
 mod findings;
 mod flow;
 mod integrate;
+mod map;
 mod matrix;
 mod mcp;
 mod network;
@@ -115,6 +117,9 @@ enum Cmd {
         /// Use the AI agent even when every step compiles
         #[arg(long)]
         ai: bool,
+        /// Split the files between devices and run the parts in parallel (with `-d "a,b"`, or every booted device)
+        #[arg(long)]
+        split: bool,
         #[command(flatten)]
         opts: RunOpts,
     },
@@ -127,7 +132,8 @@ enum Cmd {
         #[command(flatten)]
         opts: RunOpts,
     },
-    /// Explore the app without test cases
+    /// Explore the app without test cases; also updates the screen map (graphene/map.md) flows can be written from
+    #[command(visible_alias = "map")]
     Explore {
         #[arg(long)]
         max_actions: Option<usize>,
@@ -322,6 +328,8 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
             "status": data.meta.status,
             "run_dir": dir,
             "findings_file": dir.join("findings.md"),
+            "analysis_file": dir.join(analysis::FILE),
+            "stuck": data.meta.stuck,
             "pdf": pdf,
             "steps": {"total": data.steps.len(), "failed": data.steps.iter().filter(|s| s.status == session::StepStatus::Failed).count()},
             "flows": flows,
@@ -368,10 +376,17 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
     for n in flow_notes(data) {
         eprintln!("\n{n}");
     }
+    if !data.meta.stuck.is_empty() {
+        eprintln!("\n{} flow step(s) could not find their element; the run went on without them:", data.meta.stuck.len());
+        for st in &data.meta.stuck {
+            eprintln!("  ✗ {} step {} ({}): {}", st.file, st.step, st.flow, st.action);
+        }
+    }
     if dir.join("changes.md").is_file() {
         eprintln!("changes:  {}", dir.join("changes.md").display());
     }
     eprintln!("\nfindings: {}", dir.join("findings.md").display());
+    eprintln!("analysis: {}", dir.join(analysis::FILE).display());
     if let Some(p) = pdf {
         eprintln!("pdf:      {}", p.display());
     }
@@ -396,6 +411,15 @@ fn flow_notes(data: &RunData) -> Vec<String> {
 
 fn real_main(cli: Cli) -> Result<i32> {
     let cfg = Config::load(cli.config.as_deref())?;
+    // `run --split`: this process hands a share of the files to one graphene per device (see matrix.rs).
+    if let Cmd::Run { split: true, opts, .. } = &cli.cmd {
+        if std::env::var_os("GRAPHENE_SHARD").is_none() {
+            let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or("all"), opts.platform)?;
+            if devices.len() > 1 {
+                return matrix::run(&cfg, devices, opts.json, opts.pdf, true);
+            }
+        }
+    }
     match cli.cmd {
         Cmd::Init { harness, force } => {
             for h in &harness {
@@ -432,13 +456,20 @@ fn real_main(cli: Cli) -> Result<i32> {
             if matrix::is_multi(opts.device.as_deref()) =>
         {
             let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or_default(), opts.platform)?;
-            matrix::run(&cfg, devices, opts.json, opts.pdf)
+            matrix::run(&cfg, devices, opts.json, opts.pdf, false)
         }
-        Cmd::Run { paths, ai, variants, opts } => {
+        Cmd::Run { paths, ai, variants, opts, .. } => {
             let files = flow::collect_files(&paths);
             if files.is_empty() {
                 anyhow::bail!("no flow/scenario files found in {:?}", paths);
             }
+            // Named after the whole set, so every device's part of a split run has the same name.
+            let default_name =
+                files.first().and_then(|f| f.file_stem()).map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "run".into());
+            let files = match std::env::var("GRAPHENE_SHARD").ok().and_then(|v| matrix::parse_shard(&v)) {
+                Some((i, n)) => matrix::shard(&files, i, n),
+                None => files,
+            };
             // Check the variant names before starting.
             let variants: Vec<(String, Vec<(device::Setting, String)>)> = variants
                 .iter()
@@ -448,12 +479,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                     settings.map(|s| (v, s))
                 })
                 .collect::<Result<_>>()?;
-            let mut s = start(
-                &cfg,
-                &opts,
-                files.first().and_then(|f| f.file_stem()).map(|x| x.to_string_lossy().to_string()).as_deref().unwrap_or("run"),
-                "flows",
-            )?;
+            let mut s = start(&cfg, &opts, &default_name, "flows")?;
             let mut results = vec![];
             let passes = if variants.is_empty() { vec![(String::new(), vec![])] } else { variants };
             for (variant, settings) in &passes {
@@ -625,7 +651,12 @@ fn real_main(cli: Cli) -> Result<i32> {
             };
             let o = verify::verify(&cfg, &run, &finding, StartOptions { device, ..Default::default() })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&json!({"finding": finding, "status": o.status, "message": o.message, "run_dir": o.run_dir}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"finding": finding, "status": o.status, "message": o.message, "run_dir": o.run_dir})
+                    )?
+                );
             } else {
                 println!("{}", o.message);
             }
@@ -642,8 +673,9 @@ fn real_main(cli: Cli) -> Result<i32> {
                     let d = RunData::load(&b)?;
                     (b, d)
                 }
-                None => compare::previous_run(run.parent().unwrap_or(&cfg.output_root()), &cur)
-                    .ok_or_else(|| anyhow::anyhow!("no earlier run of \"{}\" to compare with (use --against <run folder>)", cur.meta.name))?,
+                None => compare::previous_run(run.parent().unwrap_or(&cfg.output_root()), &cur).ok_or_else(|| {
+                    anyhow::anyhow!("no earlier run of \"{}\" to compare with (use --against <run folder>)", cur.meta.name)
+                })?,
             };
             let c = compare::compare(&base, &base_dir, &cur, &compare::load_api(&base_dir), &compare::load_api(&run));
             compare::write(&run, &c)?;
@@ -679,7 +711,10 @@ fn setup_capture(cfg: &Config, device: Option<&str>) -> Result<i32> {
             .filter(|d| device.is_none_or(|w| d.id == w || d.name.eq_ignore_ascii_case(w)))
             .collect();
         if sims.is_empty() {
-            anyhow::bail!("no booted iOS simulator{}: boot one (`xcrun simctl boot <name>`) and run this again", device.map(|d| format!(" matches `{d}`")).unwrap_or_default());
+            anyhow::bail!(
+                "no booted iOS simulator{}: boot one (`xcrun simctl boot <name>`) and run this again",
+                device.map(|d| format!(" matches `{d}`")).unwrap_or_default()
+            );
         }
         for s in &sims {
             let mut d = device::connect(cfg, Some(Platform::Ios), Some(&s.id))?;
@@ -745,12 +780,7 @@ fn doctor(cfg: &Config) -> Result<i32> {
     }
     for d in devices.iter().filter(|d| d.platform == Platform::Ios && d.kind == "simulator") {
         let ready = network::macproxy::ca_marker(&d.id).is_file();
-        println!(
-            "{} iOS API capture on {}{}",
-            ok(ready),
-            d.name,
-            if ready { "" } else { " — run `graphene setup-capture` once" }
-        );
+        println!("{} iOS API capture on {}{}", ok(ready), d.name, if ready { "" } else { " — run `graphene setup-capture` once" });
     }
     let ai = agent::configured(&cfg.ai);
     println!(

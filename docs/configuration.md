@@ -45,6 +45,7 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 | `flows.dir` | `graphene/flows` | Where recorded flows are saved |
 | `flows.record` | true | Save AI-driven and plain-English sessions as replayable flows |
 | `flows.heal` | true | Heal replayed steps whose element changed, and update the flow file |
+| `flows.setup_dir` | `graphene/setup` | Where setup flows named by `setup:` are found (also a `setup/` folder next to the flow) |
 | `explore.max_actions` | 60 | |
 | `explore.max_depth` | 6 | |
 | `explore.max_minutes` | 10 | |

@@ -95,6 +95,40 @@ pub struct RunMeta {
     /// This session recorded as a flow (MCP-driven and plain-English sessions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<String>,
+    /// Flow steps whose element was gone and could not be healed. The run went on; each one is repaired after it
+    /// (see analysis.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck: Vec<StuckStep>,
+}
+
+/// A flow step that could not find its element, even by a close match: the flow is out of date or the control is
+/// really gone. Holds what is needed to repair the flow without going back to the device.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StuckStep {
+    pub flow: String,
+    /// The flow file.
+    pub file: String,
+    /// The step's number in the flow file (1-based).
+    pub step: usize,
+    pub action: String,
+    /// The run step it failed as.
+    pub run_step: usize,
+    pub screen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
+    /// The elements on screen when the step gave up, as `graphene inspect` lists them.
+    pub elements: String,
+}
+
+/// A setup flow's app state in this run (see `setup:` in flows).
+#[derive(Debug, Clone)]
+pub enum SetupState {
+    /// Saved: put back before each flow that needs it.
+    Saved(PathBuf),
+    /// Ran and passed, but this device can't save app data: flows run the setup steps again.
+    NotSaved,
+    /// The setup flow failed (or is running): flows that need it are skipped with this reason.
+    Failed(String),
 }
 
 /// Persisted as `run.json`; everything reports are built from.
@@ -173,6 +207,8 @@ pub struct Session {
     pub pending_heal: Option<(PathBuf, usize, String, usize)>,
     /// Steps healed in this session, for the summary.
     pub heals: Vec<String>,
+    /// Setup states made in this run, by setup name.
+    pub states: std::collections::HashMap<String, SetupState>,
     /// Where this session was saved as a flow.
     pub saved_flow: Option<PathBuf>,
     checked_screens: HashSet<String>,
@@ -300,6 +336,7 @@ impl Session {
             healable: false,
             pending_heal: None,
             heals: vec![],
+            states: Default::default(),
             saved_flow: None,
             checked_screens: HashSet::new(),
             secrets: vec![],
@@ -491,6 +528,8 @@ impl Session {
         let (path, idx, desc, failed_step) = self.pending_heal.clone()?;
         let (_, sel) = self.last_target.clone()?;
         self.pending_heal = None;
+        let file = path.display().to_string();
+        self.meta.stuck.retain(|st| !(st.file == file && st.step == idx + 1));
         // The step failed because the flow was out of date, not the app: drop that failure.
         self.findings.remove(|f| f.category == Category::Functional && f.step == Some(failed_step) && f.title.starts_with("Step failed"));
         if let Some(rec) = self.steps.get_mut(failed_step.wrapping_sub(1)) {
@@ -670,7 +709,7 @@ impl Session {
                 // Wait for first meaningful, stable screen.
                 let deadline = t0 + Duration::from_millis(self.cfg.timeouts.launch_ms);
                 loop {
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(100));
                     let els = self.device.hierarchy().unwrap_or_default();
                     if els.iter().filter(|e| e.clickable || !e.text.is_empty()).count() >= 2 || Instant::now() > deadline {
                         break;
@@ -881,7 +920,10 @@ impl Session {
         }
         self.last_target = None;
         self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
+        let profile = std::env::var_os("GRAPHENE_PROFILE").is_some();
+        let mut marks: Vec<(&str, Instant)> = vec![("start", t0)];
         let res = self.exec(action);
+        marks.push(("action", Instant::now()));
         self.healable = false;
         self.record_step(action, res.is_ok());
         if action.mutates() {
@@ -890,7 +932,13 @@ impl Session {
         let mut new_findings = vec![];
 
         // Observe the resulting screen.
-        let els = if action.mutates() { self.settle(before) } else { self.hierarchy() }.unwrap_or_default();
+        // After stopping the app the screen is the home screen: nothing of the app to wait for or check.
+        let els = match action {
+            Action::Stop => vec![],
+            a if a.mutates() => self.settle(before).unwrap_or_default(),
+            _ => self.hierarchy().unwrap_or_default(),
+        };
+        marks.push(("settle", Instant::now()));
         let screen_name = ui::screen_name(&els);
         let failed = res.is_err();
         let mark = res.as_ref().ok().cloned().flatten();
@@ -916,15 +964,17 @@ impl Session {
             status: if failed { StepStatus::Failed } else { StepStatus::Passed },
             duration_ms: 0,
             screenshot: screenshot.clone(),
-            screen: Some(screen_name.clone()),
+            screen: (!els.is_empty()).then(|| screen_name.clone()),
             error: res.as_ref().err().map(|e| format!("{e:#}")),
             findings: vec![],
             started_ms,
             controls,
         });
 
+        marks.push(("evidence", Instant::now()));
         // Network triage for calls made during this step.
         new_findings.extend(self.poll_network(Some(index)));
+        marks.push(("network", Instant::now()));
         // Crashes / ANRs.
         if action.mutates() && !matches!(action, Action::Stop) {
             // Back/Home/links may legitimately leave the app: only real crash reports count then.
@@ -934,6 +984,7 @@ impl Session {
             );
             new_findings.extend(self.check_crashes(index, may_leave));
         }
+        marks.push(("crashes", Instant::now()));
         // UI heuristics once per distinct screen (or when asked).
         if !els.is_empty() {
             let sig = ui::signature(&els) + &texts(&els);
@@ -941,6 +992,7 @@ impl Session {
                 new_findings.extend(self.run_ui_checks(&els, index, matches!(action, Action::CheckUi)));
             }
         }
+        marks.push(("ui checks", Instant::now()));
         // Security and speed.
         if !failed {
             new_findings.extend(self.step_checks(action, &els, index, t0.elapsed().as_millis() as u64));
@@ -948,6 +1000,12 @@ impl Session {
         // Functional failure, attributed to the backend when an API failure explains it.
         if let Err(e) = &res {
             new_findings.extend(self.functional_failure(index, &desc, &format!("{e:#}")));
+        }
+        marks.push(("checks", Instant::now()));
+        if profile {
+            let parts: Vec<String> =
+                marks.windows(2).map(|w| format!("{} {}", w[1].0, w[1].1.duration_since(w[0].1).as_millis())).collect();
+            eprintln!("       ⏱ {} ms: {}", t0.elapsed().as_millis(), parts.join(" · "));
         }
 
         if let Some(s) = self.steps.last_mut() {
@@ -1295,6 +1353,26 @@ impl Session {
     }
 
     /// Numbered listing of the current screen; stores it for element selectors.
+    /// Is `sel` on screen within `ms`? Records no step and no finding.
+    pub fn visible_within(&mut self, sel: &Selector, ms: u64) -> bool {
+        let was = std::mem::replace(&mut self.healable, false);
+        let found = self.resolve(sel, ms).is_ok_and(|(e, _)| e.is_some());
+        self.healable = was;
+        found
+    }
+
+    /// The current screen's name and its elements as a numbered listing.
+    pub fn screen_listing(&mut self) -> (String, String) {
+        let els = self.hierarchy().unwrap_or_default();
+        let screen = self.screen_size().unwrap_or((1080, 2400));
+        (ui::screen_name(&els), ui::listing(&ui::interesting(&els, screen)))
+    }
+
+    /// Where this run keeps saved app states (removed when the run finishes).
+    pub fn states_dir(&self) -> PathBuf {
+        self.dir.join(".states")
+    }
+
     pub fn describe_screen(&mut self) -> Result<String> {
         self.cache = None;
         let els = self.hierarchy()?;
@@ -1531,13 +1609,15 @@ impl Session {
         }
         self.restore_device();
         self.final_checks();
-        let api = compare::api_calls(&self.net.all().into_iter().filter(|e| network::is_relevant(e, &self.cfg.network)).collect::<Vec<_>>());
+        let api =
+            compare::api_calls(&self.net.all().into_iter().filter(|e| network::is_relevant(e, &self.cfg.network)).collect::<Vec<_>>());
         if !api.is_empty() {
             let _ = std::fs::write(self.dir.join("api.json"), serde_json::to_vec_pretty(&api).unwrap_or_default());
         }
         self.net.stop(self.device.as_mut());
         self.evidence.flush();
         self.save_recording();
+        let _ = std::fs::remove_dir_all(self.states_dir());
         self.finished = true;
         self.meta.finished_at = Some(util::now_rfc3339());
         self.meta.duration_ms = self.started.elapsed().as_millis() as u64;
@@ -1563,6 +1643,7 @@ impl Session {
             serde_json::Value::String(format!("{} ({}, {})", self.meta.device, self.meta.os_version, self.meta.device_id));
         findings::write_files(&self.dir, &meta_json, &self.findings)?;
         let _ = std::fs::write(self.dir.join("junit.xml"), crate::publish::junit(&data));
+        let _ = crate::analysis::write(&self.dir, &data);
         Ok(data)
     }
 

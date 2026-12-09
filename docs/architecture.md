@@ -22,7 +22,9 @@ Around a run:
 |---|---|
 | `compare.rs` | Compares a run with the previous run of the same test (findings by fingerprint, steps, screens, timings, API shapes) → `changes.md/json` |
 | `security.rs` | Scans app logs and API traffic for secrets, card numbers, plain HTTP and secrets in URLs |
-| `matrix.rs` | Runs one command on several devices as child processes and combines their runs |
+| `matrix.rs` | Runs one command on several devices as child processes and combines their runs; with `run --split`, each device runs its share of the flows (balanced by step count) |
+| `analysis.rs` | `analysis.md`: findings grouped by root cause, new vs known, flows to repair, what to re-run (read by the AI after the run) |
+| `map.rs` | The screen map (`graphene/map.json` and `map.md`) built by exploration: screens, elements, routes from launch |
 | `publish.rs` | JUnit XML, GitHub (via `gh`) and Jira issues, Slack summaries |
 | `verify.rs` | Replays the flow behind a finding and records whether it is fixed |
 | `network/macproxy.rs` | Saves, sets and restores the Mac's proxy for iOS simulator capture, with a watchdog for crashes |

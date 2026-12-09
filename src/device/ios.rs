@@ -17,6 +17,13 @@ const IDB_HINT: &str =
 /// Where idb looks for idb_companion when not told; Homebrew on Apple Silicon installs to /opt/homebrew/bin instead.
 const IDB_DEFAULT_COMPANION: &str = "/usr/local/bin/idb_companion";
 
+/// Where the app's settings are saved next to a copy of its data folder.
+fn prefs_file(data_copy: &std::path::Path) -> std::path::PathBuf {
+    let mut p = data_copy.as_os_str().to_owned();
+    p.push(".prefs.plist");
+    p.into()
+}
+
 /// idb_companion on PATH or in a Homebrew prefix (GUI-launched harnesses may not have /opt/homebrew/bin on PATH).
 pub fn idb_companion() -> Option<std::path::PathBuf> {
     util::which("idb_companion")
@@ -176,6 +183,8 @@ pub struct Ios {
     /// the test runs, for leak checks. Reading the log afterwards (`log show`) takes ~20 s.
     console_files: Vec<std::path::PathBuf>,
     log_stream: Option<(std::process::Child, std::path::PathBuf)>,
+    /// Data folders looked up, by app (a lookup costs a simctl call).
+    containers: std::collections::HashMap<String, std::path::PathBuf>,
 }
 
 impl Drop for Ios {
@@ -204,6 +213,7 @@ impl Ios {
             idb_server: None,
             console_files: vec![],
             log_stream: None,
+            containers: Default::default(),
         })
     }
 
@@ -228,6 +238,22 @@ impl Ios {
         if let Ok(c) = child {
             self.log_stream = Some((c, path));
         }
+    }
+
+    /// The app's data folder on the Mac (simulators only; physical devices: `None`).
+    fn data_container(&mut self, app: &str) -> Result<Option<std::path::PathBuf>> {
+        if !self.sim() {
+            return Ok(None);
+        }
+        if let Some(p) = self.containers.get(app).filter(|p| p.is_dir()) {
+            return Ok(Some(p.clone()));
+        }
+        let p = std::path::PathBuf::from(self.simctl(&["get_app_container", &self.info.id.clone(), app, "data"])?.trim());
+        if !p.is_dir() {
+            return Ok(None);
+        }
+        self.containers.insert(app.to_string(), p.clone());
+        Ok(Some(p))
     }
 
     fn sim(&self) -> bool {
@@ -479,6 +505,37 @@ impl Device for Ios {
         } else {
             self.idb(&["terminate", app]).map(|_| ())
         }
+    }
+
+    fn save_app_data(&mut self, app: &str, to: &std::path::Path) -> Result<bool> {
+        let Some(data) = self.data_container(app)? else { return Ok(false) };
+        self.stop(app)?;
+        if to.exists() {
+            std::fs::remove_dir_all(to)?;
+        }
+        super::copy_tree(&data, to).with_context(|| format!("copying {}", data.display()))?;
+        // Settings (UserDefaults) are cached by the simulator's preferences daemon, so they are saved through it.
+        let prefs = prefs_file(to);
+        let id = self.info.id.clone();
+        if self.simctl(&["spawn", &id, "defaults", "export", app, &prefs.to_string_lossy()]).is_err() {
+            let _ = std::fs::remove_file(&prefs);
+        }
+        Ok(true)
+    }
+
+    fn restore_app_data(&mut self, app: &str, from: &std::path::Path) -> Result<bool> {
+        let Some(data) = self.data_container(app)? else { return Ok(false) };
+        self.stop(app)?;
+        super::empty_dir(&data)?;
+        super::copy_tree(from, &data).with_context(|| format!("restoring {}", data.display()))?;
+        let prefs = prefs_file(from);
+        let id = self.info.id.clone();
+        if prefs.is_file() {
+            self.simctl(&["spawn", &id, "defaults", "import", app, &prefs.to_string_lossy()])?;
+        } else {
+            let _ = self.simctl(&["spawn", &id, "defaults", "delete", app]);
+        }
+        Ok(true)
     }
 
     fn install(&mut self, path: &str) -> Result<()> {

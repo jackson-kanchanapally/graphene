@@ -39,7 +39,7 @@ $ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and 
 | **Checks no screenshot can show** | Network: offline, slow 3G/2G and injected server errors (`network:` steps). Device settings: dark mode, largest text, landscape (`device:` steps, or `--variants dark,large-text` to run everything once per setting). Security: secrets and card numbers in app logs, plain HTTP, tokens in URLs, sensitive Android screens not hidden in the app switcher. Performance: launch time, slow screens, memory growth |
 | **Many devices at once** | `-d "iPhone 17,Pixel 9"` (or `-d all`) runs on each device in parallel and writes one combined report: issues on every device versus only some |
 | **Results where the team works** | GitHub and Jira issues (deduplicated across runs), a Slack summary, `junit.xml` in every run for CI, and `graphene verify GF-003` (`/graphene fix GF-003`) to re-test a fix and mark the issue verified |
-| **Fast** | Smart waits (no fixed sleeps), screen-settle detection, cached hierarchy reads, screenshots encoded in the background |
+| **Fast** | Runs need no AI: the AI plans before and analyses after. Log in once per run (`setup:`), split a suite between devices (`--split`), and never stop for a broken step. Smart waits, screen-settle detection, screenshots encoded in the background |
 
 ## Install
 
@@ -65,6 +65,7 @@ graphene test "tap 'Sign in', enter 'qa@x.com' into Email, enter 'secret' into P
 graphene run graphene/flows --pdf --feature Authentication
 graphene explore --focus checkout --minutes 5
 graphene run graphene/flows --variants dark,large-text   # once per device setting
+graphene run graphene/flows --split                      # share the flows between every booted device
 graphene smoke -d "iPhone 17,emulator-5554"              # several devices, one report
 graphene verify GF-003                                   # after a fix: re-test and mark it verified
 graphene publish github slack                            # issues for the team, summary to Slack
@@ -75,6 +76,7 @@ Each run writes a folder under `test-findings/`:
 ```
 test-findings/20261208-184024-login/
 ├── findings.md            # the issue list (open this first)
+├── analysis.md            # for the AI after the run: root causes, new vs known, flows to repair, what to re-run
 ├── findings.json
 ├── run.json               # full run data (used to rebuild reports)
 ├── changes.md             # what changed since the previous run of the same test
@@ -127,6 +129,23 @@ All steps are listed in [docs/flows.md](docs/flows.md).
 ### 3. Exploration (no test cases)
 `graphene explore` fingerprints each screen and taps every untried control, focus keywords first. It fills inputs, backtracks using the routes it has learned, relaunches after crashes and never touches dangerous controls (log out, delete, pay… configurable). Every action is checked like any other step.
 
+Each exploration also updates the screen map, `graphene/map.md`: every screen it reached, the way there from launch, and its buttons, fields and texts with their ids. `graphene map` is the same command.
+
+## Fast: AI before and after the run, not during it
+
+An AI that drives the app one step at a time spends most of the run waiting for the model. graphene splits the work so the run itself needs no AI:
+
+1. **Plan** (AI, no device): the AI writes YAML flows from the app's code and `graphene/map.md`, with shared login or onboarding steps in a setup flow (`setup: logged-in`).
+2. **Run** (no AI): `graphene run graphene/flows --split` splits the flows between every booted device and runs them in parallel. Each device logs in once and restores that state before each flow. A step whose element is gone is noted and skipped, and the run goes on.
+3. **Analyse** (AI, one read): every run writes `analysis.md`: findings grouped by root cause, new versus already known, flows to repair with the elements that were on screen, screens to look over, and the command that re-runs only what failed.
+
+```sh
+graphene map --minutes 5                      # once: the screen map the flows are written from
+graphene run graphene/flows --split --json    # every booted emulator and simulator, in parallel
+```
+
+More devices make it faster: start more emulators of the same image with `emulator -avd <name> -read-only`, or clone a simulator with `xcrun simctl clone <device> <name>` and boot it. From an AI harness, `graphene_run_suite` does step 2 in one call. Set `GRAPHENE_PROFILE=1` to print how long each part of each step takes.
+
 ## Using it from AI harnesses
 
 `graphene init` writes the config for every supported harness in your repo:
@@ -161,7 +180,7 @@ Then use `/graphene` (`$graphene` in Codex) with a verb and what it applies to:
 
 `pdf` builds from the newest run that tested the feature. A test report uses the `report.pdf` layout; any other document (release notes, a QA sign-off, a bug list for the API team) is written by your agent from the findings and rendered in the same branded PDF, followed by the test status and known issues. Plain requests work too: *"Test the checkout flow with graphene on the Android emulator, report issues and give me the PDF."*
 
-MCP tools: `graphene_start`, `graphene_screen` (numbered elements, screenshot on request), `graphene_act`, `graphene_assert`, `graphene_report_issue`, `graphene_network`, `graphene_test_scenario`, `graphene_run_flow`, `graphene_explore`, `graphene_finish`, `graphene_report`, `graphene_verify`, `graphene_publish`, `graphene_devices`. Prompts: `test_feature`, `explore_app`. See [docs/integrations.md](docs/integrations.md).
+MCP tools: `graphene_start`, `graphene_screen` (numbered elements, screenshot on request), `graphene_act`, `graphene_assert`, `graphene_report_issue`, `graphene_network`, `graphene_test_scenario`, `graphene_run_flow`, `graphene_run_suite`, `graphene_explore`, `graphene_finish`, `graphene_report`, `graphene_verify`, `graphene_publish`, `graphene_devices`. Prompts: `test_feature`, `explore_app`. See [docs/integrations.md](docs/integrations.md).
 
 ## API capture: client vs backend
 
