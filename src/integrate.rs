@@ -10,7 +10,7 @@ const SKILL: &str = include_str!("../integrations/SKILL.md");
 const AGENTS_SECTION: &str = include_str!("../integrations/AGENTS.section.md");
 /// Plain text only: it goes into TOML and YAML unescaped.
 const COMMAND_DESCRIPTION: &str =
-    "Test the mobile app or make a PDF with graphene (test, pdf, explore, run, bug, findings, fix, devices, help)";
+    "Test the mobile app or make a PDF with graphene (test, pdf, explore, run, bug, findings, fix, compare, publish, devices, help)";
 const CONFIG_TEMPLATE: &str = include_str!("../graphene.example.yaml");
 const EXAMPLE_FLOW: &str = include_str!("../examples/flows/login.yaml");
 const EXAMPLE_SCENARIO: &str = include_str!("../examples/scenarios/checkout.md");

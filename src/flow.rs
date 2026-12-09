@@ -95,6 +95,10 @@ pub enum Action {
     },
     CheckUi,
     Note(String),
+    /// Simulate a network condition for the rest of the test (offline, slow, failing endpoints).
+    Network(crate::network::Condition),
+    /// Change device settings for the rest of the test (dark mode, text size, orientation); restored at the end.
+    Device(Vec<(crate::device::Setting, String)>),
 }
 
 /// What secret text is shown as.
@@ -146,6 +150,11 @@ impl Action {
             ),
             Action::CheckUi => "Run UI checks".into(),
             Action::Note(n) => n.clone(),
+            Action::Network(c) => c.describe(),
+            Action::Device(changes) => format!(
+                "Set {}",
+                changes.iter().map(|(s, v)| format!("{} to {v}", s.name())).collect::<Vec<_>>().join(", ")
+            ),
         }
     }
 
@@ -331,8 +340,71 @@ pub fn parse_step(step: &Value) -> Result<Action> {
             timeout,
         },
         "check_ui" | "check" | "assert_no_ui_issues" => Action::CheckUi,
+        "network" => Action::Network(parse_condition(&val)?),
+        "device" | "device_settings" | "settings" => Action::Device(parse_settings(&val)?),
         "note" | "comment" | "step" => Action::Note(val.as_str().unwrap_or("").into()),
         other => bail!("unknown step `{other}`"),
+    })
+}
+
+/// `offline`, `online`, `slow` / `3g`, `2g`, `{ latency: 800ms, kbps: 100 }`, `{ fail: "/orders", status: 503 }`.
+pub fn parse_condition(v: &Value) -> Result<crate::network::Condition> {
+    use crate::network::Condition;
+    if let Some(s) = v.as_str() {
+        return Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "offline" | "off" | "none" | "airplane" => Condition::Offline,
+            "online" | "normal" | "on" | "reset" | "wifi" => Condition::Normal,
+            "slow" | "3g" => Condition::Slow { latency_ms: 400, kbps: 50 },
+            "2g" | "edge" | "very_slow" => Condition::Slow { latency_ms: 1500, kbps: 10 },
+            o => bail!("unknown network condition `{o}` (offline, online, slow, 3g, 2g, or {{ fail: \"/path\", status: 503 }})"),
+        });
+    }
+    if let Some(part) = get_str(v, "fail") {
+        let status = get(v, "status").and_then(Value::as_u64).unwrap_or(500) as u16;
+        return Ok(Condition::Fail { url_contains: part, status });
+    }
+    if get(v, "latency").is_some() || get(v, "kbps").is_some() {
+        return Ok(Condition::Slow {
+            latency_ms: get(v, "latency").and_then(parse_ms).unwrap_or(0),
+            kbps: get(v, "kbps").and_then(Value::as_u64).unwrap_or(0),
+        });
+    }
+    bail!("network needs offline, online, slow, or {{ fail: \"/path\", status: 503 }}")
+}
+
+/// `{ appearance: dark, text_size: largest, orientation: landscape }`, or a single word: `dark`, `light`,
+/// `large_text`, `landscape`, `portrait`, `default`.
+pub fn parse_settings(v: &Value) -> Result<Vec<(crate::device::Setting, String)>> {
+    use crate::device::Setting;
+    if let Some(s) = v.as_str() {
+        return preset(s);
+    }
+    let mut out = vec![];
+    for (key, setting) in [("appearance", Setting::Appearance), ("text_size", Setting::TextSize), ("orientation", Setting::Orientation)] {
+        if let Some(x) = get_str(v, key) {
+            out.push((setting, x));
+        }
+    }
+    if out.is_empty() {
+        bail!("device needs appearance, text_size or orientation, e.g. `device: {{ appearance: dark, text_size: largest }}`");
+    }
+    Ok(out)
+}
+
+/// The settings behind a short name, as used by `device: dark` and `--variants`.
+pub fn preset(name: &str) -> Result<Vec<(crate::device::Setting, String)>> {
+    use crate::device::Setting;
+    let n = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    Ok(match n.as_str() {
+        "dark" | "dark-mode" => vec![(Setting::Appearance, "dark".into())],
+        "light" | "light-mode" => vec![(Setting::Appearance, "light".into())],
+        "large-text" | "largest-text" | "big-text" | "text-largest" => vec![(Setting::TextSize, "largest".into())],
+        "larger-text" | "text-larger" => vec![(Setting::TextSize, "larger".into())],
+        "small-text" | "text-small" => vec![(Setting::TextSize, "smallest".into())],
+        "landscape" => vec![(Setting::Orientation, "landscape".into())],
+        "portrait" => vec![(Setting::Orientation, "portrait".into())],
+        "default" | "defaults" => vec![(Setting::Appearance, "light".into()), (Setting::TextSize, "default".into())],
+        o => bail!("unknown device setting `{o}` (dark, light, large-text, larger-text, small-text, landscape, portrait)"),
     })
 }
 

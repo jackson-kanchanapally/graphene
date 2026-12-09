@@ -25,9 +25,26 @@ use super::{Exchange, body_text};
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
+/// Network conditions the proxy simulates (see `network` steps).
+#[derive(Debug, Clone, Default)]
+pub struct Faults {
+    /// Refuse every connection, as if the device had no network.
+    pub offline: bool,
+    /// Added before each request is forwarded.
+    pub latency_ms: u64,
+    /// Response bandwidth limit in KB/s (0 = unlimited).
+    pub kbps: u64,
+    /// Requests whose URL contains the text get this status from graphene instead of the server.
+    pub fail: Vec<(String, u16)>,
+}
+
 pub struct ProxyHandle {
     stop: Arc<AtomicBool>,
     port: u16,
+    pub faults: Arc<Mutex<Faults>>,
+    /// Only decrypt, record and slow down connections from iOS simulator processes (used while the proxy is the
+    /// Mac's system proxy: the Mac's own apps don't trust graphene's CA and must pass through untouched).
+    pub simulators_only: Arc<AtomicBool>,
 }
 
 impl ProxyHandle {
@@ -121,6 +138,45 @@ struct Ctx {
     client_cfg: Arc<rustls::ClientConfig>,
     server_cfgs: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
+    faults: Arc<Mutex<Faults>>,
+    simulators_only: Arc<AtomicBool>,
+    /// Process id → is it an iOS simulator process.
+    sim_pids: Mutex<HashMap<u32, bool>>,
+    port: u16,
+}
+
+impl Ctx {
+    /// Does this connection come from a process running in an iOS simulator? (macOS: the client end of a
+    /// loopback connection is found with `lsof`, its program path with `ps`.)
+    fn is_simulator_client(&self, client_port: u16) -> bool {
+        let Some(pid) = loopback_client_pid(client_port, self.port) else { return false };
+        if let Some(&known) = self.sim_pids.lock().unwrap().get(&pid) {
+            return known;
+        }
+        let path = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let sim = path.contains("/CoreSimulator/");
+        self.sim_pids.lock().unwrap().insert(pid, sim);
+        sim
+    }
+}
+
+/// The process owning the client end of a loopback connection to the proxy, from `lsof` (netstat's pid
+/// column names a delegating process, not the iOS simulator process that owns the socket).
+fn loopback_client_pid(client_port: u16, _proxy_port: u16) -> Option<u32> {
+    let out = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP@127.0.0.1:{client_port}"), "-sTCP:ESTABLISHED", "-Fp"])
+        .output()
+        .ok()?;
+    parse_lsof_pid(&String::from_utf8_lossy(&out.stdout), std::process::id())
+}
+
+/// `-Fp` output lists `p<pid>` for each process with a matching socket: the proxy itself and its client.
+fn parse_lsof_pid(out: &str, own: u32) -> Option<u32> {
+    out.lines().filter_map(|l| l.strip_prefix('p')?.trim().parse().ok()).find(|&p| p != own)
 }
 
 impl Ctx {
@@ -152,6 +208,8 @@ pub fn start(port: u16, mitm: bool, passthrough: Vec<String>, store: Arc<Mutex<V
         .with_no_client_auth();
     client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
+    let faults = Arc::new(Mutex::new(Faults::default()));
+    let simulators_only = Arc::new(AtomicBool::new(false));
     let ctx = Arc::new(Ctx {
         ca: if mitm { Some(Ca::load_or_create()?) } else { None },
         store,
@@ -160,6 +218,10 @@ pub fn start(port: u16, mitm: bool, passthrough: Vec<String>, store: Arc<Mutex<V
         client_cfg: Arc::new(client_cfg),
         server_cfgs: Mutex::new(HashMap::new()),
         provider,
+        faults: faults.clone(),
+        simulators_only: simulators_only.clone(),
+        sim_pids: Mutex::new(HashMap::new()),
+        port,
     });
     let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("proxy port {port} is busy (set network.proxy_port)"))?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -176,7 +238,7 @@ pub fn start(port: u16, mitm: bool, passthrough: Vec<String>, store: Arc<Mutex<V
             });
         }
     });
-    Ok(ProxyHandle { stop, port })
+    Ok(ProxyHandle { stop, port, faults, simulators_only })
 }
 
 struct Head {
@@ -293,13 +355,20 @@ fn split_host_port(s: &str, default: u16) -> (String, u16) {
 
 fn handle_client(s: TcpStream, ctx: Arc<Ctx>) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
+    // Traffic of the Mac's own apps (system proxy mode) is passed through: not decrypted, recorded or slowed.
+    let ours = !ctx.simulators_only.load(Ordering::SeqCst) || s.peer_addr().is_ok_and(|a| ctx.is_simulator_client(a.port()));
+    if ours && ctx.faults.lock().unwrap().offline {
+        // Close without answering: to the app this looks like no network.
+        let _ = s.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     let mut r = BufReader::new(s);
     let Some(head) = read_head(&mut r)? else { return Ok(()) };
     if head.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&head.target, 443);
         r.get_mut().write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         let tcp = r.into_inner();
-        let pass = ctx.ca.is_none() || ctx.passthrough.iter().any(|p| host.ends_with(p.as_str()));
+        let pass = !ours || ctx.ca.is_none() || ctx.passthrough.iter().any(|p| host.ends_with(p.as_str()));
         if pass {
             return tunnel(tcp, &host, port);
         }
@@ -309,12 +378,12 @@ fn handle_client(s: TcpStream, ctx: Arc<Ctx>) -> Result<()> {
     } else {
         let client: Box<dyn Stream> = Box::new(r.get_ref().try_clone()?);
         // Keep bytes already buffered by `r` by continuing to read through it.
-        serve_plain(r, client, head, &ctx)
+        serve_plain(r, client, head, &ctx, ours)
     }
 }
 
 /// Plain HTTP: the BufReader owns the read side; `w` is a clone for writing.
-fn serve_plain(mut r: BufReader<TcpStream>, mut w: Box<dyn Stream>, first: Head, ctx: &Ctx) -> Result<()> {
+fn serve_plain(mut r: BufReader<TcpStream>, mut w: Box<dyn Stream>, first: Head, ctx: &Ctx, ours: bool) -> Result<()> {
     let mut pending = Some(first);
     let mut upstream: Option<(String, BufReader<Box<dyn Stream>>)> = None;
     loop {
@@ -330,7 +399,7 @@ fn serve_plain(mut r: BufReader<TcpStream>, mut w: Box<dyn Stream>, first: Head,
         let rest = url.strip_prefix("http://").unwrap_or(&url);
         let (authority, path) = rest.find('/').map(|i| (&rest[..i], &rest[i..])).unwrap_or((rest, "/"));
         let (host, port) = split_host_port(authority, 80);
-        let keep = exchange(&mut w, &head, body, &url, path, &host, port, false, &mut upstream, ctx)?;
+        let keep = exchange(&mut w, &head, body, &url, path, &host, port, false, &mut upstream, ctx, ours)?;
         if !keep {
             return Ok(());
         }
@@ -354,7 +423,7 @@ fn serve(mut client: BufReader<Box<dyn Stream>>, first: Option<Head>, tls_target
         let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
         let url = format!("https://{authority}{path}");
         let w = client.get_mut();
-        let keep = exchange(w, &head, body, &url, &path, &host, port, true, &mut upstream, ctx)?;
+        let keep = exchange(w, &head, body, &url, &path, &host, port, true, &mut upstream, ctx, true)?;
         if !keep {
             return Ok(());
         }
@@ -405,6 +474,7 @@ fn exchange(
     tls: bool,
     upstream: &mut Option<(String, BufReader<Box<dyn Stream>>)>,
     ctx: &Ctx,
+    record: bool,
 ) -> Result<bool> {
     let started = crate::util::now_ms();
     let t0 = Instant::now();
@@ -436,6 +506,28 @@ fn exchange(
         source: "proxy".into(),
         ..Default::default()
     };
+
+    let faults = if record { ctx.faults.lock().unwrap().clone() } else { Faults::default() };
+    if faults.latency_ms > 0 {
+        std::thread::sleep(Duration::from_millis(faults.latency_ms));
+    }
+    if let Some((_, status)) = faults.fail.iter().find(|(part, _)| url.contains(part.as_str())) {
+        let body = format!("{{\"error\":\"simulated by graphene\",\"status\":{status}}}");
+        ex.status = *status;
+        ex.injected = true;
+        ex.resp_body = body.clone();
+        ex.duration_ms = t0.elapsed().as_millis() as u64;
+        ctx.store.lock().unwrap().push(ex);
+        client.write_all(
+            format!(
+                "HTTP/1.1 {status} Simulated\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )?;
+        client.flush()?;
+        return Ok(true);
+    }
 
     let mut result: Result<(Head, Vec<u8>, bool)> = Err(anyhow::anyhow!("not sent"));
     for attempt in 0..2 {
@@ -496,9 +588,21 @@ fn exchange(
                 out.push_str("Connection: close\r\n");
             }
             out.push_str("\r\n");
-            ctx.store.lock().unwrap().push(ex);
+            if record {
+                ctx.store.lock().unwrap().push(ex);
+            }
             client.write_all(out.as_bytes())?;
-            client.write_all(&rb)?;
+            if faults.kbps > 0 {
+                // A slow link: 1/10 of the bandwidth every 100 ms.
+                let chunk = (faults.kbps as usize * 1024 / 10).max(1);
+                for part in rb.chunks(chunk) {
+                    client.write_all(part)?;
+                    client.flush()?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                client.write_all(&rb)?;
+            }
             client.flush()?;
             let close = eof
                 || rh.get("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"))
@@ -512,7 +616,9 @@ fn exchange(
         Err(e) => {
             ex.status = 0;
             ex.error = Some(e.to_string());
-            ctx.store.lock().unwrap().push(ex);
+            if record {
+                ctx.store.lock().unwrap().push(ex);
+            }
             let msg = format!("graphene proxy: upstream error: {e}");
             let _ = client.write_all(
                 format!(
@@ -544,6 +650,12 @@ fn tunnel(client: TcpStream, host: &str, port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_client_of_a_loopback_connection() {
+        assert_eq!(parse_lsof_pid("p900\nf12\np36476\nf30\n", 900), Some(36476));
+        assert_eq!(parse_lsof_pid("p900\n", 900), None);
+    }
 
     #[test]
     fn host_port() {
@@ -592,6 +704,24 @@ mod tests {
         assert_eq!(st[0].status, 503);
         assert_eq!(st[0].req_body, "{}");
         assert!(st[0].url.ends_with("/login"));
+        drop(st);
+
+        // Simulated server error: answered by the proxy, marked as injected.
+        h.faults.lock().unwrap().fail.push(("/balance".into(), 503));
+        let mut c = TcpStream::connect(("127.0.0.1", pport)).unwrap();
+        write!(c, "GET http://127.0.0.1:{sport}/balance HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut buf = [0u8; 256];
+        let n = c.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 503"));
+        assert!(store.lock().unwrap().last().unwrap().injected);
+
+        // Offline: the connection closes without an answer.
+        h.faults.lock().unwrap().offline = true;
+        let mut c = TcpStream::connect(("127.0.0.1", pport)).unwrap();
+        let _ = write!(c, "GET http://127.0.0.1:{sport}/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let mut resp = String::new();
+        let _ = c.read_to_string(&mut resp);
+        assert!(resp.is_empty());
         h.stop();
     }
 }

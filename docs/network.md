@@ -12,7 +12,7 @@ if (BuildConfig.DEBUG) {
 
 **`proxy`**: a built-in HTTP/1.1 MITM proxy captures every request with full bodies.
 
-1. `graphene ca --install -p android` pushes the CA and opens Security settings, where you install it as a CA certificate. For iOS simulators, `graphene ca --install -p ios` adds it to the simulator keychain.
+1. `graphene ca --install -p android` pushes the CA and opens Security settings, where you install it as a CA certificate. For iOS simulators, use `graphene setup-capture` (below).
 2. Android debug builds must trust user CAs:
    ```xml
    <!-- res/xml/network_security_config.xml -->
@@ -20,7 +20,26 @@ if (BuildConfig.DEBUG) {
      <debug-overrides><trust-anchors><certificates src="user"/></trust-anchors></debug-overrides>
    </network-security-config>
    ```
-3. Set `network.capture: proxy`. Android traffic is routed automatically (`adb reverse` plus the global proxy setting, restored after the run). iOS simulators need `network.ios_system_proxy: true`. Physical iPhones need a manual Wi-Fi proxy pointing at the Mac.
+3. Set `network.capture: proxy`. Android traffic is routed automatically (`adb reverse` plus the global proxy setting, restored after the run). Physical iPhones need a manual Wi-Fi proxy pointing at the Mac.
+
+### iOS simulators: one command
+
+```sh
+graphene setup-capture            # every booted simulator, or -d "iPhone 17"
+```
+
+It trusts graphene's CA in the simulator and remembers that it did. From then on, every run on that simulator captures API calls with no other setting (`network.capture: auto`):
+
+- Simulators share the Mac's network, so graphene points the Mac's HTTP and HTTPS proxy at itself for the length of the run, on the active network service (Wi-Fi, Ethernet…).
+- Only simulator traffic is captured. graphene checks which process opened each connection; connections from other Mac apps (your browser, Slack…) are passed straight through, never decrypted or recorded. Local addresses (`localhost`, `*.local`, `127.0.0.1`, `169.254/16`) bypass the proxy entirely.
+- The Mac's proxy settings are saved before the change and put back exactly when the run ends. If graphene is killed or crashes, a small watchdog process restores them within a few seconds. If even that was stopped (say, the Mac lost power), the next graphene command restores them. `graphene doctor` shows whether a restore is pending and which simulators are set up.
+- Running several simulators at once, only one captures; the others run without capture rather than mixing their traffic.
+
+If the Mac's proxy cannot be changed (for example, a managed Mac), the run continues without capture and its notes say why.
+
+### Simulating bad networks
+
+In proxy mode, `network:` steps change what the app sees (see [flows](flows.md#network-conditions)): `offline` closes every connection, `slow`/`3g`/`2g` delay and throttle responses, and `{ fail: "/path", status: 503 }` answers matching requests with an error without contacting the server. Requests answered by graphene this way are marked `injected` and never reported as backend issues. Over MCP the same thing is `graphene_act {action: "network", text: "offline"}` (or `"3g"`, `"fail:/v1/feed:503"`, `"online"`).
 
 `graphene proxy` runs the proxy on its own and prints calls as they happen, which is handy for physical devices.
 
@@ -59,3 +78,18 @@ For every failed call graphene reads both bodies and writes what it found into t
 The finding's title ends with the server's message, e.g. `Request rejected (422): POST /orders: "amount must not exceed 5000"`.
 
 API findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh`, `exchange.json` and `why.txt`. Headers in `redact_headers` are masked, and so are the values of body fields named like secrets (`pin`, `password`, `otp`, `cvv`, `token`, `secret`, `key`, …). Other body values are kept, so use test accounts.
+
+## API changes between runs
+
+Each run saves `api.json`: every call's method, endpoint (ids such as `/orders/1234` become `/orders/{id}`), status, time and the shape of its JSON response (field names and types, not values). The next run of the same test is compared with it, and `changes.md` lists calls that are new, gone, slower, or whose status or response shape changed ("`GET /v1/profile`: field `address.city` removed"). A changed shape is often why a screen breaks after a backend deploy.
+
+## Security checks
+
+With `checks.security: true` (the default), graphene looks for:
+
+| Check | How |
+|---|---|
+| Secrets in app logs | The app's own logs during the run (Android logcat for the app's processes; iOS simulator unified log and console) are searched for what was typed into secret fields, JWTs, `Bearer` tokens, AWS keys, private keys, `password=…` pairs and valid card numbers. A short PIN only counts next to a word like "pin" or "password", so ordinary numbers are not reported. The finding quotes the lines with the secret masked; the evidence file is under `security/` |
+| Plain HTTP | Calls to non-local hosts over `http://` |
+| Secrets in URLs | Tokens, passwords or keys in query strings, which end up in server and proxy logs |
+| Sensitive screens in the app switcher | Android: a screen with a PIN or password field whose window does not set `FLAG_SECURE`, so its content shows in the recent-apps list and screen recordings |

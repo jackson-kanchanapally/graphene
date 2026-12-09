@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use std::process::Command;
 
-use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect};
+use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect, Setting};
 use crate::util;
 
 fn adb_bin() -> String {
@@ -168,11 +168,28 @@ pub struct Android {
     anr_seen: usize,
     /// `None` until first used; `Some(None)` when it is unavailable and `uiautomator dump` is used instead.
     hierarchy_server: Option<Option<HierarchyServer>>,
+    /// Every process id the app had during the test, to pick its lines out of logcat.
+    pids: std::collections::BTreeSet<String>,
 }
 
 impl Android {
     pub fn new(info: DeviceInfo) -> Result<Self> {
-        Ok(Self { info, adb: adb_bin(), size: None, density: None, proxy_port: None, anr_seen: 0, hierarchy_server: None })
+        Ok(Self {
+            info,
+            adb: adb_bin(),
+            size: None,
+            density: None,
+            proxy_port: None,
+            anr_seen: 0,
+            hierarchy_server: None,
+            pids: Default::default(),
+        })
+    }
+
+    fn note_pid(&mut self, app: &str) -> Option<String> {
+        let pid = self.shell(&format!("pidof {app} || true")).ok()?.split_whitespace().next()?.to_string();
+        self.pids.insert(pid.clone());
+        Some(pid)
     }
 
     /// The hierarchy XML from the on-device server, or `None` to fall back to `uiautomator dump`.
@@ -225,6 +242,39 @@ impl Android {
         }
         bail!("uiautomator dump failed (screen may be animating continuously): {last_err}")
     }
+}
+
+/// Total memory from `dumpsys meminfo <package>`, in KB.
+fn parse_meminfo_kb(out: &str) -> Option<f64> {
+    for l in out.lines() {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("TOTAL PSS:").or_else(|| t.strip_prefix("TOTAL:")) {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+        if t.starts_with("TOTAL ") {
+            return t.split_whitespace().nth(1)?.parse().ok();
+        }
+    }
+    None
+}
+
+/// The app's visible window from `dumpsys window windows`: does it carry FLAG_SECURE?
+fn window_is_secure(out: &str, app: &str) -> Option<bool> {
+    let mut found = None;
+    for block in out.split("  Window #").skip(1) {
+        let head = block.lines().next().unwrap_or("");
+        // The activity's own window ("pkg/pkg.MainActivity"), not its splash screen or a toast.
+        if !head.contains(&format!("{app}/")) {
+            continue;
+        }
+        let visible = block.contains("isVisible=true") || block.contains("mViewVisibility=0x0");
+        let secure = block.lines().any(|l| l.contains("fl=") && l.split_whitespace().any(|w| w == "SECURE"));
+        if visible {
+            return Some(secure);
+        }
+        found.get_or_insert(secure);
+    }
+    found
 }
 
 pub fn parse_bounds(s: &str) -> Rect {
@@ -401,6 +451,7 @@ impl Device for Android {
         if out.contains("No activities found") || out.contains("monkey aborted") {
             bail!("could not launch {app}: is it installed? ({})", out.trim());
         }
+        self.note_pid(app);
         Ok(())
     }
 
@@ -418,7 +469,73 @@ impl Device for Android {
     }
 
     fn is_running(&mut self, app: &str) -> Result<bool> {
-        Ok(!self.shell(&format!("pidof {app} || true"))?.trim().is_empty())
+        Ok(self.note_pid(app).is_some())
+    }
+
+    fn memory_mb(&mut self, app: &str) -> Result<Option<f64>> {
+        self.note_pid(app);
+        let out = self.shell(&format!("dumpsys meminfo {app}"))?;
+        Ok(parse_meminfo_kb(&out).map(|kb| kb / 1024.0))
+    }
+
+    fn app_logs(&mut self, app: &str, since_ms: u64) -> Result<String> {
+        self.note_pid(app);
+        let since = chrono::DateTime::from_timestamp_millis(since_ms as i64)
+            .map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S.000").to_string())
+            .unwrap_or_default();
+        let log = String::from_utf8_lossy(&self.raw(&["logcat", "-d", "-v", "threadtime", "-T", &since])?).to_string();
+        // threadtime: "MM-DD HH:MM:SS.mmm  PID  TID L TAG: message"
+        Ok(log.lines().filter(|l| l.split_whitespace().nth(2).is_some_and(|p| self.pids.contains(p))).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn setting(&mut self, s: Setting) -> Result<String> {
+        Ok(match s {
+            Setting::Appearance => {
+                if self.shell("cmd uimode night")?.to_ascii_lowercase().contains("yes") { "dark".into() } else { "light".into() }
+            }
+            Setting::TextSize => match self.shell("settings get system font_scale")?.trim() {
+                "" | "null" => "1.0".into(),
+                v => v.to_string(),
+            },
+            Setting::Orientation => {
+                let auto = self.shell("settings get system accelerometer_rotation")?.trim().to_string();
+                let rot = self.shell("settings get system user_rotation")?.trim().to_string();
+                format!("auto={auto};rotation={rot}")
+            }
+        })
+    }
+
+    fn set_setting(&mut self, s: Setting, value: &str) -> Result<()> {
+        match s {
+            Setting::Appearance => self.shell(&format!("cmd uimode night {}", if value == "dark" { "yes" } else { "no" }))?,
+            Setting::TextSize => self.shell(&format!("settings put system font_scale {value}"))?,
+            Setting::Orientation => {
+                // A value saved by `setting` restores auto-rotate and the rotation as they were.
+                let (auto, rot) = match value {
+                    "landscape" => ("0".to_string(), "1".to_string()),
+                    "portrait" => ("0".to_string(), "0".to_string()),
+                    raw => {
+                        let get = |k: &str| {
+                            raw.split(';').find_map(|p| p.strip_prefix(k)).map(str::to_string).filter(|v| v != "null").unwrap_or("0".into())
+                        };
+                        (get("auto="), get("rotation="))
+                    }
+                };
+                self.shell(&format!("settings put system accelerometer_rotation {auto}; settings put system user_rotation {rot}"))?
+            }
+        };
+        self.size = None;
+        Ok(())
+    }
+
+    fn set_offline(&mut self, offline: bool) -> Result<()> {
+        let v = if offline { "disable" } else { "enable" };
+        self.shell(&format!("svc wifi {v}; svc data {v}")).map(|_| ())
+    }
+
+    fn window_secure(&mut self, app: &str) -> Result<Option<bool>> {
+        let out = self.shell("dumpsys window windows")?;
+        Ok(window_is_secure(&out, app))
     }
 
     fn in_foreground(&mut self, app: &str) -> Result<Option<bool>> {
@@ -523,6 +640,16 @@ mod tests {
         assert!(c[0].summary.contains("NullPointerException"));
         assert!(c[0].details.contains("LoginViewModel.kt:42"));
         assert!(parse_crashes(log, "com.other").is_empty());
+    }
+
+    #[test]
+    fn reads_window_flags() {
+        let out = "  Window #8 Window{1 u0 Splash Screen com.x}:\n      fl=NOT_FOCUSABLE\n    isVisible=true\n  Window #9 Window{2 u0 com.x/com.x.MainActivity}:\n      fl=LAYOUT_IN_SCREEN SECURE HARDWARE_ACCELERATED\n    isVisible=true\n";
+        assert_eq!(window_is_secure(out, "com.x"), Some(true));
+        assert_eq!(window_is_secure(&out.replace(" SECURE", ""), "com.x"), Some(false));
+        assert_eq!(window_is_secure(out, "com.y"), None);
+        assert_eq!(parse_meminfo_kb("  TOTAL PSS:   123456   TOTAL RSS: 200000"), Some(123456.0));
+        assert_eq!(parse_meminfo_kb("         TOTAL    98765    50000"), Some(98765.0));
     }
 
     #[test]

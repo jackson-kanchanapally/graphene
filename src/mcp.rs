@@ -23,7 +23,11 @@ use crate::ui::Selector;
 const INSTRUCTIONS: &str = "graphene tests Android/iOS apps on a real device or emulator/simulator. \
 Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (writes findings.md, fix prompts, backend logs, optional PDF). \
 While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds an issue; ask for one (screenshot: true) when you need to see the layout. \
-Elements are referenced by the numbers shown in the latest screen listing.";
+Elements are referenced by the numbers shown in the latest screen listing. \
+graphene_finish says what changed since the last run of the same test (new and fixed issues, steps that broke, screens and API responses that changed, slower launches and calls): lead with regressions when you report. \
+Beyond the UI it checks for PINs, passwords, tokens and card numbers in the app's logs and URLs, plain-HTTP calls, unprotected PIN screens (Android) and memory growth. \
+graphene_act also takes `network` (offline, slow, 2g, online, fail:/path:503) and `device` (dark, large-text, landscape, default) to test bad networks and device settings; both are restored when the session ends. \
+After a fix, graphene_verify replays the steps behind a finding and marks it verified or still present. graphene_publish files issues on GitHub or Jira or posts to Slack: only when the user asks.";
 
 pub struct Server {
     cfg: Config,
@@ -69,10 +73,10 @@ fn tools() -> Value {
             "graphene_act",
             "Perform one action as a recorded test step (crash/UI/API checks; screenshot evidence when the step fails or finds an issue). Returns the result and the new screen's element list, with a screenshot only when something went wrong. For a PIN or password use `keypad` (on-screen PIN pads, also ones hidden from accessibility) or `type` with `text: \"${VAR}\"`: graphene reads the value from its environment and masks it everywhere, so never ask the user to paste a PIN into the chat.",
             json!({
-                "action": {"type": "string", "enum": ["tap", "long_press", "type", "keypad", "scroll", "scroll_to", "swipe", "back", "home", "enter", "wait", "launch", "stop", "open_link"]},
+                "action": {"type": "string", "enum": ["tap", "long_press", "type", "keypad", "scroll", "scroll_to", "swipe", "back", "home", "enter", "wait", "launch", "stop", "open_link", "network", "device"]},
                 "element": {"type": "integer", "description": "Element number from the latest screen listing"},
                 "target": {"type": "string", "description": "Alternative to element: visible text, content description or resource id"},
-                "text": {"type": "string", "description": "Text to type, keys for keypad, URL for open_link, or milliseconds for wait. `${VAR}` is replaced from graphene's environment (e.g. \"${APP_PIN}\")"},
+                "text": {"type": "string", "description": "Text to type, keys for keypad, URL for open_link, milliseconds for wait; for network: offline, online, slow, 2g or fail:/path:503; for device: dark, light, large-text, larger-text, small-text, landscape, portrait or default. `${VAR}` is replaced from graphene's environment (e.g. \"${APP_PIN}\")"},
                 "secret": {"type": "boolean", "description": "type: mask the text in step names and reports (automatic for keypad and for variables named like PIN, PASSWORD, OTP, TOKEN)"},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "scroll: content direction to reveal (down = further down). swipe: finger direction."},
                 "clear": {"type": "boolean", "description": "type: clear the field first (default true when element/target given)"},
@@ -154,6 +158,27 @@ fn tools() -> Value {
                 "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in graphene/flows (default true; never overwrites an existing flow)"}
             }),
             &[]
+        ),
+        tool(
+            "graphene_verify",
+            "After fixing an issue (and rebuilding/reinstalling the app): replay the flow that found the finding and record whether it is gone. Marks the finding verified, still_present or not_reached in its run's findings.md. Needs no active session (finish it first).",
+            json!({
+                "finding": {"type": "string", "description": "Finding id, e.g. GF-003"},
+                "run_dir": {"type": "string", "description": "Run folder of the finding (default: the newest run)"},
+                "device": {"type": "string"}
+            }),
+            &["finding"]
+        ),
+        tool(
+            "graphene_publish",
+            "Send a finished run where the team works: findings as GitHub issues (via the gh CLI) or Jira issues, a summary to Slack. A finding seen again gets a comment on its open issue instead of a duplicate. Only when the user asks; use dry_run to show what would be sent.",
+            json!({
+                "targets": {"type": "array", "items": {"type": "string", "enum": ["github", "jira", "slack"]}},
+                "run_dir": {"type": "string", "description": "Run folder (default: the newest run)"},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+                "dry_run": {"type": "boolean"}
+            }),
+            &["targets"]
         ),
         tool(
             "graphene_report",
@@ -381,6 +406,14 @@ impl Server {
                     "launch" => Action::Launch { clear_state: false },
                     "stop" => Action::Stop,
                     "open_link" => Action::OpenLink(txt),
+                    "network" => Action::Network(match txt.strip_prefix("fail:") {
+                        Some(rest) => {
+                            let (part, status) = rest.rsplit_once(':').filter(|(_, s)| s.parse::<u16>().is_ok()).unwrap_or((rest, "500"));
+                            crate::network::Condition::Fail { url_contains: part.into(), status: status.parse().unwrap_or(500) }
+                        }
+                        None => crate::flow::parse_condition(&serde_yaml::Value::String(txt.clone()))?,
+                    }),
+                    "device" => Action::Device(crate::flow::preset(&txt)?),
                     o => bail!("unknown action {o}"),
                 };
                 let s = self.session()?;
@@ -593,11 +626,12 @@ impl Server {
                 );
                 for f in s.findings.sorted() {
                     msg.push_str(&format!(
-                        "- {} [{}|{}] {}{}\n",
+                        "- {} [{}|{}] {}{}{}\n",
                         f.id,
                         f.severity.as_str(),
                         f.owner.as_str(),
                         f.title,
+                        if f.regression { " (REGRESSION: this step passed in the previous run)" } else { "" },
                         f.backend
                             .as_ref()
                             .filter(|_| f.owner == crate::findings::Owner::Backend)
@@ -605,6 +639,9 @@ impl Server {
                             .or(f.fix_prompt_file.as_ref().map(|p| format!(" (fix prompt: {p})")))
                             .unwrap_or_default()
                     ));
+                }
+                if let Some(c) = crate::compare::load(&s.dir) {
+                    msg.push_str(&format!("\n{}\nDetails: {}/changes.md\n", c.headline(), data.meta.dir));
                 }
                 if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
                     let p = crate::report::build(
@@ -647,6 +684,31 @@ impl Server {
                 );
                 let p = crate::report::build(&cfg, crate::report::ReportInput { data: &data, run_dir: &dir, feature }, out.as_deref())?;
                 text(format!("PDF written: {}", p.display()))
+            }
+            "graphene_verify" => {
+                if self.session.is_some() {
+                    bail!("a session is active: call graphene_finish first, then graphene_verify");
+                }
+                let id = s_arg("finding").context("finding is required")?;
+                let dir = match s_arg("run_dir") {
+                    Some(d) => PathBuf::from(d),
+                    None => crate::report::latest_run(&self.cfg, None)?,
+                };
+                let o = crate::verify::verify(&self.cfg, &dir, &id, StartOptions { device: s_arg("device"), ..Default::default() })?;
+                text(format!("{}\nStatus: {}\nVerification run: {}", o.message, o.status, o.run_dir.display()))
+            }
+            "graphene_publish" => {
+                let targets: Vec<String> =
+                    args.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                if targets.is_empty() {
+                    bail!("targets is required (github, jira, slack)");
+                }
+                let dir = match s_arg("run_dir") {
+                    Some(d) => PathBuf::from(d),
+                    None => crate::report::latest_run(&self.cfg, None)?,
+                };
+                let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                text(crate::publish::publish(&self.cfg, &targets, &dir, s_arg("min_severity").as_deref(), dry)?)
             }
             o => bail!("unknown tool {o}"),
         }

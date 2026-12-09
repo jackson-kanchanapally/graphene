@@ -48,6 +48,7 @@ pub enum Category {
     Accessibility,
     Api,
     Performance,
+    Security,
 }
 
 impl Category {
@@ -60,6 +61,7 @@ impl Category {
             Category::Accessibility => "accessibility",
             Category::Api => "api",
             Category::Performance => "performance",
+            Category::Security => "security",
         }
     }
     pub fn parse(s: &str) -> Category {
@@ -70,6 +72,7 @@ impl Category {
             "accessibility" | "a11y" => Category::Accessibility,
             "api" | "network" | "backend" => Category::Api,
             "performance" | "perf" | "slow" => Category::Performance,
+            "security" | "privacy" | "leak" => Category::Security,
             _ => Category::Functional,
         }
     }
@@ -155,12 +158,39 @@ pub struct Finding {
     /// Other findings this one is probably caused by.
     #[serde(default)]
     pub related: Vec<String>,
+    /// Not seen in the previous run of the same test: something in this build broke it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regression: bool,
+    /// After a fix: `verified` (gone when the steps were re-run) or `still_present`, with the run that checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
     /// Who reported it: graphene (heuristics) or agent (an AI reviewer).
     #[serde(default = "default_source")]
     pub source: String,
     /// Dedup key.
     #[serde(skip)]
     pub key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Verification {
+    /// verified | still_present
+    pub status: String,
+    pub run: String,
+    pub at: String,
+}
+
+/// Identifies "the same issue" across runs: category, flow and title, with numbers (sizes, timings, counts)
+/// left out.
+pub fn fingerprint(f: &Finding) -> String {
+    let title: String = f.title.to_lowercase().chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+    let mut t = String::new();
+    for c in title.chars() {
+        if !(c == '#' && t.ends_with('#')) {
+            t.push(c);
+        }
+    }
+    format!("{}|{}|{}", f.category.as_str(), f.flow.as_deref().unwrap_or(""), t)
 }
 
 fn default_source() -> String {
@@ -188,6 +218,8 @@ impl Finding {
             fix_prompt_file: None,
             backend: None,
             related: vec![],
+            regression: false,
+            verification: None,
             source: default_source(),
             key: String::new(),
         }
@@ -202,6 +234,12 @@ pub struct FindingStore {
 }
 
 impl FindingStore {
+    /// Findings loaded back from a run (verification updates them in place).
+    pub fn from_items(items: Vec<Finding>) -> Self {
+        let keys = items.iter().map(|f| f.key.clone()).filter(|k| !k.is_empty()).collect();
+        FindingStore { items, keys }
+    }
+
     /// Add unless an identical issue was already recorded. Returns the id.
     pub fn add(&mut self, mut f: Finding) -> Option<String> {
         if f.key.is_empty() {
@@ -433,7 +471,16 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
     let _ = writeln!(s, "| ID | Severity | Category | Owner | Title |\n|---|---|---|---|---|");
     for f in &items {
         let owner = if f.owner == Owner::Backend { "**⚠ BACKEND**" } else { f.owner.as_str() };
-        let _ = writeln!(s, "| {} | {} | {} | {} | {} |", f.id, badge(f), f.category.as_str(), owner, f.title.replace('|', "\\|"));
+        let mut title = f.title.replace('|', "\\|");
+        if f.regression {
+            title.push_str(" 🆕 *regression*");
+        }
+        match f.verification.as_ref().map(|v| v.status.as_str()) {
+            Some("verified") => title.push_str(" ✅ *fixed (verified)*"),
+            Some("still_present") => title.push_str(" ❌ *still present after the fix*"),
+            _ => {}
+        }
+        let _ = writeln!(s, "| {} | {} | {} | {} | {} |", f.id, badge(f), f.category.as_str(), owner, title);
     }
     s.push('\n');
 

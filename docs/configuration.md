@@ -31,14 +31,17 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 | `network.slow_ms` | 3000 | Slow-response threshold |
 | `network.logcat_tags` | OkHttp tags | logcat tags to parse |
 | `network.redact_headers` | auth, cookies, api keys | Masked in saved logs |
-| `network.ios_system_proxy` | false | Route the iOS simulator through the proxy (sets the macOS proxy during runs) |
-| `network.macos_network_service` | `Wi-Fi` | Service used for the above |
+| `network.ios_system_proxy` | false | Capture iOS simulator traffic even without `graphene setup-capture` (normally it turns on by itself for simulators set up with it) |
+| `network.macos_network_service` | `Wi-Fi` | Used when the active network service cannot be detected |
 | `checks.enabled` | true | |
 | `checks.accessibility` | true | |
 | `checks.min_touch_target` | 40 | dp / pt |
 | `checks.error_patterns` | common phrases | Regexes for visible error messages |
 | `checks.placeholder_patterns` | null, undefined, NaN… | Unbound-data markers |
 | `checks.overlap` / `offscreen` / `blank_screen` | true | |
+| `checks.security` | true | Secrets in app logs, plain HTTP, secrets in URLs, sensitive screens not hidden in the app switcher (see [network](network.md#security-checks)) |
+| `checks.slow_screen_ms` | 5000 | A `wait_for` or `assert_visible` whose element takes longer than this to appear is reported as a slow screen (0 turns it off). A launch slower than 5 s is always reported |
+| `checks.memory_growth_mb` | 150 | Memory growth over a run above this is reported |
 | `flows.dir` | `graphene/flows` | Where recorded flows are saved |
 | `flows.record` | true | Save AI-driven and plain-English sessions as replayable flows |
 | `flows.heal` | true | Heal replayed steps whose element changed, and update the flow file |
@@ -56,6 +59,23 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 | `ai.max_steps` | 40 | |
 | `ai.screenshots` | true | Send screenshots to the model |
 | `ai.max_tokens` | 16000 | |
+
+## `integrations`
+
+Used by `graphene publish` and `--publish` (see [integrations](integrations.md#team-tools)).
+
+| Key | Default | Description |
+|---|---|---|
+| `min_severity` | `medium` | Findings below this are not published as issues |
+| `github_repo` | the repo `gh` sees | `owner/repo` |
+| `github_labels` | `[graphene]` | Labels on new issues (skipped if the repo lacks them) |
+| `jira_url` | `JIRA_URL` | e.g. `https://yourteam.atlassian.net` |
+| `jira_project` | – | Project key, e.g. `APP` |
+| `jira_issue_type` | `Bug` | |
+| `jira_email` | `JIRA_EMAIL` | Account of the API token in `JIRA_TOKEN` |
+| `slack_webhook_var` | `SLACK_WEBHOOK_URL` | Variable holding the Slack incoming-webhook URL |
+
+Tokens and webhook URLs are never read from `graphene.yaml`: they come from the environment or, on macOS, the Keychain item with service `graphene` and the variable's name as account (`security add-generic-password -U -s graphene -a JIRA_TOKEN -w`).
 
 ## `report.pdf`
 

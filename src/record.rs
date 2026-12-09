@@ -189,6 +189,33 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
             map(vec![("expect_api", map(pairs))])
         }
         Action::CheckUi => s("check_ui"),
+        Action::Network(c) => map(vec![(
+            "network",
+            match c {
+                crate::network::Condition::Normal => s("online"),
+                crate::network::Condition::Offline => s("offline"),
+                crate::network::Condition::Slow { latency_ms, kbps } => {
+                    map(vec![("latency", ms(*latency_ms)), ("kbps", Value::Number((*kbps).into()))])
+                }
+                crate::network::Condition::Fail { url_contains, status } => {
+                    map(vec![("fail", s(url_contains)), ("status", Value::Number((*status as u64).into()))])
+                }
+            },
+        )]),
+        Action::Device(changes) => map(vec![(
+            "device",
+            map(changes
+                .iter()
+                .map(|(k, v)| {
+                    let key = match k {
+                        crate::device::Setting::Appearance => "appearance",
+                        crate::device::Setting::TextSize => "text_size",
+                        crate::device::Setting::Orientation => "orientation",
+                    };
+                    (key, s(v))
+                })
+                .collect()),
+        )]),
     })
 }
 

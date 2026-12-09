@@ -16,6 +16,17 @@
                                                                    report/ (PDF)
 ```
 
+Around a run:
+
+| Module | Role |
+|---|---|
+| `compare.rs` | Compares a run with the previous run of the same test (findings by fingerprint, steps, screens, timings, API shapes) → `changes.md/json` |
+| `security.rs` | Scans app logs and API traffic for secrets, card numbers, plain HTTP and secrets in URLs |
+| `matrix.rs` | Runs one command on several devices as child processes and combines their runs |
+| `publish.rs` | JUnit XML, GitHub (via `gh`) and Jira issues, Slack summaries |
+| `verify.rs` | Replays the flow behind a finding and records whether it is fixed |
+| `network/macproxy.rs` | Saves, sets and restores the Mac's proxy for iOS simulator capture, with a watchdog for crashes |
+
 ## `Session::perform`
 
 For every action:
@@ -26,12 +37,15 @@ For every action:
 5. Collect crash/ANR reports and check whether the app is still alive and in front.
 6. Run UI checks once per distinct screen.
 7. On failure, record a functional finding, attributed to the backend when an API failure explains it.
+8. Record the screen's controls and the step's time (slow screens), and check sensitive screens (secure window flag).
+
+`Session::finish` then samples memory, saves `api.json`, puts back every device setting the run changed, scans the app's logs and traffic (security), compares with the previous run, and writes `findings.md`, `changes.md` and `junit.xml`.
 
 Every mode (flows, scenarios, AI agent, explorer, MCP) shares this path, so behaviour and evidence are identical whichever way a test is driven.
 
 ## Adding a platform
 
-Implement `device::Device` (hierarchy → `Vec<Element>`, screenshot → PNG, tap/swipe/text/keys, launch/stop, crash collection, proxy hooks), then:
+Implement `device::Device` (hierarchy → `Vec<Element>`, screenshot → PNG, tap/swipe/text/keys, launch/stop, crash collection, proxy hooks; optionally memory, app logs, settings, offline mode and secure-window checks, which default to "not supported"), then:
 - add a variant to `Platform`
 - list its devices in `device::list_devices`
 - construct it in `device::connect`

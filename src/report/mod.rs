@@ -435,6 +435,46 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                             .collect::<Vec<_>>(),
                     );
                 }
+                if let Some(c) = crate::compare::load(input.run_dir) {
+                    l.heading("Changes since the last run");
+                    l.para(&t(&c.headline()), 10.5, Font::Regular, INK);
+                    let mut rows: Vec<Vec<String>> = vec![];
+                    for s in &c.now_failing {
+                        rows.push(vec!["Broken".into(), t(&format!("{}{}", s.action, s.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()))]);
+                    }
+                    for f in &c.new_findings {
+                        rows.push(vec!["New issue".into(), t(&format!("{} {}", f.id, f.title))]);
+                    }
+                    for f in &c.fixed_findings {
+                        rows.push(vec!["Fixed".into(), t(&f.title)]);
+                    }
+                    for s in &c.now_passing {
+                        rows.push(vec!["Passing again".into(), t(&s.action)]);
+                    }
+                    for s in &c.screens {
+                        let mut d = format!("after {}", s.after_step);
+                        if !s.added.is_empty() {
+                            d.push_str(&format!("; new: {}", s.added.join(", ")));
+                        }
+                        if !s.removed.is_empty() {
+                            d.push_str(&format!("; gone: {}", s.removed.join(", ")));
+                        }
+                        rows.push(vec!["Screen".into(), t(&d)]);
+                    }
+                    for a in &c.api {
+                        rows.push(vec![format!("API {}", a.kind), t(&format!("{}: {}", a.endpoint, a.detail))]);
+                    }
+                    for s in &c.slower {
+                        rows.push(vec!["Slower".into(), t(&format!("{}: {} ms -> {} ms", s.what, s.before_ms, s.after_ms))]);
+                    }
+                    if let Some((a, b)) = c.memory_mb {
+                        rows.push(vec!["Memory".into(), format!("{a:.0} MB -> {b:.0} MB")]);
+                    }
+                    if !rows.is_empty() {
+                        l.y += 6.0;
+                        table(&mut l, &["Change", "Detail"], &[90.0, 0.0], &rows);
+                    }
+                }
             }
             "environment" => {
                 l.heading("Test environment");

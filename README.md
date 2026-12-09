@@ -35,6 +35,10 @@ $ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and 
 | **Evidence** | An annotated screenshot for every failed step and finding (the tapped element is boxed); every step with `--screenshots every-step` |
 | **Reports** | `findings.md` and `findings.json` per run, plus a PDF per feature whose sections, fields, branding and text come from config |
 | **AI harnesses** | MCP server for Claude Code, Codex, OpenCode, Antigravity, Gemini CLI, Cursor and more. A CLI with `--json` and an AGENTS.md section for pi and other agents without MCP |
+| **What changed since the last build** | Every run is compared with the previous run of the same test: new issues (marked 🆕 regression), fixed issues, steps that now fail, screens that look different, slower launch, steps and API calls, and API responses whose shape changed. `changes.md` per run, `graphene compare` for any two runs |
+| **Checks no screenshot can show** | Network: offline, slow 3G/2G and injected server errors (`network:` steps). Device settings: dark mode, largest text, landscape (`device:` steps, or `--variants dark,large-text` to run everything once per setting). Security: secrets and card numbers in app logs, plain HTTP, tokens in URLs, sensitive Android screens not hidden in the app switcher. Performance: launch time, slow screens, memory growth |
+| **Many devices at once** | `-d "iPhone 17,Pixel 9"` (or `-d all`) runs on each device in parallel and writes one combined report: issues on every device versus only some |
+| **Results where the team works** | GitHub and Jira issues (deduplicated across runs), a Slack summary, `junit.xml` in every run for CI, and `graphene verify GF-003` (`/graphene fix GF-003`) to re-test a fix and mark the issue verified |
 | **Fast** | Smart waits (no fixed sleeps), screen-settle detection, cached hierarchy reads, screenshots encoded in the background |
 
 ## Install
@@ -60,6 +64,10 @@ graphene smoke           # launch + health check
 graphene test "tap 'Sign in', enter 'qa@x.com' into Email, enter 'secret' into Password, tap Continue and verify 'Home' is shown"
 graphene run graphene/flows --pdf --feature Authentication
 graphene explore --focus checkout --minutes 5
+graphene run graphene/flows --variants dark,large-text   # once per device setting
+graphene smoke -d "iPhone 17,emulator-5554"              # several devices, one report
+graphene verify GF-003                                   # after a fix: re-test and mark it verified
+graphene publish github slack                            # issues for the team, summary to Slack
 ```
 
 Each run writes a folder under `test-findings/`:
@@ -69,6 +77,9 @@ test-findings/20261208-184024-login/
 ├── findings.md            # the issue list (open this first)
 ├── findings.json
 ├── run.json               # full run data (used to rebuild reports)
+├── changes.md             # what changed since the previous run of the same test
+├── junit.xml              # for CI test reporting
+├── api.json               # every API call: endpoint, status, time, response shape
 ├── report-login.pdf       # with --pdf
 ├── screenshots/001-launch-app.jpg …
 ├── fix-prompts/GF-002.md  # client issues: paste into your coding agent
@@ -143,19 +154,23 @@ Then use `/graphene` (`$graphene` in Codex) with a verb and what it applies to:
 /graphene pdf "release notes for Checkout"
 /graphene findings
 /graphene fix "GF-002"
+/graphene compare
+/graphene publish github
 /graphene help
 ```
 
 `pdf` builds from the newest run that tested the feature. A test report uses the `report.pdf` layout; any other document (release notes, a QA sign-off, a bug list for the API team) is written by your agent from the findings and rendered in the same branded PDF, followed by the test status and known issues. Plain requests work too: *"Test the checkout flow with graphene on the Android emulator, report issues and give me the PDF."*
 
-MCP tools: `graphene_start`, `graphene_screen` (numbered elements, screenshot on request), `graphene_act`, `graphene_assert`, `graphene_report_issue`, `graphene_network`, `graphene_test_scenario`, `graphene_run_flow`, `graphene_explore`, `graphene_finish`, `graphene_report`, `graphene_devices`. Prompts: `test_feature`, `explore_app`. See [docs/integrations.md](docs/integrations.md).
+MCP tools: `graphene_start`, `graphene_screen` (numbered elements, screenshot on request), `graphene_act`, `graphene_assert`, `graphene_report_issue`, `graphene_network`, `graphene_test_scenario`, `graphene_run_flow`, `graphene_explore`, `graphene_finish`, `graphene_report`, `graphene_verify`, `graphene_publish`, `graphene_devices`. Prompts: `test_feature`, `explore_app`. See [docs/integrations.md](docs/integrations.md).
 
 ## API capture: client vs backend
 
 | Mode | Setup | Captures |
 |---|---|---|
 | `logcat` (Android default) | Enable OkHttp `HttpLoggingInterceptor` (`Level.BODY`) in debug builds | Requests, responses and bodies from OkHttp/Retrofit apps |
-| `proxy` | `graphene ca --install` and trust user CAs in the debug build (see [docs/network.md](docs/network.md)) | All HTTP(S) traffic with full bodies, any platform |
+| `proxy` | Android: `graphene ca --install -p android` and trust user CAs in the debug build. iOS simulators: `graphene setup-capture` once (see [docs/network.md](docs/network.md)) | All HTTP(S) traffic with full bodies, any platform |
+
+On iOS simulators, capture turns on by itself after `graphene setup-capture`. Only simulator traffic goes through graphene; other Mac apps are passed straight through, and the Mac's proxy settings are put back when the run ends, even if graphene is killed.
 
 Triage rules (excerpt):
 
@@ -195,7 +210,7 @@ Any Markdown document can be rendered the same way, e.g. release notes: `graphen
 ## Docs
 - [Configuration reference](docs/configuration.md)
 - [Flow steps](docs/flows.md)
-- [AI harness integration](docs/integrations.md)
+- [AI harnesses, CI and team tools](docs/integrations.md)
 - [Network capture & triage](docs/network.md)
 - [Architecture & adding a platform](docs/architecture.md)
 

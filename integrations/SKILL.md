@@ -1,6 +1,6 @@
 ---
 name: graphene
-description: Test the Android/iOS app on a device, emulator or simulator with graphene, and make PDFs from the results (test reports, release notes, QA sign-off). Simple verbs - /graphene test "<feature or steps>", /graphene pdf "<document>", explore, run, bug, findings, fix, devices. Use when the user invokes /graphene or $graphene, or asks to test, QA, verify, smoke-test or reproduce something in the mobile app, or wants a test report or release notes for a feature.
+description: Test the Android/iOS app on a device, emulator or simulator with graphene, and make PDFs from the results (test reports, release notes, QA sign-off). Simple verbs - /graphene test "<feature or steps>", /graphene pdf "<document>", explore, run, bug, findings, fix GF-xxx (fix, re-test and mark verified), compare, publish, devices. Use when the user invokes /graphene or $graphene, or asks to test, QA, verify, smoke-test or reproduce something in the mobile app, or wants a test report or release notes for a feature.
 ---
 
 # graphene: test the mobile app and report on it
@@ -16,7 +16,9 @@ The user types `/graphene <verb> "<what>"`. Read the first word as the verb and 
 | `/graphene bug "<what goes wrong>"` | Reproduce it: `graphene_start`, drive with `graphene_screen` / `graphene_act`, prove it with `graphene_assert`, and report it with `graphene_report_issue` if graphene did not flag it. |
 | `/graphene pdf "<document>"` | Make a PDF. See **pdf** below. |
 | `/graphene findings` | Summarise `findings.md` of the newest run in `test-findings/`. |
-| `/graphene fix "<GF-xxx>"` | Fix a **client** issue using `fix-prompts/GF-xxx.md` from the newest run that has it, then re-test that step. Never patch the app to hide a **backend** issue. |
+| `/graphene fix "<GF-xxx>"` | Fix it, rebuild, and verify. See **fix** below. |
+| `/graphene compare` | What changed since the previous run of the same test: read `changes.md` of the newest run (CLI: `graphene compare`). |
+| `/graphene publish "<github, jira or slack>"` | `graphene_publish {targets}` for the newest run. Do a `dry_run: true` first and show the user what would be sent, unless they already said to send it. |
 | `/graphene devices` | `graphene_devices`. |
 
 Every testing verb ends with `graphene_finish {feature}`. Add `pdf: true` only when the user asked for a PDF or report.
@@ -33,6 +35,29 @@ Screenshots are saved only for failed steps and issues, which keeps runs fast. W
   2. Look for a matching test case in `graphene/flows/` or `graphene/scenarios/` (file name or `feature:`). If one exists, use `graphene_run_flow {path}`.
   3. If there is none, `graphene_start {feature, platform}` and test it yourself. Find the feature's entry point, walk its main path to the end, and try one or two obvious edge cases (empty input, back navigation). Then `graphene_explore {focus: [feature words], minutes: 3}` for anything you missed.
 - Then tell the user: pass or fail, each issue with severity and `client`/`backend`, and the path to `findings.md`. Offer `/graphene pdf "test report for <feature>"` and, for client issues, `/graphene fix`.
+
+## fix
+
+1. Find the issue: the newest run in `test-findings/` whose `findings.md` has the id (or the run the user names). Read the finding, and for a **client** issue its `fix-prompts/GF-xxx.md` (repro steps, stack trace, element, likely source files).
+2. A **backend** issue is the server's to fix: never patch the app to hide it. Summarise it for the API team with the paths of its `api/GF-xxx/` logs, and stop there unless the app also mishandles the failure.
+3. Fix the code. Keep the change to what the issue needs.
+4. Rebuild the app and install it on the same device (the project's own build command, e.g. Gradle `installDebug`, or `xcodebuild` then `xcrun simctl install booted <app>`).
+5. `graphene_verify {finding: "GF-xxx"}`. It replays the flow that found the issue on the same device and settings, and records the result on the finding:
+   - `verified`: tell the user it is fixed, with the new run's folder.
+   - `still_present`: read the new finding, fix again, and verify again (at most twice more, then report what you tried).
+   - `not_reached`: the replay stopped earlier. Look at that step; it may be a different bug.
+6. If `graphene_verify` says there is no flow to replay (the issue came from exploration), re-test the step yourself with `graphene_start`, `graphene_act` and `graphene_finish`. The summary then says whether the issue is gone.
+
+## Checks beyond the screen
+
+When the user asks how the app behaves on a bad network, with other device settings, or about security or performance, add these to the steps you drive:
+
+- Network: `graphene_act {action: "network", text: "offline"}`, `"3g"`, `"2g"`, `"fail:/path:503"` (answers matching API calls with that status), and `"online"` to end it. Check the app shows a clear message and recovers. Slow and failed responses need API capture through the proxy.
+- Device settings: `graphene_act {action: "device", text: "dark"}`, `"large-text"`, `"landscape"` (Android), and `"default"`. graphene puts every setting back at the end. Then look at the screens again: cut-off or overlapping text is the usual bug.
+- Security and performance are checked automatically at `graphene_finish`: secrets or card numbers in the app's logs, plain HTTP, tokens in URLs, sensitive screens not hidden in the app switcher, slow launch and screens, memory growth.
+- Several devices: the CLI takes `-d "iPhone 17,Pixel 9"` or `-d all` and writes one combined report.
+
+`graphene_finish` also says what changed since the previous run of the same test (new 🆕 and fixed issues, broken steps, slower or changed API calls). Mention it in your summary.
 
 ## pdf
 
@@ -79,5 +104,11 @@ graphene pdf --feature "Checkout"                                   # test repor
 graphene pdf --feature "Checkout" --doc release-notes.md            # a document, e.g. release notes
 graphene devices
 graphene inspect                                                    # numbered elements on the current screen
+graphene run graphene/flows --variants dark,large-text              # once per device setting
+graphene smoke -d "iPhone 17,emulator-5554"                         # several devices, one report
+graphene verify GF-003                                              # after a fix: verified or still present
+graphene compare                                                    # what changed since the previous run
+graphene publish github slack --dry-run                             # issues and a summary for the team
+graphene setup-capture                                              # once: capture iOS simulator API calls
 ```
 Add `-p ios` or `-p android` to pick the platform, and `--screenshots every-step` when the user wants a screenshot of every step. `--json` prints a machine-readable summary. Exit code 1 means issues were found, 2 means an error.

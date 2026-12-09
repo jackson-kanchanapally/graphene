@@ -42,6 +42,8 @@ Anywhere a step targets an element:
 | screenshot | `- screenshot: "cart with 2 items"` |
 | open_link | `- open_link: "myapp://orders/42"` |
 | note | `- note: "Starting guest checkout"` |
+| network | `- network: offline` · `slow` / `3g` (400 ms + 50 KB/s) · `2g` (1.5 s + 10 KB/s) · `{ latency: 800ms, kbps: 100 }` · `{ fail: "/v1/feed", status: 503 }` · `online` |
+| device | `- device: dark` · `light` · `large-text` · `larger-text` · `small-text` · `landscape` · `portrait` · `default` · `{ appearance: dark, text_size: largest, orientation: landscape }` |
 
 ### PINs, passwords and other secrets
 
@@ -50,6 +52,39 @@ Keep them out of flow files: reference a variable, e.g. `keypad: "${APP_PIN}"` o
 ### Screens hidden from accessibility
 
 Some UI is not in the accessibility tree: secure PIN pads, games, canvases, some cross-platform views. When a text selector finds nothing there, graphene looks for the text in a screenshot with macOS text recognition (Vision) before waiting it out. On phone-style keypads, digits it cannot read are placed from the keypad grid, but only when the digits it did read sit on the standard 1-2-3 layout; shuffled keypads are never guessed. The first recognition on a machine loads the model (~30-50 s, done in the background when a session starts); after that a read takes ~0.2 s. `GRAPHENE_OCR=0` turns it off.
+
+### Network conditions
+
+`network:` changes the network for the steps after it, until the next `network:` step or the end of the run.
+
+- `offline` cuts every connection. Through the capture proxy the app sees its requests fail. On Android without the proxy, Wi-Fi and mobile data are turned off (and back on at the end).
+- `slow`, `3g`, `2g` and `{ latency, kbps }` delay each response and limit its speed. They need the capture proxy.
+- `{ fail: "/path", status: 503 }` answers every request whose URL contains `/path` with that status, without reaching the server. Use it to check the app's error handling. The injected responses are not reported as backend issues.
+
+```yaml
+steps:
+  - launch
+  - network: { fail: /v1/feed, status: 503 }
+  - tap: "Refresh"
+  - assert_visible: "Couldn't load the feed"
+  - assert_not_visible: "null"
+  - network: offline
+  - tap: "Refresh"
+  - assert_visible: { contains: "offline" }
+  - network: online
+```
+
+### Device settings
+
+`device:` changes a setting of the device: appearance (`light`, `dark`), text size (`smallest`, `default`, `larger`, `largest`) and orientation (`portrait`, `landscape`, Android only). Every setting graphene changes is put back when the run ends. Every UI check (cut-off text, overlap, small targets) then runs in that setting.
+
+To run whole flows once per setting, use `--variants`:
+
+```sh
+graphene run graphene/flows --variants dark,large-text,landscape
+```
+
+That runs every flow with normal settings, then again in each variant. Steps and findings carry the variant in their flow name (`Login [dark]`), so an issue that only shows in dark mode is easy to spot.
 
 On failure the remaining steps are skipped (marked `skipped`), unless `continue_on_failure: true`.
 

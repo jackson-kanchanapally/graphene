@@ -138,6 +138,59 @@ impl Element {
     }
 }
 
+/// Device settings a test can change (and graphene restores afterwards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Setting {
+    Appearance,
+    TextSize,
+    Orientation,
+}
+
+impl Setting {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Setting::Appearance => "appearance",
+            Setting::TextSize => "text size",
+            Setting::Orientation => "orientation",
+        }
+    }
+
+    /// Translate a value from a flow (`dark`, `largest`, `landscape`) into the platform's own value.
+    pub fn value_for(&self, platform: Platform, v: &str) -> Result<String> {
+        let v = v.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        Ok(match (self, platform) {
+            (Setting::Appearance, _) => match v.as_str() {
+                "dark" | "light" => v,
+                o => bail!("appearance must be dark or light, not `{o}`"),
+            },
+            (Setting::TextSize, Platform::Ios) => match v.as_str() {
+                "smallest" => "extra-small".into(),
+                "small" => "small".into(),
+                "default" | "normal" | "medium" => "large".into(),
+                "large" => "extra-large".into(),
+                "larger" => "extra-extra-extra-large".into(),
+                "largest" | "max" => "accessibility-extra-extra-extra-large".into(),
+                o if o.contains("large") || o.contains("small") || o == "medium" => o.into(),
+                o => bail!("unknown text size `{o}` (smallest, small, default, large, larger, largest)"),
+            },
+            (Setting::TextSize, Platform::Android) => match v.as_str() {
+                "smallest" => "0.85".into(),
+                "small" => "0.9".into(),
+                "default" | "normal" | "medium" => "1.0".into(),
+                "large" => "1.15".into(),
+                "larger" => "1.3".into(),
+                "largest" | "max" => "2.0".into(),
+                o if o.parse::<f32>().is_ok() => o.into(),
+                o => bail!("unknown text size `{o}` (smallest, small, default, large, larger, largest)"),
+            },
+            (Setting::Orientation, _) => match v.as_str() {
+                "portrait" | "landscape" => v,
+                o => bail!("orientation must be portrait or landscape, not `{o}`"),
+            },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Key {
@@ -199,6 +252,30 @@ pub trait Device: Send {
     fn in_foreground(&mut self, app: &str) -> Result<Option<bool>>;
     /// Reset crash buffers so only new crashes are reported.
     fn begin_crash_watch(&mut self, app: &str) -> Result<()>;
+    /// The app's memory in MB (resident / PSS), `None` when the platform can't tell.
+    fn memory_mb(&mut self, _app: &str) -> Result<Option<f64>> {
+        Ok(None)
+    }
+    /// What the app wrote to the device log (and its console) since `since_ms` (Unix ms), for leak checks.
+    fn app_logs(&mut self, _app: &str, _since_ms: u64) -> Result<String> {
+        Ok(String::new())
+    }
+    /// A device setting's current value, in the platform's own terms (see [`Setting::value_for`]).
+    fn setting(&mut self, s: Setting) -> Result<String> {
+        bail!("{} can't be read on {}", s.name(), self.platform())
+    }
+    fn set_setting(&mut self, s: Setting, value: &str) -> Result<()> {
+        let _ = value;
+        bail!("{} can't be changed on {}", s.name(), self.platform())
+    }
+    /// Cut the device off the network (or back on) without the capture proxy.
+    fn set_offline(&mut self, _offline: bool) -> Result<()> {
+        bail!("going offline needs API capture through graphene's proxy on {} (network.capture: proxy)", self.platform())
+    }
+    /// Is the app's window hidden from screenshots and the app switcher? `None` when the platform can't tell.
+    fn window_secure(&mut self, _app: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
     fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>>;
     /// Raw log lines for the given tags (used for logcat network capture).
     fn read_logs(&mut self, _tags: &[String]) -> Result<String> {

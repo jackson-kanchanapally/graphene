@@ -6,6 +6,7 @@
 
 pub mod diagnose;
 pub mod logcat;
+pub mod macproxy;
 #[cfg(feature = "proxy")]
 pub mod proxy;
 
@@ -34,6 +35,9 @@ pub struct Exchange {
     pub resp_body: String,
     pub error: Option<String>,
     pub source: String,
+    /// Answered by graphene itself to simulate a failure (`network: { fail: … }`, offline): never a finding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub injected: bool,
 }
 
 impl Exchange {
@@ -86,6 +90,9 @@ pub fn is_relevant(ex: &Exchange, cfg: &NetworkConfig) -> bool {
 
 /// Decide whether an exchange is a problem, and whose, reading the bodies for the reason.
 pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
+    if ex.injected {
+        return None;
+    }
     if !is_relevant(ex, cfg) {
         return None;
     }
@@ -374,6 +381,28 @@ enum Source {
     Proxy(proxy::ProxyHandle),
 }
 
+/// A network condition for the rest of a test (`network:` step).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    Normal,
+    Offline,
+    /// Latency per request and response bandwidth in KB/s.
+    Slow { latency_ms: u64, kbps: u64 },
+    /// Requests whose URL contains the text get this status (one more rule each time).
+    Fail { url_contains: String, status: u16 },
+}
+
+impl Condition {
+    pub fn describe(&self) -> String {
+        match self {
+            Condition::Normal => "Network back to normal".into(),
+            Condition::Offline => "Network offline".into(),
+            Condition::Slow { latency_ms, kbps } => format!("Slow network ({latency_ms} ms latency, {kbps} KB/s)"),
+            Condition::Fail { url_contains, status } => format!("Requests to {url_contains} fail with {status}"),
+        }
+    }
+}
+
 /// Live capture attached to a session.
 pub struct NetworkCapture {
     source: Source,
@@ -393,7 +422,7 @@ impl NetworkCapture {
         let mode = match cfg.capture {
             CaptureMode::Auto => match platform {
                 Platform::Android => CaptureMode::Logcat,
-                Platform::Ios if cfg.ios_system_proxy => CaptureMode::Proxy,
+                Platform::Ios if cfg.ios_system_proxy || macproxy::ca_marker(&device.info().id).is_file() => CaptureMode::Proxy,
                 Platform::Ios => CaptureMode::Off,
             },
             m => m,
@@ -416,10 +445,17 @@ impl NetworkCapture {
                 #[cfg(feature = "proxy")]
                 {
                     let handle = proxy::start(cfg.proxy_port, cfg.mitm, cfg.passthrough_hosts.clone(), nc.store.clone())?;
-                    if platform == Platform::Ios && !cfg.ios_system_proxy {
-                        nc.notes.push("Proxy running but iOS traffic is not routed through it: set `network.ios_system_proxy: true` or point the device's Wi-Fi proxy at this Mac.".into());
+                    let sim = device.info().kind == "simulator";
+                    if platform == Platform::Ios && !sim {
+                        nc.notes.push("Proxy running but a physical iPhone's traffic is not routed through it: set the iPhone's Wi-Fi proxy to this Mac (port {}) and trust the CA (`graphene ca`).".replace("{}", &cfg.proxy_port.to_string()));
                     } else if let Err(e) = device.set_proxy(Some(cfg.proxy_port)) {
-                        nc.notes.push(format!("Could not set device proxy: {e}"));
+                        nc.notes.push(format!("Could not set device proxy: {e:#}"));
+                    } else if platform == Platform::Ios {
+                        // The Mac's own traffic now goes through graphene too: leave it alone.
+                        handle.simulators_only.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if !macproxy::ca_marker(&device.info().id).is_file() {
+                            nc.notes.push("HTTPS calls show up only once the simulator trusts graphene's CA: run `graphene setup-capture` once.".into());
+                        }
                     }
                     nc.source = Source::Proxy(handle);
                     nc.mode = "proxy".into();
@@ -446,6 +482,27 @@ impl NetworkCapture {
         let new = st[self.seen.min(st.len())..].to_vec();
         self.seen = st.len();
         new
+    }
+
+    /// Apply a network condition through the proxy. `false` when capture is not running through the proxy.
+    pub fn set_condition(&mut self, c: &Condition) -> bool {
+        #[cfg(feature = "proxy")]
+        if let Source::Proxy(h) = &self.source {
+            let mut f = h.faults.lock().unwrap();
+            match c {
+                Condition::Normal => *f = proxy::Faults::default(),
+                Condition::Offline => f.offline = true,
+                Condition::Slow { latency_ms, kbps } => {
+                    f.offline = false;
+                    f.latency_ms = *latency_ms;
+                    f.kbps = *kbps;
+                }
+                Condition::Fail { url_contains, status } => f.fail.push((url_contains.clone(), *status)),
+            }
+            return true;
+        }
+        let _ = c;
+        false
     }
 
     pub fn all(&self) -> Vec<Exchange> {

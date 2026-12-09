@@ -102,12 +102,15 @@ pub fn run_file(s: &mut Session, path: &Path, force_ai: bool) -> Result<FlowResu
 pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<FlowResult> {
     let text = std::fs::read_to_string(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let source = std::fs::canonicalize(path).unwrap_or(path.to_path_buf()).display().to_string();
     if matches!(ext, "md" | "txt") {
         let (name, feature, body) = scenario::meta(&text);
         let name = name.unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+        s.meta.sources.insert(name.clone(), source);
         return run_scenario(s, &name, feature.or_else(|| s.feature.clone()), &body, force_ai);
     }
     let mut f = flow::parse_flow(&text, Some(path))?;
+    s.meta.sources.insert(f.name.clone(), source);
     if f.feature.is_none() {
         f.feature = s.feature.clone();
     }

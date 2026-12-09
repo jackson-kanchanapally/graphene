@@ -5,6 +5,7 @@
 
 mod agent;
 mod checks;
+mod compare;
 mod config;
 mod device;
 mod evidence;
@@ -12,15 +13,19 @@ mod explore;
 mod findings;
 mod flow;
 mod integrate;
+mod matrix;
 mod mcp;
 mod network;
+mod publish;
 mod record;
 mod report;
 mod runner;
 mod scenario;
+mod security;
 mod session;
 mod ui;
 mod util;
+mod verify;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -77,6 +82,9 @@ struct RunOpts {
     /// When steps get a screenshot (default from graphene.yaml: on-issue)
     #[arg(long, value_enum)]
     screenshots: Option<config::ScreenshotMode>,
+    /// After the run, publish to: github, jira, slack (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    publish: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -101,6 +109,9 @@ enum Cmd {
     Run {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+        /// Run everything once per device setting: normal, dark, large-text, larger-text, small-text, landscape
+        #[arg(long, value_delimiter = ',')]
+        variants: Vec<String>,
         /// Use the AI agent even when every step compiles
         #[arg(long)]
         ai: bool,
@@ -173,6 +184,13 @@ enum Cmd {
         #[arg(long, short = 'd')]
         device: Option<String>,
     },
+    /// One-time setup for capturing iOS simulator API calls: trust graphene's CA in the booted simulators.
+    /// Every run then routes simulator traffic through graphene and puts the Mac's proxy settings back after.
+    SetupCapture {
+        /// Simulator name or UDID (default: every booted simulator)
+        #[arg(long, short = 'd')]
+        device: Option<String>,
+    },
     /// Run the API capture proxy standalone and print calls (physical devices, debugging)
     Proxy {
         #[arg(long)]
@@ -180,6 +198,44 @@ enum Cmd {
         /// Tunnel HTTPS without decrypting
         #[arg(long)]
         no_mitm: bool,
+    },
+    /// Publish a run's findings as GitHub or Jira issues, or its summary to Slack
+    Publish {
+        /// github, jira, slack
+        #[arg(required = true, value_delimiter = ',')]
+        targets: Vec<String>,
+        /// Run folder (default: the newest run)
+        #[arg(long)]
+        run: Option<PathBuf>,
+        /// Lowest severity published as an issue (default: integrations.min_severity, medium)
+        #[arg(long)]
+        min_severity: Option<String>,
+        /// Show what would be sent, send nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// After a fix: replay the flow that found an issue and mark it verified or still present
+    Verify {
+        /// Finding id, e.g. GF-003
+        finding: String,
+        /// Run folder the finding is in (default: the newest run)
+        #[arg(long)]
+        run: Option<PathBuf>,
+        #[arg(long, short = 'd')]
+        device: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What changed between two runs of the same test: new and fixed issues, broken steps, screens, API calls,
+    /// timings (default: the newest run and the run of the same test before it)
+    Compare {
+        /// Run folder (default: the newest run)
+        run: Option<PathBuf>,
+        /// Run folder to compare with (default: the previous run of the same test)
+        #[arg(long)]
+        against: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Run the MCP server on stdio (used by AI harnesses)
     Mcp,
@@ -237,6 +293,12 @@ fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Valu
         None
     };
     print_summary(&data, &s.dir, pdf.as_deref(), o.json, flows);
+    if !o.publish.is_empty() {
+        match publish::publish(cfg, &o.publish, &s.dir, None, false) {
+            Ok(out) => eprintln!("\n{}", out.trim_end()),
+            Err(e) => eprintln!("\npublish failed: {e:#}"),
+        }
+    }
     Ok(match data.meta.status.as_str() {
         "error" => 2,
         "failed" => 1,
@@ -265,6 +327,14 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
             "flows": flows,
             "findings": findings,
             "notes": flow_notes(data),
+            "changes_since_last_run": compare::load(dir).map(|c| json!({
+                "summary": c.headline(),
+                "file": dir.join("changes.md"),
+                "baseline": c.baseline_run,
+                "new_findings": c.new_findings.iter().map(|f| &f.id).collect::<Vec<_>>(),
+                "fixed": c.fixed_findings.iter().map(|f| &f.title).collect::<Vec<_>>(),
+                "now_failing": c.now_failing.iter().map(|s| &s.action).collect::<Vec<_>>(),
+            })),
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;
@@ -292,10 +362,14 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
             _ => String::new(),
         };
         let owner = if f.owner == findings::Owner::Backend { "BACKEND".to_string() } else { f.owner.as_str().to_string() };
-        eprintln!("  {} {:<8} {:<8} {}{}", f.id, f.severity.as_str(), owner, f.title, extra);
+        let new = if f.regression { " 🆕 regression" } else { "" };
+        eprintln!("  {} {:<8} {:<8} {}{}{}", f.id, f.severity.as_str(), owner, f.title, new, extra);
     }
     for n in flow_notes(data) {
         eprintln!("\n{n}");
+    }
+    if dir.join("changes.md").is_file() {
+        eprintln!("changes:  {}", dir.join("changes.md").display());
     }
     eprintln!("\nfindings: {}", dir.join("findings.md").display());
     if let Some(p) = pdf {
@@ -313,6 +387,8 @@ fn flow_notes(data: &RunData) -> Vec<String> {
                 || n.starts_with("Healed")
                 || n.starts_with("Updated step")
                 || n.contains("recorded-flow.yaml")
+                || n.starts_with("Since the last run")
+                || n.starts_with("Same as the last run")
         })
         .cloned()
         .collect()
@@ -352,11 +428,26 @@ fn real_main(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Run { paths, ai, opts } => {
+        Cmd::Run { opts, .. } | Cmd::Test { opts, .. } | Cmd::Smoke { opts } | Cmd::Explore { opts, .. }
+            if matrix::is_multi(opts.device.as_deref()) =>
+        {
+            let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or_default(), opts.platform)?;
+            matrix::run(&cfg, devices, opts.json, opts.pdf)
+        }
+        Cmd::Run { paths, ai, variants, opts } => {
             let files = flow::collect_files(&paths);
             if files.is_empty() {
                 anyhow::bail!("no flow/scenario files found in {:?}", paths);
             }
+            // Check the variant names before starting.
+            let variants: Vec<(String, Vec<(device::Setting, String)>)> = variants
+                .iter()
+                .map(|v| {
+                    let v = v.trim().to_string();
+                    let settings = if matches!(v.as_str(), "normal" | "as-is" | "current") { Ok(vec![]) } else { flow::preset(&v) };
+                    settings.map(|s| (v, s))
+                })
+                .collect::<Result<_>>()?;
             let mut s = start(
                 &cfg,
                 &opts,
@@ -364,16 +455,27 @@ fn real_main(cli: Cli) -> Result<i32> {
                 "flows",
             )?;
             let mut results = vec![];
-            for f in &files {
-                match runner::run_file(&mut s, f, ai) {
-                    Ok(r) => results.push(serde_json::to_value(&r)?),
-                    Err(e) => {
-                        eprintln!("✗ {}: {e:#}", f.display());
-                        s.meta.errors.push(format!("{}: {e:#}", f.display()));
-                        results.push(json!({"name": f.display().to_string(), "passed": false, "error": format!("{e:#}")}));
+            let passes = if variants.is_empty() { vec![(String::new(), vec![])] } else { variants };
+            for (variant, settings) in &passes {
+                s.variant = (!variant.is_empty()).then(|| variant.clone());
+                if let Err(e) = settings.iter().try_for_each(|(k, v)| s.change_setting(*k, v)) {
+                    eprintln!("✗ variant {variant}: {e:#}");
+                    s.meta.errors.push(format!("variant {variant}: {e:#}"));
+                    continue;
+                }
+                for f in &files {
+                    match runner::run_file(&mut s, f, ai) {
+                        Ok(r) => results.push(serde_json::to_value(&r)?),
+                        Err(e) => {
+                            eprintln!("✗ {}: {e:#}", f.display());
+                            s.meta.errors.push(format!("{}: {e:#}", f.display()));
+                            results.push(json!({"name": f.display().to_string(), "passed": false, "error": format!("{e:#}")}));
+                        }
                     }
                 }
+                s.restore_device();
             }
+            s.variant = None;
             finish(&cfg, s, &opts, results)
         }
         Cmd::Test { scenario, ai, opts } => {
@@ -469,6 +571,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                 anyhow::bail!("built without the `proxy` feature")
             }
         }
+        Cmd::SetupCapture { device } => setup_capture(&cfg, device.as_deref()),
         Cmd::Proxy { port, no_mitm } => {
             #[cfg(feature = "proxy")]
             {
@@ -507,10 +610,94 @@ fn real_main(cli: Cli) -> Result<i32> {
                 anyhow::bail!("built without the `proxy` feature")
             }
         }
+        Cmd::Publish { targets, run, min_severity, dry_run } => {
+            let run = match run {
+                Some(r) => r,
+                None => report::latest_run(&cfg, None)?,
+            };
+            print!("{}", publish::publish(&cfg, &targets, &run, min_severity.as_deref(), dry_run)?);
+            Ok(0)
+        }
+        Cmd::Verify { finding, run, device, json } => {
+            let run = match run {
+                Some(r) => r,
+                None => report::latest_run(&cfg, None)?,
+            };
+            let o = verify::verify(&cfg, &run, &finding, StartOptions { device, ..Default::default() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&json!({"finding": finding, "status": o.status, "message": o.message, "run_dir": o.run_dir}))?);
+            } else {
+                println!("{}", o.message);
+            }
+            Ok(if o.status == "verified" { 0 } else { 1 })
+        }
+        Cmd::Compare { run, against, json } => {
+            let run = match run {
+                Some(r) => r,
+                None => report::latest_run(&cfg, None)?,
+            };
+            let cur = RunData::load(&run)?;
+            let (base_dir, base) = match against {
+                Some(b) => {
+                    let d = RunData::load(&b)?;
+                    (b, d)
+                }
+                None => compare::previous_run(run.parent().unwrap_or(&cfg.output_root()), &cur)
+                    .ok_or_else(|| anyhow::anyhow!("no earlier run of \"{}\" to compare with (use --against <run folder>)", cur.meta.name))?,
+            };
+            let c = compare::compare(&base, &base_dir, &cur, &compare::load_api(&base_dir), &compare::load_api(&run));
+            compare::write(&run, &c)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!("{}", c.markdown());
+            }
+            Ok(if c.now_failing.is_empty() { 0 } else { 1 })
+        }
         Cmd::Mcp => {
             mcp::serve(cfg)?;
             Ok(0)
         }
+    }
+}
+
+fn setup_capture(cfg: &Config, device: Option<&str>) -> Result<i32> {
+    #[cfg(not(feature = "proxy"))]
+    {
+        let _ = (cfg, device);
+        anyhow::bail!("built without the `proxy` feature")
+    }
+    #[cfg(feature = "proxy")]
+    {
+        if let Some(n) = network::macproxy::recover() {
+            println!("{n}");
+        }
+        let ca = network::proxy::Ca::load_or_create()?;
+        let sims: Vec<device::DeviceInfo> = device::list_devices()
+            .into_iter()
+            .filter(|d| d.platform == Platform::Ios && d.kind == "simulator")
+            .filter(|d| device.is_none_or(|w| d.id == w || d.name.eq_ignore_ascii_case(w)))
+            .collect();
+        if sims.is_empty() {
+            anyhow::bail!("no booted iOS simulator{}: boot one (`xcrun simctl boot <name>`) and run this again", device.map(|d| format!(" matches `{d}`")).unwrap_or_default());
+        }
+        for s in &sims {
+            let mut d = device::connect(cfg, Some(Platform::Ios), Some(&s.id))?;
+            println!("✓ {}", d.install_ca(&ca.pem_path.to_string_lossy())?);
+        }
+        let svc = network::macproxy::active_service(&cfg.network.macos_network_service);
+        let now = network::macproxy::read(&svc)?;
+        println!("✓ the Mac's network service is {svc} (proxy now: {})", if now.web.enabled || now.secure.enabled { "set" } else { "off" });
+        if cfg.network.capture == config::CaptureMode::Off {
+            println!("! network.capture is off in graphene.yaml: set it to auto to capture API calls");
+        }
+        println!(
+            "\nDone. Runs on {} now capture API calls with full request and response bodies.\n\
+             During a run the Mac's proxy points at graphene; only simulator traffic is decrypted, and the previous\n\
+             settings are put back when the run ends (also after a crash or Ctrl-C). Relaunch apps that were already open.",
+            sims.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        Ok(0)
     }
 }
 
@@ -553,6 +740,18 @@ fn doctor(cfg: &Config) -> Result<i32> {
         );
     }
     println!("  API capture: {:?}", cfg.network.capture);
+    if let Some(n) = network::macproxy::recover() {
+        println!("  {n}");
+    }
+    for d in devices.iter().filter(|d| d.platform == Platform::Ios && d.kind == "simulator") {
+        let ready = network::macproxy::ca_marker(&d.id).is_file();
+        println!(
+            "{} iOS API capture on {}{}",
+            ok(ready),
+            d.name,
+            if ready { "" } else { " — run `graphene setup-capture` once" }
+        );
+    }
     let ai = agent::configured(&cfg.ai);
     println!(
         "{} built-in AI agent ({} / {}){}",

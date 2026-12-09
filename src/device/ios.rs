@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::process::Command;
 
-use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect};
+use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect, Setting};
 use crate::util;
 
 pub const IDB_INSTALL: &str = "brew tap facebook/fb && brew install idb-companion && pipx install fb-idb";
@@ -166,11 +166,29 @@ pub struct Ios {
     shot_scale: Option<f32>,
     crash_since: std::time::SystemTime,
     reported: std::collections::HashSet<String>,
-    proxy_on: bool,
+    /// The Mac's system proxy pointed at graphene (simulators use the Mac's network); restored when dropped.
+    system_proxy: Option<crate::network::macproxy::SystemProxy>,
     /// Simulator process id of the app from the last `simctl launch`, for a cheap liveness check.
     app_pid: Option<(String, u32)>,
     /// Started on first use; `Some(None)` once it could not start or died, so the CLI is used from then on.
     idb_server: Option<Option<IdbServer>>,
+    /// Simulator: the app's console output (`print`, NSLog) from each launch, and its unified log streamed while
+    /// the test runs, for leak checks. Reading the log afterwards (`log show`) takes ~20 s.
+    console_files: Vec<std::path::PathBuf>,
+    log_stream: Option<(std::process::Child, std::path::PathBuf)>,
+}
+
+impl Drop for Ios {
+    fn drop(&mut self) {
+        if let Some((mut c, p)) = self.log_stream.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+            let _ = std::fs::remove_file(p);
+        }
+        for p in self.console_files.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 impl Ios {
@@ -181,10 +199,35 @@ impl Ios {
             shot_scale: None,
             crash_since: std::time::SystemTime::now(),
             reported: Default::default(),
-            proxy_on: false,
+            system_proxy: None,
             app_pid: None,
             idb_server: None,
+            console_files: vec![],
+            log_stream: None,
         })
+    }
+
+    /// Start streaming the app's unified log (simulator), once.
+    fn start_log_stream(&mut self, app: &str) {
+        if self.log_stream.is_some() {
+            return;
+        }
+        let id = self.info.id.clone();
+        let Ok(container) = self.simctl(&["get_app_container", &id, app]) else { return };
+        let plist = format!("{}/Info.plist", container.trim());
+        let Ok(exe) = util::run_str("plutil", &["-extract", "CFBundleExecutable", "raw", "-o", "-", &plist]) else { return };
+        let exe = exe.trim().replace('"', "");
+        let path = std::env::temp_dir().join(format!("graphene-log-{}-{}.txt", std::process::id(), id));
+        let Ok(file) = std::fs::File::create(&path) else { return };
+        let child = Command::new("xcrun")
+            .args(["simctl", "spawn", &id, "log", "stream", "--style", "compact", "--level", "debug", "--predicate"])
+            .arg(format!("process == \"{exe}\""))
+            .stdout(file)
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(c) = child {
+            self.log_stream = Some((c, path));
+        }
     }
 
     fn sim(&self) -> bool {
@@ -411,8 +454,17 @@ impl Device for Ios {
                 // provide app_path for that. Here we at least terminate first.
                 let _ = self.simctl(&["terminate", &self.info.id.clone(), app]);
             }
+            // The app's stdout/stderr go to a file per launch (a launch overwrites its file).
+            let console = std::env::temp_dir().join(format!(
+                "graphene-console-{}-{}-{}.txt",
+                std::process::id(),
+                self.info.id,
+                self.console_files.len()
+            ));
+            let (out_arg, err_arg) = (format!("--stdout={}", console.display()), format!("--stderr={}", console.display()));
+            self.console_files.push(console);
             // Prints "<bundle id>: <pid>".
-            let out = self.simctl(&["launch", &self.info.id.clone(), app])?;
+            let out = self.simctl(&["launch", &out_arg, &err_arg, &self.info.id.clone(), app])?;
             self.app_pid = out.trim().rsplit(':').next().and_then(|p| p.trim().parse().ok()).map(|pid| (app.to_string(), pid));
             Ok(())
         } else {
@@ -460,7 +512,54 @@ impl Device for Ios {
         Ok(None)
     }
 
-    fn begin_crash_watch(&mut self, _app: &str) -> Result<()> {
+    fn memory_mb(&mut self, app: &str) -> Result<Option<f64>> {
+        let Some((_, pid)) = self.app_pid.as_ref().filter(|(a, _)| a == app) else { return Ok(None) };
+        let out = util::run_str("ps", &["-o", "rss=", "-p", &pid.to_string()]).unwrap_or_default();
+        Ok(out.trim().parse::<f64>().ok().map(|kb| kb / 1024.0))
+    }
+
+    fn app_logs(&mut self, _app: &str, _since_ms: u64) -> Result<String> {
+        let mut text = String::new();
+        if let Some((c, p)) = &mut self.log_stream {
+            // Give the stream a moment to write the last lines.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = c.kill();
+            let _ = c.wait();
+            text.push_str(&std::fs::read_to_string(&*p).unwrap_or_default());
+            let _ = std::fs::remove_file(&*p);
+            self.log_stream = None;
+        }
+        for p in &self.console_files {
+            text.push_str(&std::fs::read_to_string(p).unwrap_or_default());
+        }
+        Ok(text)
+    }
+
+    fn setting(&mut self, s: Setting) -> Result<String> {
+        if !self.sim() {
+            bail!("{} can only be changed on simulators", s.name());
+        }
+        let id = self.info.id.clone();
+        match s {
+            Setting::Appearance => Ok(self.simctl(&["ui", &id, "appearance"])?.trim().to_string()),
+            Setting::TextSize => Ok(self.simctl(&["ui", &id, "content_size"])?.trim().to_string()),
+            Setting::Orientation => bail!("simctl can't rotate a simulator: test landscape on Android, or rotate it in Simulator (⌘←)"),
+        }
+    }
+
+    fn set_setting(&mut self, s: Setting, value: &str) -> Result<()> {
+        let id = self.info.id.clone();
+        match s {
+            Setting::Appearance => self.simctl(&["ui", &id, "appearance", value]).map(|_| ()),
+            Setting::TextSize => self.simctl(&["ui", &id, "content_size", value]).map(|_| ()),
+            Setting::Orientation => bail!("simctl can't rotate a simulator: test landscape on Android, or rotate it in Simulator (⌘←)"),
+        }
+    }
+
+    fn begin_crash_watch(&mut self, app: &str) -> Result<()> {
+        if self.sim() {
+            self.start_log_stream(app);
+        }
         self.crash_since = std::time::SystemTime::now();
         self.reported.clear();
         Ok(())
@@ -497,22 +596,19 @@ impl Device for Ios {
     }
 
     fn set_proxy(&mut self, port: Option<u16>) -> Result<()> {
-        // Simulators share the Mac's network stack, so the macOS system proxy applies.
-        // Only done when the user opts in with `network.ios_system_proxy: true`.
-        let svc = std::env::var("GRAPHENE_MACOS_NETWORK_SERVICE").unwrap_or_else(|_| "Wi-Fi".into());
+        // Simulators share the Mac's network stack, so the macOS system proxy applies. The settings from before
+        // are saved and put back afterwards (see network/macproxy.rs).
         match port {
-            Some(p) => {
-                let ps = p.to_string();
-                util::run("networksetup", &["-setwebproxy", &svc, "127.0.0.1", &ps])?;
-                util::run("networksetup", &["-setsecurewebproxy", &svc, "127.0.0.1", &ps])?;
-                self.proxy_on = true;
+            Some(p) if self.system_proxy.is_none() => {
+                let fallback = std::env::var("GRAPHENE_MACOS_NETWORK_SERVICE").unwrap_or_else(|_| "Wi-Fi".into());
+                self.system_proxy = Some(crate::network::macproxy::SystemProxy::enable(p, &fallback)?);
             }
-            None if self.proxy_on => {
-                util::run("networksetup", &["-setwebproxystate", &svc, "off"])?;
-                util::run("networksetup", &["-setsecurewebproxystate", &svc, "off"])?;
-                self.proxy_on = false;
+            Some(_) => {}
+            None => {
+                if let Some(mut sp) = self.system_proxy.take() {
+                    sp.restore();
+                }
             }
-            None => {}
         }
         Ok(())
     }
@@ -524,6 +620,11 @@ impl Device for Ios {
             );
         }
         self.simctl(&["keychain", &self.info.id.clone(), "add-root-cert", pem_path])?;
+        let marker = crate::network::macproxy::ca_marker(&self.info.id);
+        if let Some(d) = marker.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&marker, pem_path);
         Ok(format!("Installed graphene CA into simulator {} keychain.", self.info.name))
     }
 }

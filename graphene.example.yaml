@@ -32,7 +32,8 @@ evidence:
   annotate: true            # draw a box around the tapped element
 
 network:
-  # auto: Android → logcat (OkHttp HttpLoggingInterceptor, zero setup)
+  # auto: Android → logcat (OkHttp HttpLoggingInterceptor, zero setup);
+  #       iOS simulators → proxy once `graphene setup-capture` was run for them
   # proxy: built-in HTTPS proxy with full request/response bodies (run `graphene ca --install`)
   capture: auto
   proxy_port: 8899
@@ -40,12 +41,26 @@ network:
   slow_ms: 3000
   redact_headers: [authorization, cookie, set-cookie, x-api-key]
   # passthrough_hosts: [ws.example.com]    # websockets / pinned hosts, not decrypted
-  # ios_system_proxy: true                 # route the iOS simulator through the proxy (changes macOS proxy during runs)
+  # ios_system_proxy: true                 # capture iOS simulators even without `graphene setup-capture`
 
 checks:
   accessibility: true
   min_touch_target: 40
   # error_patterns: ["something went wrong", "failed to load"]
+  security: true             # secrets in app logs, plain HTTP, secrets in URLs, unprotected sensitive screens
+  slow_screen_ms: 5000       # a screen slower than this to appear is reported
+  memory_growth_mb: 150      # memory growth over a run above this is reported
+
+# Where `graphene publish` (and `--publish`) sends results. Tokens come from the
+# environment or the macOS Keychain (service "graphene"), never from this file.
+# integrations:
+#   min_severity: medium     # lowest severity published as an issue
+#   github_repo: your-org/your-app       # default: the repo of the current folder (uses `gh`)
+#   github_labels: [graphene]
+#   jira_url: https://yourteam.atlassian.net
+#   jira_project: APP
+#   jira_email: qa@example.com           # API token in JIRA_TOKEN
+#   slack_webhook_var: SLACK_WEBHOOK_URL
 
 explore:
   max_actions: 60

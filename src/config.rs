@@ -30,6 +30,8 @@ pub struct Config {
     pub explore: ExploreConfig,
     pub report: ReportConfig,
     pub flows: FlowsConfig,
+    /// Where results go besides the run folder: GitHub or Jira issues, Slack.
+    pub integrations: IntegrationsConfig,
     /// Optional built-in AI agent for plain-English scenarios (not needed
     /// when an AI harness such as Claude Code drives graphene over MCP).
     pub ai: AiConfig,
@@ -54,6 +56,7 @@ impl Default for Config {
             explore: ExploreConfig::default(),
             report: ReportConfig::default(),
             flows: FlowsConfig::default(),
+            integrations: IntegrationsConfig::default(),
             ai: AiConfig::default(),
             root: PathBuf::from("."),
         }
@@ -224,6 +227,12 @@ pub struct ChecksConfig {
     pub overlap: bool,
     pub offscreen: bool,
     pub blank_screen: bool,
+    /// Secrets, tokens and card numbers in the app's logs or URLs, plain HTTP, unprotected PIN screens.
+    pub security: bool,
+    /// A screen that took longer than this to appear (`wait_for`, `assert_visible`) is reported. 0 = off.
+    pub slow_screen_ms: u64,
+    /// The app's memory growing by more than this during a run is reported. 0 = off.
+    pub memory_growth_mb: f64,
 }
 
 impl Default for ChecksConfig {
@@ -256,6 +265,44 @@ impl Default for ChecksConfig {
             overlap: true,
             offscreen: true,
             blank_screen: true,
+            security: true,
+            slow_screen_ms: 5000,
+            memory_growth_mb: 150.0,
+        }
+    }
+}
+
+/// Publishing findings and summaries. Tokens and webhook URLs are read like flow variables (environment,
+/// then the macOS Keychain), never from this file.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct IntegrationsConfig {
+    /// Findings below this severity are not published as issues.
+    pub min_severity: String,
+    /// `owner/repo` for GitHub issues (default: the repo `gh` sees in the current folder).
+    pub github_repo: Option<String>,
+    pub github_labels: Vec<String>,
+    /// e.g. https://yourteam.atlassian.net
+    pub jira_url: Option<String>,
+    pub jira_project: Option<String>,
+    pub jira_issue_type: String,
+    /// Account e-mail for the Jira API token (variable JIRA_TOKEN).
+    pub jira_email: Option<String>,
+    /// Variable holding the Slack incoming-webhook URL.
+    pub slack_webhook_var: String,
+}
+
+impl Default for IntegrationsConfig {
+    fn default() -> Self {
+        Self {
+            min_severity: "medium".into(),
+            github_repo: None,
+            github_labels: vec!["graphene".into()],
+            jira_url: None,
+            jira_project: None,
+            jira_issue_type: "Bug".into(),
+            jira_email: None,
+            slack_webhook_var: "SLACK_WEBHOOK_URL".into(),
         }
     }
 }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::checks::Checker;
+use crate::compare;
 use crate::config::{Config, ScreenshotMode};
 use crate::device::{self, Device, Element, Key, Platform, Rect};
 use crate::evidence::Evidence;
@@ -41,6 +42,20 @@ pub struct StepRecord {
     pub error: Option<String>,
     pub findings: Vec<String>,
     pub started_ms: u64,
+    /// The buttons and fields on screen after the step (digits as `#`), to notice screens that changed between runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<String>,
+}
+
+/// Timings and resource use, compared between runs.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Metrics {
+    /// Each launch: ms until the first screen had content.
+    #[serde(default)]
+    pub launch_ms: Vec<u64>,
+    /// The app's memory after each launch and at the end of the run.
+    #[serde(default)]
+    pub memory_mb: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -69,6 +84,17 @@ pub struct RunMeta {
     pub errors: Vec<String>,
     pub tool_version: String,
     pub dir: String,
+    #[serde(default)]
+    pub metrics: Metrics,
+    /// The earlier run this one was compared with (see changes.md).
+    #[serde(default)]
+    pub compared_with: Option<String>,
+    /// Flow and scenario files run, by flow name: what `graphene verify` replays.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
+    /// This session recorded as a flow (MCP-driven and plain-English sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
 }
 
 /// Persisted as `run.json`; everything reports are built from.
@@ -150,6 +176,16 @@ pub struct Session {
     /// Where this session was saved as a flow.
     pub saved_flow: Option<PathBuf>,
     checked_screens: HashSet<String>,
+    /// Values typed as secrets (keypad PINs, masked inputs), only in memory: to spot them in logs and URLs.
+    secrets: Vec<String>,
+    /// The PIN/password screen protection check ran.
+    secure_checked: bool,
+    /// Device settings changed by the test, with their values before, restored at the end.
+    changed_settings: Vec<(device::Setting, String)>,
+    /// The network condition set by a `network` step (restored to normal at the end).
+    pub net_condition: Option<network::Condition>,
+    /// The device-setting variant being run (`--variants`): added to flow names.
+    pub variant: Option<String>,
     flow_step_start: usize,
     started: Instant,
     screen: Option<(i32, i32)>,
@@ -169,7 +205,16 @@ impl Session {
             )
         })?;
 
-        let name = if opts.name.trim().is_empty() { opts.feature.clone().unwrap_or_else(|| "run".into()) } else { opts.name.clone() };
+        let mut name = if opts.name.trim().is_empty() { opts.feature.clone().unwrap_or_else(|| "run".into()) } else { opts.name.clone() };
+        // One of several devices run together (see matrix.rs): its own run name, proxy port and maybe no capture.
+        if let Ok(label) = std::env::var("GRAPHENE_DEVICE_LABEL") {
+            name = format!("{name} ({label})");
+        }
+        let mut cfg = cfg;
+        if let Some(p) = std::env::var("GRAPHENE_PROXY_PORT").ok().and_then(|p| p.parse().ok()) {
+            cfg.network.proxy_port = p;
+        }
+        let opts = StartOptions { no_network: opts.no_network || std::env::var_os("GRAPHENE_NO_NETWORK").is_some(), ..opts };
         let run_id = format!("{}-{}", util::run_stamp(), util::slug(&name));
         let dir = cfg.output_root().join(&run_id);
         std::fs::create_dir_all(dir.join("screenshots"))?;
@@ -257,6 +302,11 @@ impl Session {
             heals: vec![],
             saved_flow: None,
             checked_screens: HashSet::new(),
+            secrets: vec![],
+            secure_checked: false,
+            changed_settings: vec![],
+            net_condition: None,
+            variant: None,
             flow_step_start: 0,
             started: Instant::now(),
             screen: None,
@@ -266,6 +316,10 @@ impl Session {
     }
 
     pub fn set_flow(&mut self, name: Option<String>, feature: Option<String>) {
+        let name = match (&self.variant, name) {
+            (Some(v), Some(n)) => Some(format!("{n} [{v}]")),
+            (_, n) => n,
+        };
         if let Some(n) = &name {
             if !self.meta.flows.contains(n) {
                 self.meta.flows.push(n.clone());
@@ -521,6 +575,7 @@ impl Session {
         }
         let text = record::flow_file(&name, self.meta.feature.as_deref().or(self.feature.as_deref()), &header, &steps);
         let _ = std::fs::write(self.dir.join("recorded-flow.yaml"), &text);
+        self.meta.replay = Some(self.dir.join("recorded-flow.yaml").display().to_string());
         if path.exists() {
             self.meta.notes.push(format!(
                 "This session was recorded as {} (not saved to {}, which already exists).",
@@ -535,6 +590,7 @@ impl Session {
                 shown.display(),
                 shown.display()
             ));
+            self.meta.replay = Some(std::fs::canonicalize(&path).unwrap_or(path.clone()).display().to_string());
             self.saved_flow = Some(path);
         }
     }
@@ -621,6 +677,10 @@ impl Session {
                     }
                 }
                 let ms = t0.elapsed().as_millis() as u64;
+                self.meta.metrics.launch_ms.push(ms);
+                if let Ok(Some(mb)) = self.device.memory_mb(&app) {
+                    self.meta.metrics.memory_mb.push(mb);
+                }
                 if ms > 5000 {
                     let f = Finding::new(
                         format!("Slow app launch ({:.1}s to first screen)", ms as f64 / 1000.0),
@@ -666,6 +726,9 @@ impl Session {
                         crate::util::KEYCHAIN_SERVICE
                     );
                 }
+                if !self.secrets.contains(keys) {
+                    self.secrets.push(keys.clone());
+                }
                 let pos = self.keypad_keys(keys)?;
                 let n = keys.chars().count();
                 for (i, c) in keys.chars().enumerate() {
@@ -678,7 +741,10 @@ impl Session {
                 }
                 Ok(None)
             }
-            Action::Input { target, text, clear, enter, .. } => {
+            Action::Input { target, text, clear, enter, secret } => {
+                if *secret && !self.secrets.contains(text) {
+                    self.secrets.push(text.clone());
+                }
                 let mut rect = None;
                 if let Some(t) = target {
                     let (el, (x, y)) = self.resolve(t, el_timeout)?;
@@ -759,6 +825,15 @@ impl Session {
                 }
             }
             Action::Screenshot(_) | Action::CheckUi | Action::Note(_) => Ok(None),
+            Action::Network(c) => self.set_network(c.clone()).map(|_| None),
+            Action::Device(changes) => {
+                for (s, v) in changes {
+                    self.change_setting(*s, v)?;
+                }
+                // Let the app redraw with the new setting.
+                std::thread::sleep(Duration::from_millis(800));
+                Ok(None)
+            }
             Action::OpenLink(u) => self.device.open_link(u).map(|_| None),
             Action::ExpectApi { url_contains, method, status, timeout } => {
                 let deadline = Instant::now() + Duration::from_millis(timeout.unwrap_or(el_timeout));
@@ -831,6 +906,7 @@ impl Session {
         let screenshot = if want_shot { self.capture(&shot_name, mark) } else { None };
         // A finding on this step takes the screenshot then, with the same box around the element acted on.
         self.step_mark = mark.map(|m| (index, m));
+        let controls = self.controls(&els);
 
         self.steps.push(StepRecord {
             index,
@@ -844,6 +920,7 @@ impl Session {
             error: res.as_ref().err().map(|e| format!("{e:#}")),
             findings: vec![],
             started_ms,
+            controls,
         });
 
         // Network triage for calls made during this step.
@@ -851,7 +928,10 @@ impl Session {
         // Crashes / ANRs.
         if action.mutates() && !matches!(action, Action::Stop) {
             // Back/Home/links may legitimately leave the app: only real crash reports count then.
-            let may_leave = matches!(action, Action::Press(Key::Back) | Action::Press(Key::Home) | Action::OpenLink(_));
+            let may_leave = matches!(
+                action,
+                Action::Press(Key::Back) | Action::Press(Key::Home) | Action::OpenLink(_) | Action::Device(_) | Action::Network(_)
+            );
             new_findings.extend(self.check_crashes(index, may_leave));
         }
         // UI heuristics once per distinct screen (or when asked).
@@ -860,6 +940,10 @@ impl Session {
             if matches!(action, Action::CheckUi) || self.checked_screens.insert(sig) {
                 new_findings.extend(self.run_ui_checks(&els, index, matches!(action, Action::CheckUi)));
             }
+        }
+        // Security and speed.
+        if !failed {
+            new_findings.extend(self.step_checks(action, &els, index, t0.elapsed().as_millis() as u64));
         }
         // Functional failure, attributed to the backend when an API failure explains it.
         if let Err(e) = &res {
@@ -897,6 +981,7 @@ impl Session {
             error: None,
             findings: vec![],
             started_ms: util::now_ms(),
+            controls: vec![],
         });
     }
 
@@ -1222,11 +1307,234 @@ impl Session {
         Ok(text)
     }
 
+    /// Checks tied to one step: a slow screen, a PIN or password screen that screenshots and the app switcher can
+    /// see (Android: no FLAG_SECURE).
+    fn step_checks(&mut self, action: &Action, els: &[Element], step: usize, ms: u64) -> Vec<String> {
+        let mut ids = vec![];
+        let slow = self.cfg.checks.slow_screen_ms;
+        if let (Action::WaitFor { target, .. } | Action::AssertVisible { target, .. }, true) = (action, slow > 0 && ms > slow) {
+            let mut f = Finding::new(
+                format!("Slow screen: {} took {:.1}s to appear", target.describe(), ms as f64 / 1000.0),
+                Severity::Low,
+                Category::Performance,
+                Owner::Unknown,
+                format!(
+                    "{} appeared {ms} ms after the previous step (checks.slow_screen_ms: {slow}). Users see a blank or loading \
+                     screen meanwhile. Check the API calls of this step and any work done on the main thread before the screen is shown.",
+                    target.describe()
+                ),
+            );
+            f.key = format!("slow-screen|{}", target.describe());
+            ids.extend(self.record_finding(f, Some(step), None));
+        }
+        let sensitive = matches!(action, Action::Keypad(_) | Action::Input { secret: true, .. }) || els.iter().any(|e| e.password);
+        if self.cfg.checks.security && sensitive && !self.secure_checked {
+            self.secure_checked = true;
+            let app = self.app.clone();
+            if let Ok(Some(false)) = self.device.window_secure(&app) {
+                let mut f = Finding::new(
+                    "PIN or password screen is not protected from screenshots and the app switcher",
+                    Severity::Medium,
+                    Category::Security,
+                    Owner::Client,
+                    "This screen takes a PIN or password, but its window does not set FLAG_SECURE: other apps can record it, \
+                     screenshots capture it and the recent-apps switcher shows its content. Set \
+                     `window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)` for \
+                     this screen (or the activity hosting it).",
+                );
+                f.key = "flag-secure".into();
+                ids.extend(self.record_finding(f, Some(step), None));
+            }
+        }
+        ids
+    }
+
+    /// End-of-run checks: secrets in the app's logs and URLs, plain HTTP, memory growth.
+    fn final_checks(&mut self) {
+        let app = self.app.clone();
+        if self.cfg.checks.security {
+            let since = self.steps.first().map(|s| s.started_ms).unwrap_or_else(util::now_ms).saturating_sub(2000);
+            let logs = self.device.app_logs(&app, since).unwrap_or_default();
+            for leak in crate::security::scan_logs(&logs, &self.secrets) {
+                let rel = format!("security/log-leak-{}.txt", util::slug(&leak.what));
+                let _ = std::fs::create_dir_all(self.dir.join("security"));
+                let _ = std::fs::write(
+                    self.dir.join(&rel),
+                    format!("{} line(s) of the app's log contain {} (masked here):\n\n{}\n", leak.count, leak.what, leak.lines.join("\n")),
+                );
+                let mut f = Finding::new(
+                    format!("App writes {} to the device log", leak.what),
+                    leak.severity,
+                    Category::Security,
+                    Owner::Client,
+                    format!(
+                        "{} line(s) the app logged during this test contain {}. Device logs can be read by anyone with the phone \
+                         and a cable, by crash and log collectors, and on older Android versions by other apps. Remove the \
+                         log call or log a masked value, and make sure debug logging is off in release builds.\n\nExample (masked):\n{}",
+                        leak.count,
+                        leak.what,
+                        leak.lines.first().cloned().unwrap_or_default()
+                    ),
+                );
+                f.key = format!("log-leak|{}", leak.what);
+                f.evidence.push(rel);
+                f.step = None;
+                self.record_finding(f, None, None);
+            }
+            let exs: Vec<Exchange> = self.net.all();
+            let mut hosts: Vec<String> = crate::security::plain_http(&exs).iter().map(|e| e.host().to_string()).collect();
+            hosts.sort();
+            hosts.dedup();
+            for h in hosts {
+                let mut f = Finding::new(
+                    format!("API calls over plain HTTP to {h}"),
+                    Severity::High,
+                    Category::Security,
+                    Owner::Client,
+                    format!(
+                        "The app sent requests to http://{h} without TLS: anyone on the same network can read and change them. \
+                         Use https:// (and remove cleartext exceptions from the network security config / App Transport Security)."
+                    ),
+                );
+                f.key = format!("plain-http|{h}");
+                self.record_finding(f, None, None);
+            }
+            for e in crate::security::secrets_in_urls(&exs, &self.secrets).into_iter().take(3) {
+                let url = crate::security::masked_url(&e.url, &self.secrets);
+                let mut f = Finding::new(
+                    "A PIN or password typed in the test is sent in a URL",
+                    Severity::High,
+                    Category::Security,
+                    Owner::Client,
+                    format!(
+                        "{} {url}\n\nValues in URLs end up in server, proxy and analytics logs and in browser history. Send them \
+                         in the request body (over HTTPS) instead.",
+                        e.method
+                    ),
+                );
+                f.key = format!("secret-url|{}", compare::endpoint(&e.url));
+                self.record_finding(f, None, None);
+            }
+        }
+        let growth = self.cfg.checks.memory_growth_mb;
+        if let (Some(first), Some(last)) = (self.meta.metrics.memory_mb.first(), self.meta.metrics.memory_mb.last()) {
+            if growth > 0.0 && last - first > growth {
+                let mut f = Finding::new(
+                    format!("Memory grew from {first:.0} MB to {last:.0} MB during the test"),
+                    Severity::Medium,
+                    Category::Performance,
+                    Owner::Client,
+                    format!(
+                        "The app used {first:.0} MB after launch and {last:.0} MB at the end (checks.memory_growth_mb: {growth:.0}). \
+                         Steady growth while moving between screens usually means a leak: screens, images or listeners kept \
+                         after they are closed. Profile with Android Studio's Memory Profiler or Xcode's Memory Graph."
+                    ),
+                );
+                f.key = "memory-growth".into();
+                f.step = None;
+                self.record_finding(f, None, None);
+            }
+        }
+    }
+
+    /// Put back device settings and the network as they were before the test.
+    pub fn restore_device(&mut self) {
+        for (s, v) in std::mem::take(&mut self.changed_settings).into_iter().rev() {
+            if let Err(e) = self.device.set_setting(s, &v) {
+                self.meta.notes.push(format!("Could not restore the {}: {e}", s.name()));
+            }
+        }
+        if self.net_condition.take().is_some() {
+            let _ = self.set_network(network::Condition::Normal);
+        }
+    }
+
+    /// Change a device setting for the rest of the test (it is restored at the end).
+    pub fn change_setting(&mut self, s: device::Setting, value: &str) -> Result<()> {
+        let v = s.value_for(self.device.platform(), value)?;
+        if !self.changed_settings.iter().any(|(k, _)| *k == s) {
+            let before = self.device.setting(s)?;
+            self.changed_settings.push((s, before));
+        }
+        self.device.set_setting(s, &v)?;
+        self.screen = None;
+        self.invalidate();
+        Ok(())
+    }
+
+    /// Simulate network conditions: through the capture proxy, or (offline only) the device itself.
+    pub fn set_network(&mut self, c: network::Condition) -> Result<()> {
+        if !self.net.set_condition(&c) {
+            match c {
+                network::Condition::Offline => self.device.set_offline(true)?,
+                network::Condition::Normal => {
+                    if self.net_condition.is_some() {
+                        self.device.set_offline(false)?;
+                    }
+                }
+                _ => bail!(
+                    "slow networks and server errors are simulated by graphene's proxy: turn on API capture \
+                     (`network.capture: proxy`; on iOS run `graphene setup-capture` once)"
+                ),
+            }
+        }
+        self.net_condition = if c == network::Condition::Normal { None } else { Some(c) };
+        Ok(())
+    }
+
+    /// Labels of the buttons and fields on screen, digits as `#`, for comparing screens between runs.
+    fn controls(&mut self, els: &[Element]) -> Vec<String> {
+        let Ok(screen) = self.screen_size() else { return vec![] };
+        let mut out: Vec<String> = ui::interesting(els, screen)
+            .into_iter()
+            .filter(|e| (e.clickable || e.editable) && !e.password)
+            .map(|e| {
+                let l: String = e.label().split_whitespace().collect::<Vec<_>>().join(" ");
+                let l: String = l.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+                crate::util::short(&l, 40)
+            })
+            .filter(|l| !l.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out.truncate(60);
+        out
+    }
+
+    /// Compare with the previous run of the same test, mark findings it did not have, write changes.md.
+    fn compare_with_previous(&mut self) {
+        let Ok(cur) = self.data() else { return };
+        let Some((base_dir, base)) = compare::previous_run(&self.cfg.output_root(), &cur) else { return };
+        let changes = compare::compare(&base, &base_dir, &cur, &compare::load_api(&base_dir), &compare::load_api(&self.dir));
+        let broke: Vec<(Option<String>, String)> = changes.now_failing.iter().map(|c| (c.flow.clone(), c.action.clone())).collect();
+        let new: HashSet<String> = changes.new_findings.iter().map(|f| f.id.clone()).collect();
+        for f in &mut self.findings.items {
+            let step = f.step.and_then(|i| self.steps.get(i - 1));
+            if new.contains(&f.id) && step.is_some_and(|s| broke.contains(&(s.flow.clone(), s.action.clone()))) {
+                f.regression = true;
+                f.description.push_str(&format!("\n\nRegression: this step passed in the previous run ({}).", base.meta.run_id));
+            }
+        }
+        self.meta.compared_with = Some(base.meta.run_id.clone());
+        let _ = compare::write(&self.dir, &changes);
+        self.meta.notes.push(changes.headline());
+    }
+
     pub fn finish(&mut self) -> Result<RunData> {
         if self.finished {
             return self.data();
         }
         self.poll_network(None);
+        let app = self.app.clone();
+        if let Ok(Some(mb)) = self.device.memory_mb(&app) {
+            self.meta.metrics.memory_mb.push(mb);
+        }
+        self.restore_device();
+        self.final_checks();
+        let api = compare::api_calls(&self.net.all().into_iter().filter(|e| network::is_relevant(e, &self.cfg.network)).collect::<Vec<_>>());
+        if !api.is_empty() {
+            let _ = std::fs::write(self.dir.join("api.json"), serde_json::to_vec_pretty(&api).unwrap_or_default());
+        }
         self.net.stop(self.device.as_mut());
         self.evidence.flush();
         self.save_recording();
@@ -1244,6 +1552,9 @@ impl Session {
         } else {
             "passed".into()
         };
+        if self.meta.errors.is_empty() {
+            self.compare_with_previous();
+        }
         let data = self.data()?;
         std::fs::write(self.dir.join("run.json"), serde_json::to_vec_pretty(&data)?)?;
         let mut meta_json = serde_json::to_value(&self.meta)?;
@@ -1251,6 +1562,7 @@ impl Session {
         meta_json["device"] =
             serde_json::Value::String(format!("{} ({}, {})", self.meta.device, self.meta.os_version, self.meta.device_id));
         findings::write_files(&self.dir, &meta_json, &self.findings)?;
+        let _ = std::fs::write(self.dir.join("junit.xml"), crate::publish::junit(&data));
         Ok(data)
     }
 
