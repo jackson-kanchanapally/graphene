@@ -198,11 +198,7 @@ impl Changes {
             format!("{flow}{}{}", c.action, c.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())
         };
         section(&mut s, "Broken since the last run", self.now_failing.iter().map(step).collect());
-        section(
-            &mut s,
-            "New issues",
-            self.new_findings.iter().map(|f| format!("{} [{}] {}", f.id, f.severity, f.title)).collect(),
-        );
+        section(&mut s, "New issues", self.new_findings.iter().map(|f| format!("{} [{}] {}", f.id, f.severity, f.title)).collect());
         section(&mut s, "Fixed", self.fixed_findings.iter().map(|f| format!("[{}] {}", f.severity, f.title)).collect());
         section(&mut s, "Passing again", self.now_passing.iter().map(step).collect());
         section(
@@ -378,7 +374,9 @@ fn compare_api(base: &[ApiCall], cur: &[ApiCall]) -> Vec<ApiChange> {
         let (sb, sc) = (statuses(before), statuses(now));
         let ok = |s: &BTreeSet<u16>| s.iter().all(|x| (200..400).contains(x));
         if ok(&sb) != ok(&sc) || (sb != sc && !ok(&sc)) {
-            let list = |s: &BTreeSet<u16>| s.iter().map(|x| if *x == 0 { "no response".into() } else { x.to_string() }).collect::<Vec<_>>().join("/");
+            let list = |s: &BTreeSet<u16>| {
+                s.iter().map(|x| if *x == 0 { "no response".into() } else { x.to_string() }).collect::<Vec<_>>().join("/")
+            };
             out.push(ApiChange { endpoint: k.clone(), kind: "status".into(), detail: format!("{} → {}", list(&sb), list(&sc)) });
         }
         let med = |v: &[ApiCall]| {
@@ -390,7 +388,8 @@ fn compare_api(base: &[ApiCall], cur: &[ApiCall]) -> Vec<ApiChange> {
         if tb > 0 && tc > tb * 2 && tc >= tb + 300 {
             out.push(ApiChange { endpoint: k.clone(), kind: "slower".into(), detail: format!("{tb} ms → {tc} ms") });
         }
-        let ok_shape = |v: &[ApiCall]| v.iter().rev().find(|a| (200..300).contains(&a.status) && !a.shape.is_empty()).map(|a| a.shape.clone());
+        let ok_shape =
+            |v: &[ApiCall]| v.iter().rev().find(|a| (200..300).contains(&a.status) && !a.shape.is_empty()).map(|a| a.shape.clone());
         if let (Some(x), Some(y)) = (ok_shape(before), ok_shape(now)) {
             let (x, y): (BTreeSet<String>, BTreeSet<String>) = (x.into_iter().collect(), y.into_iter().collect());
             let gone: Vec<&String> = x.difference(&y).take(6).collect();
@@ -534,7 +533,11 @@ mod tests {
             duration_ms: ms,
             shape: shape.iter().map(|s| s.to_string()).collect(),
         };
-        let base = vec![call("api.x/v1/me", 200, 100, &["name", "email"]), call("api.x/v1/feed", 200, 200, &[]), call("api.x/v1/old", 200, 50, &[])];
+        let base = vec![
+            call("api.x/v1/me", 200, 100, &["name", "email"]),
+            call("api.x/v1/feed", 200, 200, &[]),
+            call("api.x/v1/old", 200, 50, &[]),
+        ];
         let cur = vec![call("api.x/v1/me", 200, 900, &["name"]), call("api.x/v1/feed", 500, 200, &[]), call("api.x/v1/new", 200, 50, &[])];
         let kinds: Vec<(String, String)> = compare_api(&base, &cur).into_iter().map(|a| (a.endpoint, a.kind)).collect();
         assert!(kinds.contains(&("GET api.x/v1/feed".into(), "status".into())));

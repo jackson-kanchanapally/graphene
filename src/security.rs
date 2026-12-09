@@ -81,14 +81,17 @@ fn patterns() -> &'static [Pattern] {
 /// Placeholders that mean the value was not logged.
 fn masked_value(v: &str) -> bool {
     let l = v.to_lowercase();
-    matches!(l.as_str(), "null" | "nil" | "none" | "true" | "false" | "undefined" | "empty" | "required" | "invalid" | "<private>" | "redacted")
-        || l.starts_with('<')
+    matches!(
+        l.as_str(),
+        "null" | "nil" | "none" | "true" | "false" | "undefined" | "empty" | "required" | "invalid" | "<private>" | "redacted"
+    ) || l.starts_with('<')
         || l.chars().all(|c| matches!(c, '*' | '•' | 'x' | '#' | '.'))
         || l.contains("****")
 }
 
 fn luhn(digits: &[u32]) -> bool {
-    let sum: u32 = digits.iter().rev().enumerate().map(|(i, &d)| if i % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { d }).sum();
+    let sum: u32 =
+        digits.iter().rev().enumerate().map(|(i, &d)| if i % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { d }).sum();
     sum % 10 == 0
 }
 
@@ -206,7 +209,12 @@ pub fn plain_http(exs: &[Exchange]) -> Vec<&Exchange> {
 pub fn secrets_in_urls<'a>(exs: &'a [Exchange], secrets: &[String]) -> Vec<&'a Exchange> {
     exs.iter()
         .filter(|e| !e.injected)
-        .filter(|e| secrets.iter().filter(|s| s.chars().count() >= 4).any(|s| token_at(&e.url, s).is_some() && (!weak(s) || near_secret_word(&e.url))))
+        .filter(|e| {
+            secrets
+                .iter()
+                .filter(|s| s.chars().count() >= 4)
+                .any(|s| token_at(&e.url, s).is_some() && (!weak(s) || near_secret_word(&e.url)))
+        })
         .collect()
 }
 
@@ -252,7 +260,8 @@ mod tests {
     #[test]
     fn plain_http_and_secret_urls() {
         let ex = |url: &str| Exchange { url: url.into(), method: "GET".into(), ..Default::default() };
-        let exs = vec![ex("http://api.example.com/v1/me"), ex("http://10.0.2.2:8080/dev"), ex("https://api.example.com/v1/login?pin=482913")];
+        let exs =
+            vec![ex("http://api.example.com/v1/me"), ex("http://10.0.2.2:8080/dev"), ex("https://api.example.com/v1/login?pin=482913")];
         assert_eq!(plain_http(&exs).len(), 1);
         let s = vec!["482913".to_string()];
         assert_eq!(secrets_in_urls(&exs, &s).len(), 1);

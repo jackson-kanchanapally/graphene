@@ -440,7 +440,10 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                     l.para(&t(&c.headline()), 10.5, Font::Regular, INK);
                     let mut rows: Vec<Vec<String>> = vec![];
                     for s in &c.now_failing {
-                        rows.push(vec!["Broken".into(), t(&format!("{}{}", s.action, s.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()))]);
+                        rows.push(vec![
+                            "Broken".into(),
+                            t(&format!("{}{}", s.action, s.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())),
+                        ]);
                     }
                     for f in &c.new_findings {
                         rows.push(vec!["New issue".into(), t(&format!("{} {}", f.id, f.title))]);

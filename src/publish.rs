@@ -47,8 +47,12 @@ pub fn junit(data: &RunData) -> String {
     for (name, steps) in &flows {
         let ms: u64 = steps.iter().map(|s| s.duration_ms).sum();
         let _ = write!(out, "    <testcase classname=\"flows\" name=\"{}\" time=\"{}\"", xml(name), secs(ms));
-        let log: String =
-            steps.iter().map(|s| format!("{}. [{:?}] {}\n", s.index, s.status, s.action)).collect::<String>().to_lowercase().replace("[passed]", "[ok]");
+        let log: String = steps
+            .iter()
+            .map(|s| format!("{}. [{:?}] {}\n", s.index, s.status, s.action))
+            .collect::<String>()
+            .to_lowercase()
+            .replace("[passed]", "[ok]");
         match steps.iter().find(|s| s.status == StepStatus::Failed) {
             Some(f) => {
                 let _ = write!(
@@ -68,10 +72,16 @@ pub fn junit(data: &RunData) -> String {
     let serious = data.findings.iter().filter(|f| f.severity <= Severity::High).count();
     let _ = writeln!(out, "  <testsuite name=\"{suite_name} findings\" tests=\"{}\" failures=\"{serious}\">", data.findings.len());
     for f in &data.findings {
-        let _ = write!(out, "    <testcase classname=\"findings.{}\" name=\"{}\"", f.category.as_str(), xml(&format!("{} {}", f.id, f.title)));
+        let _ =
+            write!(out, "    <testcase classname=\"findings.{}\" name=\"{}\"", f.category.as_str(), xml(&format!("{} {}", f.id, f.title)));
         let body = xml(&format!("{} · {} · owner: {}\n\n{}", f.severity.as_str(), f.category.as_str(), f.owner.as_str(), f.description));
         if f.severity <= Severity::High {
-            let _ = writeln!(out, ">\n      <failure message=\"{}\" type=\"{}\">{body}</failure>\n    </testcase>", xml(&f.title), f.severity.as_str());
+            let _ = writeln!(
+                out,
+                ">\n      <failure message=\"{}\" type=\"{}\">{body}</failure>\n    </testcase>",
+                xml(&f.title),
+                f.severity.as_str()
+            );
         } else {
             let _ = writeln!(out, ">\n      <system-out>{body}</system-out>\n    </testcase>");
         }
@@ -135,7 +145,11 @@ pub fn issue_body(f: &Finding, data: &RunData, run_dir: &Path) -> String {
         let _ = write!(s, "<details><summary>Stack trace</summary>\n\n```\n{}\n```\n</details>\n\n", crate::util::truncate(st, 4000));
     }
     if let Some(p) = &f.fix_prompt {
-        let _ = write!(s, "<details><summary>Fix prompt for an AI coding agent</summary>\n\n```\n{}\n```\n</details>\n\n", crate::util::truncate(p, 6000));
+        let _ = write!(
+            s,
+            "<details><summary>Fix prompt for an AI coding agent</summary>\n\n```\n{}\n```\n</details>\n\n",
+            crate::util::truncate(p, 6000)
+        );
     }
     let _ = write!(
         s,
@@ -284,7 +298,8 @@ fn var(name: &str, what: &str) -> Result<String> {
 
 pub fn jira(cfg: &Config, data: &RunData, run_dir: &Path, min: Option<&str>, dry_run: bool) -> Result<Published> {
     let i = &cfg.integrations;
-    let url = i.jira_url.clone().or_else(|| crate::util::lookup_var("JIRA_URL", &Default::default())).context("set integrations.jira_url")?;
+    let url =
+        i.jira_url.clone().or_else(|| crate::util::lookup_var("JIRA_URL", &Default::default())).context("set integrations.jira_url")?;
     let project = i.jira_project.clone().context("set integrations.jira_project (the project key, e.g. APP)")?;
     let mut p = Published { created: vec![], updated: vec![] };
     let todo = selected(cfg, data, min);
@@ -294,7 +309,11 @@ pub fn jira(cfg: &Config, data: &RunData, run_dir: &Path, min: Option<&str>, dry
         }
         return Ok(p);
     }
-    let email = i.jira_email.clone().or_else(|| crate::util::lookup_var("JIRA_EMAIL", &Default::default())).context("set integrations.jira_email")?;
+    let email = i
+        .jira_email
+        .clone()
+        .or_else(|| crate::util::lookup_var("JIRA_EMAIL", &Default::default()))
+        .context("set integrations.jira_email")?;
     let token = var("JIRA_TOKEN", "Jira needs an API token")?;
     use base64::Engine;
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{email}:{token}")));
@@ -302,7 +321,8 @@ pub fn jira(cfg: &Config, data: &RunData, run_dir: &Path, min: Option<&str>, dry
     for f in todo {
         let id = issue_id(f);
         let jql = format!("project = \"{project}\" AND text ~ \"{id}\" AND statusCategory != Done");
-        let q: String = jql.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let q: String =
+            jql.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
         let (st, text) = http("GET", &format!("{base}/rest/api/2/search?maxResults=1&fields=key&jql={q}"), Some(&auth), None)?;
         if st == 401 || st == 403 {
             bail!("Jira refused the credentials ({st})");
@@ -325,7 +345,8 @@ pub fn jira(cfg: &Config, data: &RunData, run_dir: &Path, min: Option<&str>, dry
         if !(200..300).contains(&st) {
             bail!("Jira did not create the issue ({st}): {}", crate::util::short(&text, 400));
         }
-        let key = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["key"].as_str().map(str::to_string)).unwrap_or_default();
+        let key =
+            serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["key"].as_str().map(str::to_string)).unwrap_or_default();
         p.created.push(format!("{base}/browse/{key}"));
     }
     Ok(p)

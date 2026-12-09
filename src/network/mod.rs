@@ -387,9 +387,15 @@ pub enum Condition {
     Normal,
     Offline,
     /// Latency per request and response bandwidth in KB/s.
-    Slow { latency_ms: u64, kbps: u64 },
+    Slow {
+        latency_ms: u64,
+        kbps: u64,
+    },
     /// Requests whose URL contains the text get this status (one more rule each time).
-    Fail { url_contains: String, status: u16 },
+    Fail {
+        url_contains: String,
+        status: u16,
+    },
 }
 
 impl Condition {
@@ -471,7 +477,8 @@ impl NetworkCapture {
                     }
                     let (handle, port) = start_proxy(cfg, nc.store.clone())?;
                     if port != cfg.proxy_port {
-                        nc.notes.push(format!("Proxy port {} is in use (another graphene run?): capturing on port {port}.", cfg.proxy_port));
+                        nc.notes
+                            .push(format!("Proxy port {} is in use (another graphene run?): capturing on port {port}.", cfg.proxy_port));
                     }
                     if platform == Platform::Ios && !sim {
                         nc.notes.push("Proxy running but a physical iPhone's traffic is not routed through it: set the iPhone's Wi-Fi proxy to this Mac (port {}) and trust the CA (`graphene ca`).".replace("{}", &port.to_string()));
@@ -481,7 +488,10 @@ impl NetworkCapture {
                         // The Mac's own traffic now goes through graphene too: leave it alone.
                         handle.simulators_only.store(true, std::sync::atomic::Ordering::SeqCst);
                         if !macproxy::ca_marker(&device.info().id).is_file() {
-                            nc.notes.push("HTTPS calls show up only once the simulator trusts graphene's CA: run `graphene setup-capture` once.".into());
+                            nc.notes.push(
+                                "HTTPS calls show up only once the simulator trusts graphene's CA: run `graphene setup-capture` once."
+                                    .into(),
+                            );
                         }
                     }
                     nc.source = Source::Proxy(handle);

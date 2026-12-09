@@ -23,7 +23,8 @@ fn verdict(f: &Finding, before: &RunData, after: &RunData) -> (&'static str, Opt
         return ("still_present", Some(n.id.clone()));
     }
     let step = f.step.and_then(|i| before.steps.get(i - 1));
-    let reached = step.is_none_or(|b| after.steps.iter().any(|st| st.status != StepStatus::Skipped && st.flow == b.flow && st.action == b.action));
+    let reached =
+        step.is_none_or(|b| after.steps.iter().any(|st| st.status != StepStatus::Skipped && st.flow == b.flow && st.action == b.action));
     if reached { ("verified", None) } else { ("not_reached", None) }
 }
 
@@ -40,7 +41,11 @@ pub fn verify(cfg: &Config, run_dir: &Path, id: &str, opts: StartOptions) -> Res
     let mut data = RunData::load(run_dir)?;
     let id = id.trim().to_uppercase();
     let f = data.findings.iter().find(|f| f.id.eq_ignore_ascii_case(&id)).cloned().with_context(|| {
-        format!("no finding {id} in {} (ids: {})", run_dir.display(), data.findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>().join(", "))
+        format!(
+            "no finding {id} in {} (ids: {})",
+            run_dir.display(),
+            data.findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>().join(", ")
+        )
     })?;
     // A finding from a `--variants` pass ("Login [dark]") is checked under the same device setting.
     let (flow_name, variant) = match f.flow.as_deref().and_then(|n| n.strip_suffix(']')).and_then(|n| n.rsplit_once(" [")) {
@@ -85,10 +90,10 @@ pub fn verify(cfg: &Config, run_dir: &Path, id: &str, opts: StartOptions) -> Res
         ("still_present", Some(n)) => format!("{id} is still there: seen again as {n} in {}.", new_dir.display()),
         ("verified", _) => format!("{id} is fixed: the steps ran again ({}) and it did not come back.", new_dir.display()),
         _ => format!(
-                "{id} could not be checked: the replay stopped before the step it was on ({}). See {}/findings.md.",
-                new.steps.iter().find(|s| s.status == StepStatus::Failed).map(|s| s.action.as_str()).unwrap_or("an earlier step"),
-                new_dir.display()
-            ),
+            "{id} could not be checked: the replay stopped before the step it was on ({}). See {}/findings.md.",
+            new.steps.iter().find(|s| s.status == StepStatus::Failed).map(|s| s.action.as_str()).unwrap_or("an earlier step"),
+            new_dir.display()
+        ),
     };
     // Record the result on the original finding.
     if let Some(orig) = data.findings.iter_mut().find(|x| x.id == f.id) {
@@ -142,7 +147,10 @@ mod tests {
         f.step = Some(2);
         let before = run(&[("Launch app", StepStatus::Passed), ("Tap \"Pay\"", StepStatus::Passed)], vec![f.clone()]);
         // Gone, and the replay got past that step.
-        assert_eq!(verdict(&f, &before, &run(&[("Launch app", StepStatus::Passed), ("Tap \"Pay\"", StepStatus::Passed)], vec![])).0, "verified");
+        assert_eq!(
+            verdict(&f, &before, &run(&[("Launch app", StepStatus::Passed), ("Tap \"Pay\"", StepStatus::Passed)], vec![])).0,
+            "verified"
+        );
         // Still there (other numbers, new id).
         let mut again = f.clone();
         again.id = "GF-001".into();

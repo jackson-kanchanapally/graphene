@@ -102,7 +102,9 @@ pub fn read(service: &str) -> Result<Snapshot> {
 fn restore_commands(s: &Snapshot) -> Vec<Vec<String>> {
     let svc = s.service.clone();
     let mut cmds = vec![];
-    for (set, state_cmd, st) in [("-setwebproxy", "-setwebproxystate", &s.web), ("-setsecurewebproxy", "-setsecurewebproxystate", &s.secure)] {
+    for (set, state_cmd, st) in
+        [("-setwebproxy", "-setwebproxystate", &s.web), ("-setsecurewebproxy", "-setsecurewebproxystate", &s.secure)]
+    {
         // Setting the server also turns the proxy on, so the state comes after it. A blank server puts back
         // "no proxy configured" rather than leaving graphene's address in the (disabled) settings.
         cmds.push(vec![set.to_string(), svc.clone(), st.server.clone(), st.port.to_string()]);
@@ -195,7 +197,8 @@ impl SystemProxy {
                 .collect::<Vec<_>>()
                 .join(" && ")
         );
-        let watchdog = Command::new("/bin/sh").args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
+        let watchdog =
+            Command::new("/bin/sh").args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
 
         let mut me = SystemProxy { snapshot, watchdog, restored: false };
         let ps = port.to_string();

@@ -519,11 +519,8 @@ fn exchange(
         ex.duration_ms = t0.elapsed().as_millis() as u64;
         ctx.store.lock().unwrap().push(ex);
         client.write_all(
-            format!(
-                "HTTP/1.1 {status} Simulated\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .as_bytes(),
+            format!("HTTP/1.1 {status} Simulated\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .as_bytes(),
         )?;
         client.flush()?;
         return Ok(true);
