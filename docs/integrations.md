@@ -66,7 +66,7 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 | `graphene_test_scenario` | Plain-English scenario. Clear steps run directly; from the first unclear one, the rest comes back as a plan for the model to drive, with the current screen |
 | `graphene_run_flow` | YAML flows (path, folder or inline). Steps that cannot find their element are listed for repair and the run goes on |
 | `graphene_run_suite` | A folder of flows split between every booted device and run in parallel, with no session and no AI. Returns the status and `analysis.md` |
-| `graphene_explore` | Autonomous exploration; updates the screen map `graphene/map.md` |
+| `graphene_explore` | Autonomous exploration; updates the screen map `.graphene/map.md` |
 | `graphene_finish` | Write findings, fix prompts and `analysis.md`, optional PDF. Says what changed since the previous run of the same test |
 | `graphene_report` | PDF for an existing run |
 | `graphene_verify` | After a fix: replay the flow that found an issue and mark it verified or still present |
@@ -100,10 +100,10 @@ Issues found by exploration or by a session that was not saved as a flow have no
 ## Team tools
 
 ```sh
-graphene publish github                 # newest run; or --run test-findings/<run>
+graphene publish github                 # newest run; or --run .graphene/runs/<run>
 graphene publish jira slack --min-severity high
 graphene publish github --dry-run       # show what would be sent
-graphene run graphene/flows --publish github,slack
+graphene run .graphene/flows --publish github,slack
 ```
 
 - **GitHub** uses the [`gh` CLI](https://cli.github.com) and its login (`gh auth login`), in `integrations.github_repo` or the repo of the current folder.
@@ -118,10 +118,10 @@ Every run writes `junit.xml` (one test case per flow, failing at its first faile
 
 ```yaml
 # GitHub Actions (on a macOS runner with an emulator or simulator started)
-- run: graphene run graphene/flows --json --publish github
+- run: graphene run .graphene/flows --json --publish github
 - uses: mikepenz/action-junit-report@v5
   if: always()
-  with: { report_paths: "test-findings/*/junit.xml" }
+  with: { report_paths: ".graphene/runs/*/junit.xml" }
 ```
 
 ## Many devices at once
@@ -129,7 +129,7 @@ Every run writes `junit.xml` (one test case per flow, failing at its first faile
 Give several devices to `-d`, separated by commas, or `all` for every booted one:
 
 ```sh
-graphene run graphene/flows -d "iPhone 17,iPad Air,emulator-5554" --pdf
+graphene run .graphene/flows -d "iPhone 17,iPad Air,emulator-5554" --pdf
 graphene smoke -d all
 ```
 
@@ -151,7 +151,7 @@ Each run is compared with the previous run of the same test (same name, app and 
 
 - "Use graphene to test signup with an invalid email and check the error is shown, then give me the PDF."
 - "Explore the settings area with graphene and fix any client-side issues it finds."
-- "Run graphene/flows on the iOS simulator. For backend issues, summarise them for the API team with the log paths."
+- "Run .graphene/flows on the iOS simulator. For backend issues, summarise them for the API team with the log paths."
 - "/graphene fix GF-003"
 - "Run the login flow in dark mode and with the largest text, and tell me what breaks."
 - "Test checkout with the network offline and with the payment API returning 503."

@@ -201,7 +201,7 @@ fn tools() -> Value {
             "graphene_run_suite",
             "Run a folder of flows with no AI and no session, split between every booted device (or the ones named) and run in parallel: the fastest way to run many flows. Returns the status and analysis.md, which holds everything to analyse afterwards. Finish any active session first. It can take minutes for a big suite.",
             json!({
-                "path": {"type": "string", "description": "Folder or file of flows (default: graphene/flows)"},
+                "path": {"type": "string", "description": "Folder or file of flows (default: the recorded flows in .graphene/flows)"},
                 "devices": {"type": "string", "description": "Comma-separated device names or ids, or `all` (default: all booted devices for the app)"},
                 "platform": {"type": "string", "enum": ["android", "ios"]},
                 "feature": {"type": "string"},
@@ -221,11 +221,11 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_finish",
-            "Finish the session: write findings.md/json, fix prompts, backend logs and analysis.md (findings grouped by root cause, new vs known, flows to repair: read it to analyse the run); optionally build the PDF report. The steps you drove are saved as a replayable flow (graphene/flows/<feature>.yaml) unless one exists.",
+            "Finish the session: write findings.md/json, fix prompts, backend logs and analysis.md (findings grouped by root cause, new vs known, flows to repair: read it to analyse the run); optionally build the PDF report. The steps you drove are saved as a replayable flow (.graphene/flows/<feature>.yaml) unless one exists.",
             json!({
                 "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphene.yaml report.pdf)"},
                 "feature": {"type": "string", "description": "Limit the PDF to this feature"},
-                "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in graphene/flows (default true; never overwrites an existing flow)"}
+                "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in .graphene/flows (default true; never overwrites an existing flow)"}
             }),
             &[]
         ),

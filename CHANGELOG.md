@@ -3,6 +3,10 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
+### Changed
+- graphene keeps everything it writes in a project in one hidden `.graphene/` folder: runs (`.graphene/runs`, was `test-findings`), recorded flows (`.graphene/flows`), setup flows, the screen map, and the config and examples from `graphene init`. The folder ignores itself in git, so `git status` stays clean and the project's `.gitignore` is no longer edited. `git add -f .graphene/flows` shares recorded flows. Projects with the old `test-findings/`, `graphene/flows/` or `graphene/setup/` folders keep using them.
+- `graphene init` lists the harness files it creates in the clone's `.git/info/exclude` (local, never committed) instead of leaving them untracked, and prints a short summary (`-v` lists every file).
+
 ### Added
 - Fast runs with the AI only before and after them: the AI writes flows, graphene runs them with no AI, and the AI analyses one file afterwards.
   - `setup:` in a flow (`setup: logged-in`) names a setup flow (`graphene/setup/logged-in.yaml`) that runs once per run. graphene saves the app's data after it and puts it back before each flow that names it, so a login or onboarding is not repeated in every flow. The setup flow's last check is verified after each restore; the setup runs again when it fails (an expired session). Works on iOS simulators and Android debug builds (`run-as`); elsewhere the setup steps run before each flow. `flows.setup_dir` sets where setup flows live.

@@ -15,7 +15,7 @@ The user types `/graphene <verb> "<what>"`. Read the first word as the verb and 
 | `/graphene run "<file or folder>"` | A folder or the whole suite: `graphene_run_suite {path}` (every booted device in parallel, no session needed), then **analyse**. One file: `graphene_start` → `graphene_run_flow {path}` → `graphene_finish`. |
 | `/graphene bug "<what goes wrong>"` | Reproduce it: `graphene_start`, drive with `graphene_screen` / `graphene_act`, prove it with `graphene_assert`, and report it with `graphene_report_issue` if graphene did not flag it. |
 | `/graphene pdf "<document>"` | Make a PDF. See **pdf** below. |
-| `/graphene findings` | Summarise `analysis.md` of the newest run in `test-findings/` (see **analyse**). |
+| `/graphene findings` | Summarise `analysis.md` of the newest run in `.graphene/runs/` (see **analyse**). |
 | `/graphene fix "<GF-xxx>"` | Fix it, rebuild, and verify. See **fix** below. |
 | `/graphene compare` | What changed since the previous run of the same test: read `changes.md` of the newest run (CLI: `graphene compare`). |
 | `/graphene publish "<github, jira or slack>"` | `graphene_publish {targets}` for the newest run. Do a `dry_run: true` first and show the user what would be sent, unless they already said to send it. |
@@ -27,6 +27,8 @@ Screenshots are saved only for failed steps and issues, which keeps runs fast. W
 
 Several tests at once (subagents or separate agents, one per device): each calls `graphene_start` with its own `device` (or none, and graphene takes a free one) and passes the `session` id it returns to every later call, `graphene_finish` included. A device another run is using, from any harness, is refused, never taken over; `graphene_devices` shows which are free. To run flows that already exist, `graphene_run_suite` is faster than subagents: it splits them between the devices with no AI at all.
 
+graphene keeps its files in the project's hidden `.graphene/` folder: runs in `.graphene/runs/`, recorded flows in `.graphene/flows/`, setup flows in `.graphene/setup/` and the screen map in `.graphene/map.md`. Git ignores that folder. Projects set up before it existed use `test-findings/`, `graphene/flows/` and `graphene/setup/` instead; use whichever exists. Don't create files elsewhere in the project for testing.
+
 ## test
 
 Testing is fastest when you work **before** the run (plan) and **after** it (analyse), and graphene runs on its own in between. Every tool call you make during a run is model time that graphene would spend in milliseconds.
@@ -36,16 +38,16 @@ Testing is fastest when you work **before** the run (plan) and **after** it (ana
 - **Steps** ("tap Sign in, enter qa@x.com into Email, verify Welcome is shown"): `graphene_start {feature}` → `graphene_test_scenario {scenario}`. graphene runs the clear steps itself and hands you the rest from the first step it cannot compile, with the current screen. Then `graphene_finish` and **analyse**.
 - **A feature or flow** ("the checkout flow in the iOS app"):
   1. Name the feature in Title Case ("Checkout"). Pass it as `feature` everywhere, so findings and PDFs are grouped under it.
-  2. Look for test cases in `graphene/flows/` or `graphene/scenarios/` (file name or `feature:`). If there are any, run them: `graphene_start {feature, platform}` → `graphene_run_flow {path}` (a folder runs in one call) → `graphene_finish {feature}`. Then **analyse**.
+  2. Look for test cases in `.graphene/flows/` or `.graphene/scenarios/` (file name or `feature:`). If there are any, run them: `graphene_start {feature, platform}` → `graphene_run_flow {path}` (a folder runs in one call) → `graphene_finish {feature}`. Then **analyse**.
   3. If there are none, **plan** them, run them, then **analyse**.
 
 ### plan (no device)
 
-1. Read `graphene/map.md`: each screen, the way there from launch, and its elements with labels and ids. If it is missing, or the feature's screens are not in it, run `graphene_start {feature}` → `graphene_explore {focus: [feature words], minutes: 3}` → `graphene_finish {save_flow: false}` once to build it.
+1. Read `.graphene/map.md`: each screen, the way there from launch, and its elements with labels and ids. If it is missing, or the feature's screens are not in it, run `graphene_start {feature}` → `graphene_explore {focus: [feature words], minutes: 3}` → `graphene_finish {save_flow: false}` once to build it.
 2. Read the app's code for the feature: its screens, navigation, strings and accessibility ids, validation rules and the API calls it makes.
-3. Write the flows as YAML in `graphene/flows/` (`<feature>-<case>.yaml`): the main path to the end, plus the edge cases that matter (empty or invalid input, back navigation, an API failure with a `network:` step). End each with the checks that prove it worked (`assert_visible`, `expect_api`). Use labels and ids exactly as the map or the code has them. Step syntax: `docs/flows.md`.
-4. Steps several flows share (sign in, onboarding) go in a setup flow, `graphene/setup/<name>.yaml`, ending with a check of the state it leaves (`assert_visible: "Home"`). Each flow names it with `setup: <name>`. graphene runs it once and restores the state before every other flow.
-5. Run all of them in one call: `graphene_run_flow {path: "graphene/flows"}` in a session, or `graphene_run_suite` to use every booted device. A step whose element is not found does not stop the run: fix the flows it lists by editing that step (the elements on screen are in `analysis.md`), then run just those files again.
+3. Write the flows as YAML in `.graphene/flows/` (`<feature>-<case>.yaml`): the main path to the end, plus the edge cases that matter (empty or invalid input, back navigation, an API failure with a `network:` step). End each with the checks that prove it worked (`assert_visible`, `expect_api`). Use labels and ids exactly as the map or the code has them. Step syntax: `docs/flows.md`.
+4. Steps several flows share (sign in, onboarding) go in a setup flow, `.graphene/setup/<name>.yaml`, ending with a check of the state it leaves (`assert_visible: "Home"`). Each flow names it with `setup: <name>`. graphene runs it once and restores the state before every other flow.
+5. Run all of them in one call: `graphene_run_flow {path: ".graphene/flows"}` in a session, or `graphene_run_suite` to use every booted device. A step whose element is not found does not stop the run: fix the flows it lists by editing that step (the elements on screen are in `analysis.md`), then run just those files again.
 
 Drive the app yourself with `graphene_screen`/`graphene_act` only for a screen neither the map nor the code explains. graphene saves what you drove as a flow, so it is a one-time cost.
 
@@ -60,7 +62,7 @@ Read the run's `analysis.md` (the path is in the result of `graphene_finish` or 
 
 ## fix
 
-1. Find the issue: the newest run in `test-findings/` whose `findings.md` has the id (or the run the user names). Read the finding, and for a **client** issue its `fix-prompts/GF-xxx.md` (repro steps, stack trace, element, likely source files).
+1. Find the issue: the newest run in `.graphene/runs/` whose `findings.md` has the id (or the run the user names). Read the finding, and for a **client** issue its `fix-prompts/GF-xxx.md` (repro steps, stack trace, element, likely source files).
 2. A **backend** issue is the server's to fix: never patch the app to hide it. Summarise it for the API team with the paths of its `api/GF-xxx/` logs, and stop there unless the app also mishandles the failure.
 3. Fix the code. Keep the change to what the issue needs.
 4. Rebuild the app and install it on the same device (the project's own build command, e.g. Gradle `installDebug`, or `xcodebuild` then `xcrun simctl install booted <app>`).
@@ -105,7 +107,7 @@ Each tool call costs model time, which is slower than graphene itself.
 ## PINs, passwords and OTPs
 
 Never ask the user to paste a PIN, password or OTP into the chat, and never write one into a file (including MCP config `env` blocks). Use a variable name such as `APP_PIN` and pass the name: `graphene_act {action: "keypad", text: "${APP_PIN}"}` for an on-screen PIN pad, or `{action: "type", text: "${APP_PASSWORD}"}` for a field. graphene fills it in and masks it everywhere. If graphene says the variable is not set, ask the user to store it once in the macOS Keychain, which graphene reads on every use with no restart: `security add-generic-password -U -s graphene -a APP_PIN -w` (it prompts for the value without showing it). Then retry the same step. An `export` in a terminal does not reach a graphene that is already running. `keypad` also works on secure keypads whose keys are hidden from accessibility (it reads the screen). Only enter a PIN where the user asked for that step, and use test accounts and test environments.
-- When a test case for the feature exists in `graphene/flows/`, run it instead of re-discovering the path. graphene saves every session you drive as `graphene/flows/<feature>.yaml` when it finishes, so tell the user the next run is a single `graphene_run_flow` (or `graphene run <file>` with no AI).
+- When a test case for the feature exists in `.graphene/flows/`, run it instead of re-discovering the path. graphene saves every session you drive as `.graphene/flows/<feature>.yaml` when it finishes, so tell the user the next run is a single `graphene_run_flow` (or `graphene run <file>` with no AI).
 - If a step's element is gone and could not be healed, that flow stops and the others still run. Repair the flows afterwards from `analysis.md` (*Flows to repair* lists the elements that were on screen) by editing the step, then re-run just those files. For the last such step you can instead redo it on the device with `graphene_act` (graphene updates the flow file) and continue with `graphene_run_flow {path, from_step}`. If the control is really missing, report it as a bug.
 
 ## Driving the app yourself
@@ -122,14 +124,14 @@ Never ask the user to paste a PIN, password or OTP into the chat, and never writ
 
 ```sh
 graphene test "tap 'Sign in', enter 'qa@x.com' into Email and verify 'Welcome' is shown" --feature Login --json
-graphene run graphene/flows --json
-graphene run graphene/flows --split --json                          # every booted device in parallel; a failed flow reruns once on another device (flaky if it passes)
-graphene explore --focus "checkout" --feature "Checkout" --json     # also updates graphene/map.md
+graphene run .graphene/flows --json
+graphene run .graphene/flows --split --json                          # every booted device in parallel; a failed flow reruns once on another device (flaky if it passes)
+graphene explore --focus "checkout" --feature "Checkout" --json     # also updates .graphene/map.md
 graphene pdf --feature "Checkout"                                   # test report from the newest run
 graphene pdf --feature "Checkout" --doc release-notes.md            # a document, e.g. release notes
 graphene devices
 graphene inspect                                                    # numbered elements on the current screen
-graphene run graphene/flows --variants dark,large-text              # once per device setting
+graphene run .graphene/flows --variants dark,large-text              # once per device setting
 graphene smoke -d "iPhone 17,emulator-5554"                         # several devices, one report
 graphene verify GF-003                                              # after a fix: verified or still present
 graphene compare                                                    # what changed since the previous run

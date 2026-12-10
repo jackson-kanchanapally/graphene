@@ -110,6 +110,7 @@ struct Child {
 pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, split: Option<Vec<crate::queue::Item>>) -> Result<i32> {
     let queue_dir = match &split {
         Some(items) => {
+            cfg.ensure_workspace();
             let d = cfg.output_root().join(format!(".queue-{}-{}", util::run_stamp(), std::process::id()));
             crate::queue::create(&d, items)?;
             Some(d)
@@ -308,6 +309,7 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         .unwrap_or_else(|| "devices".into());
     let run_id = format!("{}-{}-{}", util::run_stamp(), util::slug(&base_name), if split { "split" } else { "devices" });
     let dir = cfg.output_root().join(&run_id);
+    cfg.ensure_workspace();
     std::fs::create_dir_all(&dir)?;
     let (forgiven, flaky) = if split && cfg.flows.retry { flaky_attempts(&runs) } else { (vec![], vec![]) };
     let in_forgiven = |dev: usize, step: usize| forgiven.iter().any(|&(i, a, b)| i == dev && (a..=b).contains(&step));

@@ -91,7 +91,7 @@ steps:
   - expect_api: { url_contains: /cart, status: 200 }
 ```
 
-**Skip it.** `graphene explore` taps through the app on its own, staying away from log out, delete and pay. It also leaves you a screen map (`graphene/map.md`) to write flows from.
+**Skip it.** `graphene explore` taps through the app on its own, staying away from log out, delete and pay. It also leaves you a screen map (`.graphene/map.md`) to write flows from.
 
 ## Built for speed
 
@@ -100,13 +100,13 @@ An AI that taps through an app one step at a time spends most of its time waitin
 | | Who | What happens |
 |---|---|---|
 | **1. Plan** | AI | Writes flows from your code and the screen map, with no device needed |
-| **2. Run** | graphene | `graphene run graphene/flows --split` shares the flows between every booted device, logs in once per device, and keeps going past broken steps |
+| **2. Run** | graphene | `graphene run .graphene/flows --split` shares the flows between every booted device, logs in once per device, and keeps going past broken steps |
 | **3. Analyse** | AI | Reads one file, `analysis.md`: issues grouped by root cause, what's new since the last run, flows to repair, and what to re-run |
 
 ## What you get
 
 ```
-test-findings/20261208-184024-checkout/
+.graphene/runs/20261208-184024-checkout/
 ├── findings.md          ← the issue list
 ├── analysis.md          ← root causes, new vs known, what to re-run
 ├── changes.md           ← what changed since the last run
@@ -118,6 +118,8 @@ test-findings/20261208-184024-checkout/
 ```
 
 Exit codes: `0` passed · `1` issues found · `2` setup error.
+
+Everything graphene writes stays in the hidden `.graphene/` folder: runs, recorded flows, the screen map and its config. The folder ignores itself in git, so your project tree and `git status` stay clean. To share recorded flows with your team, run `git add -f .graphene/flows` once.
 
 ## What it catches
 

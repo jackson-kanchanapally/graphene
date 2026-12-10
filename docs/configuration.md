@@ -1,6 +1,8 @@
 # Configuration reference
 
-graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the current directory and its parents (or `--config PATH`). Every key is optional. Paths are relative to the config file. A commented template is in [`graphene.example.yaml`](../graphene.example.yaml).
+graphene looks for `graphene.yaml`, `graphene.yml`, `.graphene.yaml` or `.graphene/graphene.yaml` (where `graphene init` puts it) in the current directory and its parents (or `--config PATH`). Every key is optional. Paths are relative to the project folder (the folder holding the config, or holding `.graphene/`).
+
+graphene keeps everything it writes in a project in the hidden `.graphene/` folder: runs, recorded flows, setup flows, the screen map and the examples. The folder has its own `.gitignore` that ignores everything in it, so nothing shows up in `git status` and your `.gitignore` is never changed. To share recorded flows with your team, add them once with `git add -f .graphene/flows`; git tracks them from then on. Projects set up before this folder existed keep using `test-findings/`, `graphene/flows/` and `graphene/setup/` while those folders exist. A commented template is in [`graphene.example.yaml`](../graphene.example.yaml).
 
 | Key | Default | Description |
 |---|---|---|
@@ -14,7 +16,7 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 | `app.ios.app_path` | – | `.app` installed with `--install` |
 | `app.version` | – | Shown in reports |
 | `source_dirs` | `[]` | Searched to point fix prompts at files |
-| `output_dir` | `test-findings` | Run folders |
+| `output_dir` | `.graphene/runs` | Run folders |
 | `timeouts.element_ms` | 8000 | Wait for elements |
 | `timeouts.settle_ms` | 2000 | Max wait for the screen to stop changing |
 | `timeouts.stable_ms` | 500 | How long the screen must stay unchanged to count as settled (longer than a screen transition). 30% of it once the screen has reacted to the action and nothing is mid-transition |
@@ -42,10 +44,10 @@ graphene looks for `graphene.yaml`, `graphene.yml` or `.graphene.yaml` in the cu
 | `checks.security` | true | Secrets in app logs, plain HTTP, secrets in URLs, sensitive screens not hidden in the app switcher (see [network](network.md#security-checks)) |
 | `checks.slow_screen_ms` | 5000 | A `wait_for` or `assert_visible` whose element takes longer than this to appear is reported as a slow screen (0 turns it off). A launch slower than 5 s is always reported |
 | `checks.memory_growth_mb` | 150 | Memory growth over a run above this is reported |
-| `flows.dir` | `graphene/flows` | Where recorded flows are saved |
+| `flows.dir` | `.graphene/flows` | Where recorded flows are saved |
 | `flows.record` | true | Save AI-driven and plain-English sessions as replayable flows |
 | `flows.heal` | true | Heal replayed steps whose element changed, and update the flow file |
-| `flows.setup_dir` | `graphene/setup` | Where setup flows named by `setup:` are found (also a `setup/` folder next to the flow) |
+| `flows.setup_dir` | `.graphene/setup` | Where setup flows named by `setup:` are found (also a `setup/` folder next to the flow) |
 | `flows.retry` | true | In a split run (`run --split`), run a failed flow once more, on another device when one is free; if it passes, report it as flaky instead of failed |
 | `explore.max_actions` | 60 | |
 | `explore.max_depth` | 6 | |

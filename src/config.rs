@@ -7,7 +7,17 @@ use std::path::{Path, PathBuf};
 
 use crate::device::Platform;
 
-pub const CONFIG_NAMES: &[&str] = &["graphene.yaml", "graphene.yml", ".graphene.yaml"];
+pub const CONFIG_NAMES: &[&str] = &["graphene.yaml", "graphene.yml", ".graphene.yaml", ".graphene/graphene.yaml"];
+
+/// The hidden folder in a project that holds everything graphene writes there (runs, recorded flows, the
+/// config from `graphene init`). It ignores itself in git, so a project's tree and `git status` stay clean.
+pub const WORKSPACE: &str = ".graphene";
+const DEFAULT_OUTPUT: &str = ".graphene/runs";
+const DEFAULT_FLOWS: &str = ".graphene/flows";
+const DEFAULT_SETUP: &str = ".graphene/setup";
+const WORKSPACE_GITIGNORE: &str = "# Written by graphene: test runs, recorded flows and screen maps.\n\
+# Everything here is ignored by git. To share recorded flows with your team: git add -f .graphene/flows\n\
+*\n";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -47,7 +57,7 @@ impl Default for Config {
             platform: None,
             device: None,
             app: AppConfig::default(),
-            output_dir: "test-findings".into(),
+            output_dir: DEFAULT_OUTPUT.into(),
             source_dirs: vec![],
             timeouts: Timeouts::default(),
             evidence: EvidenceConfig::default(),
@@ -327,7 +337,7 @@ pub struct FlowsConfig {
 
 impl Default for FlowsConfig {
     fn default() -> Self {
-        Self { dir: "graphene/flows".into(), record: true, heal: true, setup_dir: "graphene/setup".into(), retry: true }
+        Self { dir: DEFAULT_FLOWS.into(), record: true, heal: true, setup_dir: DEFAULT_SETUP.into(), retry: true }
     }
 }
 
@@ -488,7 +498,9 @@ impl Config {
             None => find_config(),
         };
         let Some(path) = path else {
-            return Ok(Config::default());
+            let mut cfg = Config::default();
+            cfg.keep_legacy_layout();
+            return Ok(cfg);
         };
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading config {}", path.display()))?;
         let mut cfg: Config = if text.trim().is_empty() {
@@ -496,9 +508,38 @@ impl Config {
         } else {
             serde_yaml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?
         };
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let mut parent = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        // `.graphene/graphene.yaml` belongs to the project folder around it.
+        if parent.file_name().is_some_and(|n| n == WORKSPACE) {
+            parent = parent.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        }
         cfg.root = parent.canonicalize().unwrap_or(parent);
+        cfg.keep_legacy_layout();
         Ok(cfg)
+    }
+
+    /// Projects set up before the `.graphene/` folder keep their visible folders (`test-findings/`,
+    /// `graphene/flows/`, `graphene/setup/`) while those exist and the config does not name others.
+    fn keep_legacy_layout(&mut self) {
+        let legacy = |cur: &mut String, default: &str, old: &str, root: &Path| {
+            if cur == default && root.join(old).is_dir() && !root.join(default).exists() {
+                *cur = old.into();
+            }
+        };
+        let root = self.root.clone();
+        legacy(&mut self.output_dir, DEFAULT_OUTPUT, "test-findings", &root);
+        legacy(&mut self.flows.dir, DEFAULT_FLOWS, "graphene/flows", &root);
+        legacy(&mut self.flows.setup_dir, DEFAULT_SETUP, "graphene/setup", &root);
+    }
+
+    /// Create the project's `.graphene/` folder with the `.gitignore` that hides it from git, when graphene is
+    /// about to write into it. Call before writing runs or flows.
+    pub fn ensure_workspace(&self) {
+        let ws = self.root.join(WORKSPACE);
+        let used = [&self.output_dir, &self.flows.dir, &self.flows.setup_dir].iter().any(|d| self.resolve(d).starts_with(&ws));
+        if used {
+            ensure_workspace_dir(&ws);
+        }
     }
 
     pub fn resolve(&self, p: &str) -> PathBuf {
@@ -519,6 +560,15 @@ impl Config {
 
     pub fn project_name(&self) -> String {
         self.project.clone().or_else(|| self.app.name.clone()).unwrap_or_else(|| "App".into())
+    }
+}
+
+/// `dir` (a project's `.graphene/`) with its self-ignoring `.gitignore`.
+pub fn ensure_workspace_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let gi = dir.join(".gitignore");
+    if !gi.exists() {
+        let _ = std::fs::write(gi, WORKSPACE_GITIGNORE);
     }
 }
 
@@ -553,8 +603,31 @@ mod tests {
     #[test]
     fn empty_config_parses_with_defaults() {
         let c: Config = serde_yaml::from_str("app:\n  android:\n    package: com.x\n").unwrap();
-        assert_eq!(c.output_dir, "test-findings");
+        assert_eq!(c.output_dir, ".graphene/runs");
         assert_eq!(c.app.android.unwrap().package, "com.x");
         assert!(c.report.pdf.sections.contains(&"findings".to_string()));
+    }
+
+    #[test]
+    fn files_go_into_a_hidden_self_ignoring_folder_and_old_projects_keep_theirs() {
+        let root = std::env::temp_dir().join(format!("graphene-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".graphene")).unwrap();
+        std::fs::write(root.join(".graphene/graphene.yaml"), "project: Demo\n").unwrap();
+        let cfg = Config::load(Some(&root.join(".graphene/graphene.yaml"))).unwrap();
+        assert_eq!(cfg.root, root.canonicalize().unwrap(), "the config inside .graphene/ belongs to the project");
+        assert_eq!(cfg.output_root(), cfg.root.join(".graphene/runs"));
+        cfg.ensure_workspace();
+        let gi = std::fs::read_to_string(root.join(".graphene/.gitignore")).unwrap();
+        assert!(gi.lines().any(|l| l == "*"));
+
+        // A project from before keeps its folders.
+        std::fs::create_dir_all(root.join("graphene/flows")).unwrap();
+        std::fs::create_dir_all(root.join("test-findings")).unwrap();
+        let old = Config::load(Some(&root.join(".graphene/graphene.yaml"))).unwrap();
+        assert_eq!(old.output_dir, "test-findings");
+        assert_eq!(old.flows.dir, "graphene/flows");
+        assert_eq!(old.flows.setup_dir, ".graphene/setup");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

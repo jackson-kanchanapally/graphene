@@ -101,6 +101,9 @@ enum Cmd {
         /// Overwrite existing files
         #[arg(long)]
         force: bool,
+        /// List every file written
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Check tools, devices, config, CA and AI credentials
     Doctor,
@@ -474,7 +477,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         }
     }
     match cli.cmd {
-        Cmd::Init { harness, force } => {
+        Cmd::Init { harness, force, verbose } => {
             for h in &harness {
                 if h != "all" && !integrate::HARNESSES.contains(&h.as_str()) {
                     anyhow::bail!("unknown harness `{h}` (choose from {} or all)", integrate::HARNESSES.join(", "));
@@ -482,12 +485,23 @@ fn real_main(cli: Cli) -> Result<i32> {
             }
             let root = std::env::current_dir()?;
             let log = integrate::init(&root, &harness, force)?;
-            println!("graphene initialised in {}", root.display());
-            for l in log {
-                println!("{l}");
+            println!("graphene is set up in {}", root.display());
+            for l in &log {
+                // The file list only on request: the summary below says where things are.
+                let t = l.trim_start();
+                if verbose || t.starts_with("detected") || t.starts_with("note") {
+                    println!("{l}");
+                }
             }
+            if let Some(h) = log.iter().find(|l| l.trim_start().starts_with("hidden")) {
+                println!("{h}");
+            }
+            let cfg_file = config::CONFIG_NAMES.iter().find(|n| root.join(n).is_file()).copied().unwrap_or(".graphene/graphene.yaml");
             println!(
-                "\nNext: start an emulator/simulator, check `graphene doctor`, then try:\n  graphene smoke\n  graphene test \"open the app and verify 'Sign in' is shown\"\n  graphene run graphene/flows --pdf\nIn your AI harness, ask: \"test the login flow with graphene and give me the PDF\"."
+                "\ngraphene keeps its runs and recorded flows in the hidden .graphene/ folder, which git ignores.\n\
+                 Config: {cfg_file} (`graphene init -v` lists every file written).\n\
+                 \nNext: start an emulator/simulator, check `graphene doctor`, then try:\n  graphene smoke\n  graphene test \"open the app and verify 'Sign in' is shown\"\n\
+                 In your AI harness, ask: \"test the login flow with graphene and give me the PDF\"."
             );
             Ok(0)
         }

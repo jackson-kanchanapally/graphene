@@ -293,6 +293,7 @@ impl Session {
         let opts = StartOptions { no_network: opts.no_network || std::env::var_os("GRAPHENE_NO_NETWORK").is_some(), ..opts };
         let run_id = format!("{}-{}", util::run_stamp(), util::slug(&name));
         let dir = cfg.output_root().join(&run_id);
+        cfg.ensure_workspace();
         std::fs::create_dir_all(dir.join("screenshots"))?;
 
         if opts.install {
@@ -637,6 +638,7 @@ impl Session {
             steps.insert(0, serde_yaml::Value::String("stop".into()));
         }
         let dir = self.cfg.resolve(&self.cfg.flows.dir);
+        self.cfg.ensure_workspace();
         let path = dir.join(format!("{}.yaml", util::slug(&name)));
         let shown = path.strip_prefix(&self.cfg.root).map(Path::to_path_buf).unwrap_or(path.clone());
         let body = steps.iter().map(record::step_line).collect::<Vec<_>>().join("\n");

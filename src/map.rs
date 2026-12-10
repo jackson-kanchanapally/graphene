@@ -98,7 +98,7 @@ pub fn distinct_names(screens: &mut [MapScreen]) {
     }
 }
 
-/// Where the map lives: next to the flows folder (`graphene/`).
+/// Where the map lives: next to the flows folder (`.graphene/`).
 pub fn dir(cfg: &crate::config::Config) -> PathBuf {
     let flows = cfg.resolve(&cfg.flows.dir);
     flows.parent().map(Path::to_path_buf).unwrap_or(flows)

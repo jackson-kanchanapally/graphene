@@ -81,7 +81,7 @@ steps:
 To run whole flows once per setting, use `--variants`:
 
 ```sh
-graphene run graphene/flows --variants dark,large-text,landscape
+graphene run .graphene/flows --variants dark,large-text,landscape
 ```
 
 That runs every flow with normal settings, then again in each variant. Steps and findings carry the variant in their flow name (`Login [dark]`), so an issue that only shows in dark mode is easy to spot.
@@ -90,7 +90,7 @@ On failure the remaining steps are skipped (marked `skipped`), unless `continue_
 
 ## Recorded flows
 
-When an AI drives graphene over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes: `graphene/flows/<feature>.yaml` (or the run name). The next run is `graphene run graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
+When an AI drives graphene over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes: `.graphene/flows/<feature>.yaml` (or the run name). The next run is `graphene run .graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
 
 - Each tapped element is saved by a selector that finds it again: its id and text together when it has both, otherwise its text or description, or a relative point for unlabelled icons. Text with digits (amounts, counts, dates) is left out when there is an id.
 - Text typed from a variable is saved as the variable (`${APP_PIN}`), never its value. A secret typed without a variable is saved as `${APP_SECRET}`, and a keypad entry as `${APP_PIN}`. The file's header says which to set.
@@ -103,7 +103,7 @@ When an AI drives graphene over MCP, or you run a plain-English scenario, the se
 Most flows start the same way: log in, finish onboarding, pick an account. Put those steps in a setup flow and name it with `setup:`:
 
 ```yaml
-# graphene/setup/logged-in.yaml
+# .graphene/setup/logged-in.yaml
 name: Logged in
 steps:
   - launch: { clear_state: true }
@@ -114,7 +114,7 @@ steps:
 ```
 
 ```yaml
-# graphene/flows/cart.yaml
+# .graphene/flows/cart.yaml
 name: Add to cart
 setup: logged-in
 steps:
@@ -125,7 +125,7 @@ steps:
 
 The first flow that names `logged-in` runs the setup flow. graphene then saves the app's data (sign-in, settings, local database) and, before each later flow that names it, puts that data back and launches the app, which skips every setup step. A run of 30 flows that each start with a 40-second login does the login once.
 
-- Setup flows are looked up as `<name>.yaml` in a `setup/` folder next to the flow, then in `flows.setup_dir` (default `graphene/setup`). `setup: path/to/file.yaml` works too. Files in a `setup/` folder are not run as tests by `graphene run <folder>`.
+- Setup flows are looked up as `<name>.yaml` in a `setup/` folder next to the flow, then in `flows.setup_dir` (default `.graphene/setup`). `setup: path/to/file.yaml` works too. Files in a `setup/` folder are not run as tests by `graphene run <folder>`.
 - After putting the data back, graphene checks the setup flow's last `assert_visible` or `wait_for`. If that is not on screen (a session that expired), it runs the setup flow again and saves the new state.
 - The flow starts with the app open in the setup's state, so `stop` and `launch` steps at the start of the flow are skipped.
 - If the setup flow fails, the flows that need it are skipped with that reason, without trying it again.

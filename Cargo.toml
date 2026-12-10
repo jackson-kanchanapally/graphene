@@ -9,7 +9,7 @@ keywords = ["testing", "android", "ios", "mcp", "automation"]
 categories = ["development-tools::testing", "command-line-utilities"]
 rust-version = "1.85"
 # repository = "https://github.com/<org>/graphene"   # set when the repo is published
-exclude = ["test-findings/", ".github/"]
+exclude = ["test-findings/", ".graphene/", ".github/"]
 
 [[bin]]
 name = "graphene"

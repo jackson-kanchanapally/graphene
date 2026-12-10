@@ -20,7 +20,11 @@ app:
 # Folders searched so fix prompts can point at the right files.
 source_dirs: [android/app/src, ios]
 
-output_dir: test-findings
+# Paths are relative to the project folder. graphene keeps its own files in the hidden
+# .graphene/ folder, which git ignores.
+# output_dir: .graphene/runs           # run folders: findings, screenshots, logs, PDFs
+# flows:
+#   dir: .graphene/flows               # recorded flows (to share them: git add -f .graphene/flows)
 
 timeouts:
   element_ms: 8000      # wait for an element to appear
