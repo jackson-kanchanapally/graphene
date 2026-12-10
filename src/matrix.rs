@@ -1,5 +1,5 @@
 //! The same test on several devices at once (`-d "iPhone SE,Pixel 9a"` or `-d all`): one graphene process per
-//! device, run in parallel, then one combined run folder (`run.json`, `findings.md`, `devices.md`) that
+//! device, run in parallel, then one combined run folder (`run.json`, added to the results workbook) that
 //! `graphene report` turns into a single PDF.
 
 use anyhow::{Result, bail};
@@ -215,8 +215,8 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "status": data.meta.status, "run_dir": dir, "summary_file": dir.join("devices.md"),
-                "analysis_file": dir.join(crate::analysis::FILE), "stuck": data.meta.stuck, "flaky": data.meta.flaky,
+                "status": data.meta.status, "run_dir": dir, "workbook": crate::workbook::path(cfg),
+                "analysis": crate::analysis::run_text(&dir).ok(), "stuck": data.meta.stuck, "flaky": data.meta.flaky,
                 "changes_since_last_run": data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)).map(|c| c.headline()),
                 "pdf": pdf_path, "devices": rows,
             }))?
@@ -245,13 +245,17 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             eprintln!("  ↻ flaky: {} failed on {}, passed on {}", f.flow, f.failed_on, f.passed_on);
         }
         if !data.meta.stuck.is_empty() {
-            eprintln!("\n{} flow step(s) could not find their element: see analysis.md", data.meta.stuck.len());
+            eprintln!("\n{} flow step(s) could not find their element: see `graphene results`", data.meta.stuck.len());
         }
         if let Some(c) = data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)) {
             eprintln!("{}", c.headline());
         }
-        eprintln!("\ncombined: {}", dir.join("devices.md").display());
-        eprintln!("analysis: {}", dir.join(crate::analysis::FILE).display());
+        eprintln!();
+        if let Some(b) = crate::workbook::path(cfg) {
+            eprintln!("results:  {}", b.display());
+        }
+        eprintln!("combined: {}", dir.display());
+        eprintln!("details:  graphene results [GF-xxx]");
         if let Some(p) = &pdf_path {
             eprintln!("pdf:      {}", p.display());
         }
@@ -439,7 +443,9 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
             md.push_str(&format!("- {}: failed on {}, passed on {} ({})\n", f.flow, f.failed_on, f.passed_on, util::short(&f.error, 160)));
         }
     }
-    std::fs::write(dir.join("devices.md"), &md)?;
+    if cfg.report.markdown {
+        std::fs::write(dir.join("devices.md"), &md)?;
+    }
 
     let worst = ["error", "failed", "passed_with_issues", "passed"].iter().find(|s| statuses.iter().any(|x| x == *s)).unwrap_or(&"error");
     // A split run's status is that of the whole suite, after flaky attempts are set aside (as in Session::finish).
@@ -453,11 +459,8 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         "passed".into()
     };
     let first = runs.iter().find_map(|(_, r)| r.as_ref().map(|(_, r)| r.meta.clone())).unwrap_or_default();
-    let mut notes = vec![format!(
-        "Combined from {} device runs{}; see devices.md.",
-        runs.len(),
-        if split { ", which took the flows from one queue" } else { "" }
-    )];
+    let mut notes =
+        vec![format!("Combined from {} device runs{}.", runs.len(), if split { ", which took the flows from one queue" } else { "" })];
     if !flaky.is_empty() {
         notes.push(format!("{} flow(s) failed once and passed when run again: flaky, not counted as failures.", flaky.len()));
     }
@@ -499,16 +502,21 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
             crate::compare::mark_regressions(&mut data.findings, &data.steps, &changes);
             data.meta.compared_with = Some(base.meta.run_id.clone());
             data.meta.notes.push(changes.headline());
-            let _ = crate::compare::write(&dir, &changes);
+            let _ = crate::compare::write(&dir, &changes, cfg.report.markdown);
             store = FindingStore::from_items(data.findings.clone());
         }
     }
     std::fs::write(dir.join("run.json"), serde_json::to_vec_pretty(&data)?)?;
     let mut meta_json = serde_json::to_value(&data.meta)?;
     meta_json["feature"] = Value::String(data.meta.feature.clone().unwrap_or_else(|| "-".into()));
-    crate::findings::write_files(&dir, &meta_json, &store)?;
+    if cfg.report.markdown {
+        crate::findings::write_files(&dir, &meta_json, &store)?;
+        let _ = crate::analysis::write(&dir, &data);
+    }
     let _ = std::fs::write(dir.join("junit.xml"), crate::publish::junit(&data));
-    let _ = crate::analysis::write(&dir, &data);
+    if let Err(e) = crate::workbook::update(cfg) {
+        eprintln!("note: could not update the results workbook: {e:#}");
+    }
     Ok((dir, data))
 }
 

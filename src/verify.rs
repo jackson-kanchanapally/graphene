@@ -90,7 +90,7 @@ pub fn verify(cfg: &Config, run_dir: &Path, id: &str, opts: StartOptions) -> Res
         ("still_present", Some(n)) => format!("{id} is still there: seen again as {n} in {}.", new_dir.display()),
         ("verified", _) => format!("{id} is fixed: the steps ran again ({}) and it did not come back.", new_dir.display()),
         _ => format!(
-            "{id} could not be checked: the replay stopped before the step it was on ({}). See {}/findings.md.",
+            "{id} could not be checked: the replay stopped before the step it was on ({}). See `graphene results --run {}`.",
             new.steps.iter().find(|s| s.status == StepStatus::Failed).map(|s| s.action.as_str()).unwrap_or("an earlier step"),
             new_dir.display()
         ),
@@ -103,8 +103,11 @@ pub fn verify(cfg: &Config, run_dir: &Path, id: &str, opts: StartOptions) -> Res
     let mut meta_json = serde_json::to_value(&data.meta)?;
     meta_json["feature"] = serde_json::Value::String(data.meta.feature.clone().unwrap_or_else(|| "-".into()));
     meta_json["device"] = serde_json::Value::String(format!("{} ({}, {})", data.meta.device, data.meta.os_version, data.meta.device_id));
-    let store = FindingStore::from_items(data.findings.clone());
-    crate::findings::write_files(run_dir, &meta_json, &store)?;
+    if cfg.report.markdown {
+        let store = FindingStore::from_items(data.findings.clone());
+        crate::findings::write_files(run_dir, &meta_json, &store)?;
+    }
+    let _ = crate::workbook::update(cfg);
     Ok(Outcome { status: status.into(), message, run_dir: new_dir })
 }
 

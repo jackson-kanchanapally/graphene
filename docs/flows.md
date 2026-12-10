@@ -2,6 +2,26 @@
 
 A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from the process environment.
 
+## Test-case fields
+
+Each flow is one row of the **Test Cases** sheet in `.graphene/results.xlsx`. These optional keys fill its columns:
+
+```yaml
+name: Pay a bill with a saved card     # Scenario
+feature: Payments                      # Module (`module:` works too)
+id: PAY_001                            # Test Case ID
+precondition: Signed in, a test card is saved
+expected:                              # Expected Result (a string or a list)
+  - The payment confirmation is shown
+  - The bill is marked as paid
+priority: High
+steps: [...]
+```
+
+Without them, graphene fills the row itself: an id numbered per module (`PAY_001`, `PAY_002`…, kept in `.graphene/test-cases.json` so it stays the same between runs), the setup flow as the precondition, and the expected results from the flow's checks (`assert_visible`, `wait_for`, `expect_api`). Scenario files take the same fields as lines: `ID:`, `Module:`, `Precondition:`, `Expected:` and `Priority:`.
+
+The Status column says Pass, Fail, Flaky (failed, then passed when run again) or Blocked (not run because its setup failed). Evidence links to the screenshot of the failed step, or for a passed test case to the screen it ended on.
+
 ## Selectors
 
 Anywhere a step targets an element:
@@ -144,7 +164,7 @@ When a replayed step's element is not on the screen (a label or id changed), gra
 
 Only taps, long presses and typing into a field are healed. Assertions never are: a changed text there may be the bug.
 
-When graphene cannot find a clear candidate, that flow stops there and the run goes on with the next flow: nothing waits for a person or an AI. The step is listed in the run summary and in `analysis.md` under *Flows to repair*, with the elements that were on screen and a screenshot, so the flow can be fixed afterwards by editing that one step (or reported as a bug if the control is really gone). `analysis.md` ends with the command that re-runs just those files.
+When graphene cannot find a clear candidate, that flow stops there and the run goes on with the next flow: nothing waits for a person or an AI. The step is listed in the run summary and in the run's analysis (`graphene results`) under *Flows to repair*, with the elements that were on screen and a screenshot, so the flow can be fixed afterwards by editing that one step (or reported as a bug if the control is really gone). The analysis ends with the command that re-runs just those files.
 
 An AI driving over MCP can also repair the last such step on the device: it performs it with `graphene_act` on the right element, graphene writes that element into the step, and the flow continues with `graphene_run_flow {path, from_step}`. `flows.heal: false` turns healing off.
 

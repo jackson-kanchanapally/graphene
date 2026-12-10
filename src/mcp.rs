@@ -28,7 +28,7 @@ use crate::session::{Session, StartOptions};
 use crate::ui::Selector;
 
 const INSTRUCTIONS: &str = "graphene tests Android/iOS apps on a real device or emulator/simulator. \
-Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (writes findings.md, fix prompts, backend logs, optional PDF). \
+Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (returns the analysis of the run, adds it to the results workbook .graphene/results.xlsx, optional PDF). graphene_results gives a past run's analysis or one finding's details and fix prompt. \
 While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds an issue; ask for one (screenshot: true) when you need to see the layout. \
 Elements are referenced by the numbers shown in the latest screen listing. \
 graphene_finish says what changed since the last run of the same test (new and fixed issues, steps that broke, screens and API responses that changed, slower launches and calls): lead with regressions when you report. \
@@ -199,7 +199,7 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_run_suite",
-            "Run a folder of flows with no AI and no session, split between every booted device (or the ones named) and run in parallel: the fastest way to run many flows. Returns the status and analysis.md, which holds everything to analyse afterwards. Finish any active session first. It can take minutes for a big suite.",
+            "Run a folder of flows with no AI and no session, split between every booted device (or the ones named) and run in parallel: the fastest way to run many flows. Returns the status and the analysis of the run, which holds everything to analyse afterwards. Finish any active session first. It can take minutes for a big suite.",
             json!({
                 "path": {"type": "string", "description": "Folder or file of flows (default: the recorded flows in .graphene/flows)"},
                 "devices": {"type": "string", "description": "Comma-separated device names or ids, or `all` (default: all booted devices for the app)"},
@@ -221,7 +221,7 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_finish",
-            "Finish the session: write findings.md/json, fix prompts, backend logs and analysis.md (findings grouped by root cause, new vs known, flows to repair: read it to analyse the run); optionally build the PDF report. The steps you drove are saved as a replayable flow (.graphene/flows/<feature>.yaml) unless one exists.",
+            "Finish the session: record the findings, fix prompts and backend logs, add the run to the results workbook (.graphene/results.xlsx), and return the analysis (findings grouped by root cause, new vs known, flows to repair); optionally build the PDF report. The steps you drove are saved as a replayable flow (.graphene/flows/<feature>.yaml) unless one exists.",
             json!({
                 "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphene.yaml report.pdf)"},
                 "feature": {"type": "string", "description": "Limit the PDF to this feature"},
@@ -230,8 +230,17 @@ fn tools() -> Value {
             &[]
         ),
         tool(
+            "graphene_results",
+            "Results of a finished run: its analysis (findings grouped by root cause, new vs known, flows to repair, what to re-run), or with `finding` everything about one issue: description, steps to reproduce, evidence paths, the API call and why it failed, and the fix prompt. Use it for `/graphene findings` and before fixing an issue.",
+            json!({
+                "finding": {"type": "string", "description": "Finding id, e.g. GF-003 (default: the whole run)"},
+                "run_dir": {"type": "string", "description": "Run folder (default: the newest run)"}
+            }),
+            &[]
+        ),
+        tool(
             "graphene_verify",
-            "After fixing an issue (and rebuilding/reinstalling the app): replay the flow that found the finding and record whether it is gone. Marks the finding verified, still_present or not_reached in its run's findings.md. Needs no active session (finish it first).",
+            "After fixing an issue (and rebuilding/reinstalling the app): replay the flow that found the finding and record whether it is gone. Marks the finding verified, still_present or not_reached in its run and the results workbook. Needs no active session (finish it first).",
             json!({
                 "finding": {"type": "string", "description": "Finding id, e.g. GF-003"},
                 "run_dir": {"type": "string", "description": "Run folder of the finding (default: the newest run)"},
@@ -588,18 +597,30 @@ impl Server {
                 }
                 if let Some(st) = v.get("stuck").and_then(Value::as_array).filter(|a| !a.is_empty()) {
                     msg.push_str(&format!(
-                        "{} flow step(s) could not find their element (listed in analysis.md with what was on screen)\n",
+                        "{} flow step(s) could not find their element (listed in the analysis below with what was on screen)\n",
                         st.len()
                     ));
                 }
                 if let Some(p) = v.get("pdf").and_then(Value::as_str) {
                     msg.push_str(&format!("PDF: {p}\n"));
                 }
-                msg.push_str(&format!(
-                    "\nRead {} to analyse the run: root causes, new vs known issues, flows to repair, what to re-run.",
-                    g("analysis_file")
-                ));
+                if let Some(b) = v.get("workbook").and_then(Value::as_str) {
+                    msg.push_str(&format!("Results workbook: {b}\n"));
+                }
+                if let Some(a) = v.get("analysis").and_then(Value::as_str) {
+                    msg.push_str(&format!("\n{a}"));
+                }
                 text(msg)
+            }
+            "graphene_results" => {
+                let dir = match s_arg("run_dir") {
+                    Some(d) => PathBuf::from(d),
+                    None => crate::report::latest_run(&self.cfg, None)?,
+                };
+                text(match s_arg("finding") {
+                    Some(id) => crate::analysis::finding_text(&dir, &id)?,
+                    None => crate::analysis::run_text(&dir)?,
+                })
             }
             "graphene_verify" => {
                 if !lock(&self.slots).is_empty() {
@@ -758,8 +779,8 @@ impl Server {
                 let detail = id.as_ref().and_then(|id| s.findings.items.iter().find(|f| &f.id == id)).map(|f| {
                     if let Some(b) = &f.backend {
                         format!("Backend logs attached: {} / {}", b.request_file, b.response_file)
-                    } else if let Some(p) = &f.fix_prompt_file {
-                        format!("Fix prompt written: {p}")
+                    } else if f.fix_prompt.is_some() {
+                        format!("Fix prompt ready: graphene_results {{finding: \"{}\"}}", f.id)
                     } else {
                         String::new()
                     }
@@ -881,7 +902,7 @@ impl Server {
                 let stuck = &s.meta.stuck[stuck_before.min(s.meta.stuck.len())..];
                 if stuck.len() > 1 {
                     extra.push_str(&format!(
-                        "\n\n{} steps could not find their element; the other flows still ran. Repair them in one go after this call: each is listed in analysis.md (after graphene_finish) with the elements that were on screen, so edit the step in its file, then run just those files again.",
+                        "\n\n{} steps could not find their element; the other flows still ran. Repair them in one go after this call: each is listed in the analysis graphene_finish returns, with the elements that were on screen, so edit the step in its file, then run just those files again.",
                         stuck.len()
                     ));
                     for st in stuck {
@@ -933,13 +954,7 @@ impl Server {
                 // The device is free again once its settings are put back.
                 lock(&self.slots).retain(|x| !Arc::ptr_eq(x, slot));
                 let data = data?;
-                let mut msg = format!(
-                    "Finished: {}\nStatus: {}\nFindings: {}\n  {}/findings.md\n",
-                    data.meta.dir,
-                    data.meta.status,
-                    data.findings.len(),
-                    data.meta.dir
-                );
+                let mut msg = format!("Finished: {}\nStatus: {}\nFindings: {}\n", data.meta.dir, data.meta.status, data.findings.len());
                 for f in s.findings.sorted() {
                     msg.push_str(&format!(
                         "- {} [{}|{}] {}{}{}\n",
@@ -952,25 +967,24 @@ impl Server {
                             .as_ref()
                             .filter(|_| f.owner == crate::findings::Owner::Backend)
                             .map(|b| format!(" (logs: {})", b.request_file))
-                            .or(f.fix_prompt_file.as_ref().map(|p| format!(" (fix prompt: {p})")))
+                            .or(f.fix_prompt.as_ref().map(|_| " (fix prompt: graphene_results {finding})".to_string()))
                             .unwrap_or_default()
                     ));
                 }
                 if let Some(c) = crate::compare::load(&s.dir) {
-                    msg.push_str(&format!("\n{}\nDetails: {}/changes.md\n", c.headline(), data.meta.dir));
+                    msg.push_str(&format!("\n{}\n", c.headline()));
                 }
                 if !data.meta.stuck.is_empty() {
                     msg.push_str(&format!(
-                        "\n{} flow step(s) could not find their element: repair them from analysis.md.\n",
+                        "\n{} flow step(s) could not find their element: repair them from the analysis below.\n",
                         data.meta.stuck.len()
                     ));
                 }
+                if let Some(b) = crate::workbook::path(&self.cfg) {
+                    msg.push_str(&format!("\nResults workbook (every run, for people): {}\n", b.display()));
+                }
                 if !data.findings.is_empty() || !data.meta.stuck.is_empty() {
-                    msg.push_str(&format!(
-                        "\nTo analyse the run, read {}/{} (root causes, new vs known, repairs, what to re-run).\n",
-                        data.meta.dir,
-                        crate::analysis::FILE
-                    ));
+                    msg.push_str(&format!("\n{}", crate::analysis::render(&data, crate::compare::load(&s.dir).as_ref())));
                 }
                 if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
                     let p = crate::report::build(

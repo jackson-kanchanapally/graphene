@@ -248,24 +248,40 @@ pub fn compile(text: &str) -> Compiled {
     Compiled { clauses: split(text).into_iter().map(|t| Clause { action: compile_clause(&t), text: t }).collect() }
 }
 
-/// Front matter for scenario files: `# Title`, `Feature: X` lines.
-pub fn meta(text: &str) -> (Option<String>, Option<String>, String) {
+/// Front matter for scenario files: `# Title`, `Feature: X` (or `Module:`), `Scenario: Y`, and the test-case lines
+/// `ID:`, `Precondition:`, `Expected:` and `Priority:`.
+pub fn meta(text: &str) -> (Option<String>, Option<String>, crate::flow::TestCase, String) {
     let mut name = None;
     let mut feature = None;
+    let mut case = crate::flow::TestCase::default();
     let mut body = vec![];
+    // `Key: value`, the key matched without case.
+    let field = |l: &str, keys: &[&str]| -> Option<String> {
+        let (k, v) = l.split_once(':')?;
+        let k = k.trim().to_ascii_lowercase();
+        keys.contains(&k.as_str()).then(|| v.trim().to_string()).filter(|v| !v.is_empty())
+    };
     for line in text.lines() {
         let l = line.trim();
         if let Some(t) = l.strip_prefix("# ") {
             name.get_or_insert_with(|| t.trim().to_string());
-        } else if let Some(f) = l.strip_prefix("Feature:").or_else(|| l.strip_prefix("feature:")) {
-            feature = Some(f.trim().to_string());
-        } else if let Some(n) = l.strip_prefix("Scenario:").or_else(|| l.strip_prefix("scenario:")) {
-            name = Some(n.trim().to_string());
+        } else if let Some(f) = field(l, &["feature", "module"]) {
+            feature = Some(f);
+        } else if let Some(n) = field(l, &["scenario"]) {
+            name = Some(n);
+        } else if let Some(x) = field(l, &["id", "test case id", "test case"]) {
+            case.id = Some(x);
+        } else if let Some(x) = field(l, &["precondition", "pre-condition", "preconditions", "pre-conditions"]) {
+            case.precondition = Some(x);
+        } else if let Some(x) = field(l, &["expected", "expected result", "expected results"]) {
+            case.expected = Some(x);
+        } else if let Some(x) = field(l, &["priority"]) {
+            case.priority = Some(x);
         } else {
             body.push(line);
         }
     }
-    (name, feature, body.join("\n"))
+    (name, feature, case, body.join("\n"))
 }
 
 #[cfg(test)]
@@ -274,6 +290,20 @@ mod tests {
 
     fn one(t: &str) -> Action {
         compile_clause(t).unwrap_or_else(|| panic!("did not compile: {t}"))
+    }
+
+    #[test]
+    fn test_case_lines_are_read_from_scenarios() {
+        let (name, feature, case, body) = meta(
+            "# Pay a bill\nModule: Payments\nID: PAY_007\nPre-condition: Signed in\nExpected result: Paid is shown\nPriority: High\n1. Tap \"Pay\"",
+        );
+        assert_eq!(name.as_deref(), Some("Pay a bill"));
+        assert_eq!(feature.as_deref(), Some("Payments"));
+        assert_eq!(case.id.as_deref(), Some("PAY_007"));
+        assert_eq!(case.precondition.as_deref(), Some("Signed in"));
+        assert_eq!(case.expected.as_deref(), Some("Paid is shown"));
+        assert_eq!(case.priority.as_deref(), Some("High"));
+        assert_eq!(body.trim(), "1. Tap \"Pay\"");
     }
 
     #[test]

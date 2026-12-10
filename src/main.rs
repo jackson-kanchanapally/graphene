@@ -30,6 +30,8 @@ mod session;
 mod ui;
 mod util;
 mod verify;
+mod workbook;
+mod xlsx;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -225,6 +227,19 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// A run's results for reading in a terminal or by an AI: the analysis (issues by root cause, new vs known,
+    /// flows to repair), or everything about one issue with its fix prompt. All runs are in .graphene/results.xlsx
+    #[command(alias = "findings")]
+    Results {
+        /// Finding id, e.g. GF-003 (default: the whole run)
+        finding: Option<String>,
+        /// Run folder (default: the newest run)
+        #[arg(long)]
+        run: Option<PathBuf>,
+        /// Rebuild the results workbook from every run and print its path
+        #[arg(long)]
+        workbook: bool,
+    },
     /// After a fix: replay the flow that found an issue and mark it verified or still present
     Verify {
         /// Finding id, e.g. GF-003
@@ -303,7 +318,9 @@ fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Valu
     } else {
         None
     };
-    print_summary(&data, &s.dir, pdf.as_deref(), o.json, flows);
+    // A device's part of a combined run is not in the workbook (the combined run is).
+    let book = if data.meta.part { None } else { workbook::path(cfg) };
+    print_summary(&data, &s.dir, pdf.as_deref(), book.as_deref(), o.json, flows);
     if !o.publish.is_empty() {
         match publish::publish(cfg, &o.publish, &s.dir, None, false) {
             Ok(out) => eprintln!("\n{}", out.trim_end()),
@@ -362,14 +379,21 @@ fn run_queue(
     s.restore_device();
 }
 
-fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::Path>, as_json: bool, flows: Vec<serde_json::Value>) {
+fn print_summary(
+    data: &RunData,
+    dir: &std::path::Path,
+    pdf: Option<&std::path::Path>,
+    book: Option<&std::path::Path>,
+    as_json: bool,
+    flows: Vec<serde_json::Value>,
+) {
     if as_json {
         let findings: Vec<serde_json::Value> = data
             .findings
             .iter()
             .map(|f| json!({
                 "id": f.id, "severity": f.severity, "category": f.category, "owner": f.owner, "title": f.title,
-                "step": f.step, "fix_prompt_file": f.fix_prompt_file,
+                "step": f.step, "has_fix_prompt": f.fix_prompt.is_some(), "details": format!("graphene results {} --run {}", f.id, dir.display()),
                 "backend_logs": f.backend.as_ref().map(|b| json!({"request": b.request_file, "response": b.response_file, "curl": b.curl_file})),
                 "evidence": f.evidence,
             }))
@@ -377,8 +401,8 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
         let out = json!({
             "status": data.meta.status,
             "run_dir": dir,
-            "findings_file": dir.join("findings.md"),
-            "analysis_file": dir.join(analysis::FILE),
+            "workbook": book,
+            "analysis": analysis::run_text(dir).ok(),
             "stuck": data.meta.stuck,
             "pdf": pdf,
             "steps": {"total": data.steps.len(), "failed": data.steps.iter().filter(|s| s.status == session::StepStatus::Failed).count()},
@@ -387,7 +411,6 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
             "notes": flow_notes(data),
             "changes_since_last_run": compare::load(dir).map(|c| json!({
                 "summary": c.headline(),
-                "file": dir.join("changes.md"),
                 "baseline": c.baseline_run,
                 "new_findings": c.new_findings.iter().map(|f| &f.id).collect::<Vec<_>>(),
                 "fixed": c.fixed_findings.iter().map(|f| &f.title).collect::<Vec<_>>(),
@@ -417,6 +440,7 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
         let extra = match (&f.backend, &f.fix_prompt_file) {
             (Some(b), _) if f.owner == findings::Owner::Backend => format!("  → logs: {}", b.request_file),
             (_, Some(p)) => format!("  → fix prompt: {p}"),
+            _ if f.fix_prompt.is_some() => format!("  → fix prompt: graphene results {}", f.id),
             _ => String::new(),
         };
         let owner = if f.owner == findings::Owner::Backend { "BACKEND".to_string() } else { f.owner.as_str().to_string() };
@@ -432,11 +456,15 @@ fn print_summary(data: &RunData, dir: &std::path::Path, pdf: Option<&std::path::
             eprintln!("  ✗ {} step {} ({}): {}", st.file, st.step, st.flow, st.action);
         }
     }
-    if dir.join("changes.md").is_file() {
-        eprintln!("changes:  {}", dir.join("changes.md").display());
+    eprintln!();
+    if let Some(b) = book {
+        eprintln!("results:  {}", b.display());
     }
-    eprintln!("\nfindings: {}", dir.join("findings.md").display());
-    eprintln!("analysis: {}", dir.join(analysis::FILE).display());
+    eprintln!("run:      {}", dir.display());
+    eprintln!("details:  graphene results [GF-xxx]");
+    if dir.join(analysis::FILE).is_file() {
+        eprintln!("analysis: {}", dir.join(analysis::FILE).display());
+    }
     if let Some(p) = pdf {
         eprintln!("pdf:      {}", p.display());
     }
@@ -714,6 +742,24 @@ fn real_main(cli: Cli) -> Result<i32> {
             print!("{}", publish::publish(&cfg, &targets, &run, min_severity.as_deref(), dry_run)?);
             Ok(0)
         }
+        Cmd::Results { finding, run, workbook: rebuild } => {
+            if rebuild {
+                match workbook::update(&cfg)? {
+                    Some(p) => println!("{}", p.display()),
+                    None => anyhow::bail!("no workbook: report.workbook is empty in graphene.yaml"),
+                }
+                return Ok(0);
+            }
+            let run = match run {
+                Some(r) => r,
+                None => report::latest_run(&cfg, None)?,
+            };
+            match finding {
+                Some(id) => println!("{}", analysis::finding_text(&run, &id)?),
+                None => println!("{}", analysis::run_text(&run)?),
+            }
+            Ok(0)
+        }
         Cmd::Verify { finding, run, device, json } => {
             let run = match run {
                 Some(r) => r,
@@ -748,7 +794,8 @@ fn real_main(cli: Cli) -> Result<i32> {
                 })?,
             };
             let c = compare::compare(&base, &base_dir, &cur, &compare::load_api(&base_dir), &compare::load_api(&run));
-            compare::write(&run, &c)?;
+            compare::write(&run, &c, cfg.report.markdown)?;
+            let _ = workbook::update(&cfg);
             if json {
                 println!("{}", serde_json::to_string_pretty(&c)?);
             } else {

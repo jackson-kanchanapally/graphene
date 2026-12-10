@@ -24,7 +24,9 @@ $ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and 
 
 ❌ FAILED — 4 steps, 2 findings (3.1s)
   GF-001 high  BACKEND  Server error 500: GET /v1/feed          → logs: api/GF-001/request.http
-  GF-002 high  client   Placeholder/unbound value rendered…    → fix prompt: fix-prompts/GF-002.md
+  GF-002 high  client   Placeholder/unbound value rendered…    → fix prompt: graphene results GF-002
+
+results:  .graphene/results.xlsx
 ```
 
 graphene drives your app on an emulator, simulator or phone, and checks every step for crashes, broken API calls, UI glitches and accessibility gaps. Each issue comes with a screenshot and is sorted into **client** issues, which get a ready-to-paste fix prompt, and **backend** issues, which get the exact request and response.
@@ -101,25 +103,41 @@ An AI that taps through an app one step at a time spends most of its time waitin
 |---|---|---|
 | **1. Plan** | AI | Writes flows from your code and the screen map, with no device needed |
 | **2. Run** | graphene | `graphene run .graphene/flows --split` shares the flows between every booted device, logs in once per device, and keeps going past broken steps |
-| **3. Analyse** | AI | Reads one file, `analysis.md`: issues grouped by root cause, what's new since the last run, flows to repair, and what to re-run |
+| **3. Analyse** | AI | Gets the run's analysis in one read from `graphene_finish` (or `graphene results`): issues grouped by root cause, what's new since the last run, flows to repair, and what to re-run |
 
 ## What you get
 
+All results go into **one Excel workbook**, `.graphene/results.xlsx`, laid out like a hand-written test-case sheet (bold header row, borders, wrapped text, filters) and rebuilt after every run:
+
+| Sheet | One row per | Columns |
+|---|---|---|
+| **Test Cases** | test case (flow or scenario), with its latest result | Test Case ID · Module · Scenario · Pre-Condition · Test Steps · Expected Result · Priority · Status (Pass, Fail, Flaky, Blocked) · Actual Result · **Evidence** (link to the screenshot) · Defects · Executed On · Device · Earlier Results |
+| **Defects** | issue | Defect ID · Test Case ID · Summary · Severity · Status (open, new, fixed and verified, still there after a fix) · Owner (client or backend) · Details · Steps to Reproduce · Fix Prompt · API Call · Evidence · API Logs |
+| **Runs** | run | status, device, test cases passed and failed, defects, new and fixed since the last run |
+| **Run History** | test case run | every execution, so you can see when a test case started failing |
+| **Changes** | change since the last run | new and fixed defects, broken steps, changed screens, slower calls, changed API responses |
+
+Flows fill the test-case columns with `id`, `precondition`, `expected` and `priority` (all optional). Without them, graphene numbers test cases per module (`CO_001` for Checkout) and takes the expected results from the flow's checks. Passing flows save a screenshot of the screen they end on, so every test case has evidence.
+
+The evidence stays next to it:
+
 ```
-.graphene/runs/20261208-184024-checkout/
-├── findings.md          ← the issue list
-├── analysis.md          ← root causes, new vs known, what to re-run
-├── changes.md           ← what changed since the last run
-├── screenshots/         ← the tapped element boxed on every failure
-├── fix-prompts/         ← client issues, ready for your coding agent
-├── api/GF-001/          ← backend issues: request, response, curl.sh
-├── junit.xml            ← for CI
-└── report-checkout.pdf  ← with --pdf, branded your way
+.graphene/
+├── results.xlsx                       ← open this
+├── test-cases.json                    ← the ids graphene gave test cases
+└── runs/20261208-184024-checkout/
+    ├── screenshots/                   ← the tapped element boxed on every failure
+    ├── api/GF-001/                    ← backend issues: request, response, curl.sh
+    ├── run.json                       ← the run's data (comparisons, PDF, verify)
+    ├── junit.xml                      ← for CI
+    └── report-checkout.pdf            ← with --pdf, branded your way
 ```
+
+Your AI agent gets the same results from graphene's tools instead of files: `graphene_finish` returns the analysis, and `graphene results GF-002` (MCP: `graphene_results`) gives one issue with its fix prompt. `report.markdown: true` brings back the per-run Markdown files of earlier versions.
 
 Exit codes: `0` passed · `1` issues found · `2` setup error.
 
-Everything graphene writes stays in the hidden `.graphene/` folder: runs, recorded flows, the screen map and its config. The folder ignores itself in git, so your project tree and `git status` stay clean. To share recorded flows with your team, run `git add -f .graphene/flows` once.
+Everything graphene writes stays in the hidden `.graphene/` folder: the workbook, runs, recorded flows, the screen map and its config. The folder ignores itself in git, so your project tree and `git status` stay clean. To share recorded flows with your team, run `git add -f .graphene/flows` once.
 
 ## What it catches
 

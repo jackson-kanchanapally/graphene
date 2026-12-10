@@ -21,6 +21,100 @@ pub fn write(dir: &Path, data: &RunData) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// The analysis of the run in `dir`, as `graphene_finish` and `graphene results` give it.
+pub fn run_text(dir: &Path) -> anyhow::Result<String> {
+    let data = RunData::load(dir)?;
+    Ok(render(&data, compare::load(dir).as_ref()))
+}
+
+/// Everything about one finding of the run in `dir`: what happened, how to reproduce it, its evidence (absolute
+/// paths), the API call and, for client issues, the fix prompt.
+pub fn finding_text(dir: &Path, id: &str) -> anyhow::Result<String> {
+    let data = RunData::load(dir)?;
+    let f = data.findings.iter().find(|f| f.id.eq_ignore_ascii_case(id.trim())).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no finding {id} in {} (ids: {})",
+            dir.display(),
+            data.findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>().join(", ")
+        )
+    })?;
+    let abs = |p: &str| {
+        let p = Path::new(p);
+        if p.is_absolute() { p.display().to_string() } else { dir.join(p).display().to_string() }
+    };
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "# {} {}
+",
+        f.id, f.title
+    );
+    let (state, _) = crate::workbook::issue_status(f);
+    let _ = writeln!(
+        s,
+        "Severity: {} · Category: {} · Owner: {} · Status: {state}",
+        f.severity.as_str(),
+        f.category.as_str(),
+        f.owner.as_str()
+    );
+    for (k, v) in [("Feature", &f.feature), ("Flow", &f.flow), ("Screen", &f.screen), ("Element", &f.element)] {
+        if let Some(v) = v {
+            let _ = writeln!(s, "{k}: {v}");
+        }
+    }
+    if let Some(st) = f.step {
+        let _ = writeln!(s, "Step: {st}");
+    }
+    if !f.related.is_empty() {
+        let _ = writeln!(s, "Probably caused by: {}", f.related.join(", "));
+    }
+    let _ = writeln!(
+        s,
+        "Run: {} ({} {}, {})
+",
+        dir.display(),
+        data.meta.platform,
+        data.meta.os_version,
+        data.meta.device
+    );
+    let _ = writeln!(
+        s,
+        "{}
+",
+        f.description.trim()
+    );
+    if !f.repro.is_empty() {
+        s.push_str("Steps to reproduce:\n");
+        for (i, r) in f.repro.iter().enumerate() {
+            let _ = writeln!(s, "{}. {r}", i + 1);
+        }
+        s.push('\n');
+    }
+    if !f.evidence.is_empty() {
+        s.push_str("Evidence:\n");
+        for e in &f.evidence {
+            let _ = writeln!(s, "- {}", abs(e));
+        }
+        s.push('\n');
+    }
+    if let Some(b) = &f.backend {
+        let _ = writeln!(s, "API call: {} {} → {} ({} ms)", b.method, b.url, b.status, b.duration_ms);
+        let _ = writeln!(s, "Logs: {} · {} · {}", abs(&b.request_file), abs(&b.response_file), abs(&b.curl_file));
+        let why_file = Path::new(&abs(&b.request_file)).with_file_name("why.txt");
+        if let Ok(w) = std::fs::read_to_string(&why_file) {
+            let _ = writeln!(s, "Why it failed:\n{}", w.trim());
+        }
+        s.push('\n');
+    }
+    if let Some(st) = &f.stack_trace {
+        let _ = writeln!(s, "Stack trace:\n{}\n", util::truncate(st, 4000));
+    }
+    if let Some(fp) = &f.fix_prompt {
+        let _ = writeln!(s, "Fix prompt:\n\n{}", fp.trim());
+    }
+    Ok(s)
+}
+
 /// A group of findings with one likely cause.
 struct Cause {
     label: String,
@@ -181,6 +275,8 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
             }
             if let Some(p) = &f.fix_prompt_file {
                 let _ = writeln!(s, "  - fix prompt: `{p}`");
+            } else if f.fix_prompt.is_some() {
+                let _ = writeln!(s, "  - fix prompt: `graphene_results {{finding: \"{}\"}}` (CLI: `graphene results {}`)", f.id, f.id);
             }
             if let Some(t) = &f.stack_trace {
                 let top: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).take(4).collect();

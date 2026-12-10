@@ -435,9 +435,12 @@ pub fn load(dir: &Path) -> Option<Changes> {
     std::fs::read_to_string(dir.join("changes.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
-pub fn write(dir: &Path, c: &Changes) -> Result<()> {
+/// `changes.json` (read by the workbook, reports and Slack), and `changes.md` with `report.markdown`.
+pub fn write(dir: &Path, c: &Changes, markdown: bool) -> Result<()> {
     std::fs::write(dir.join("changes.json"), serde_json::to_vec_pretty(c)?)?;
-    std::fs::write(dir.join("changes.md"), c.markdown())?;
+    if markdown {
+        std::fs::write(dir.join("changes.md"), c.markdown())?;
+    }
     Ok(())
 }
 

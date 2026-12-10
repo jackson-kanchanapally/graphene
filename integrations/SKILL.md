@@ -15,9 +15,9 @@ The user types `/graphene <verb> "<what>"`. Read the first word as the verb and 
 | `/graphene run "<file or folder>"` | A folder or the whole suite: `graphene_run_suite {path}` (every booted device in parallel, no session needed), then **analyse**. One file: `graphene_start` → `graphene_run_flow {path}` → `graphene_finish`. |
 | `/graphene bug "<what goes wrong>"` | Reproduce it: `graphene_start`, drive with `graphene_screen` / `graphene_act`, prove it with `graphene_assert`, and report it with `graphene_report_issue` if graphene did not flag it. |
 | `/graphene pdf "<document>"` | Make a PDF. See **pdf** below. |
-| `/graphene findings` | Summarise `analysis.md` of the newest run in `.graphene/runs/` (see **analyse**). |
+| `/graphene findings` | `graphene_results` for the newest run, then **analyse**. |
 | `/graphene fix "<GF-xxx>"` | Fix it, rebuild, and verify. See **fix** below. |
-| `/graphene compare` | What changed since the previous run of the same test: read `changes.md` of the newest run (CLI: `graphene compare`). |
+| `/graphene compare` | What changed since the previous run of the same test: `graphene compare` (CLI), or the start of `graphene_results`. |
 | `/graphene publish "<github, jira or slack>"` | `graphene_publish {targets}` for the newest run. Do a `dry_run: true` first and show the user what would be sent, unless they already said to send it. |
 | `/graphene devices` | `graphene_devices`. |
 
@@ -27,7 +27,7 @@ Screenshots are saved only for failed steps and issues, which keeps runs fast. W
 
 Several tests at once (subagents or separate agents, one per device): each calls `graphene_start` with its own `device` (or none, and graphene takes a free one) and passes the `session` id it returns to every later call, `graphene_finish` included. A device another run is using, from any harness, is refused, never taken over; `graphene_devices` shows which are free. To run flows that already exist, `graphene_run_suite` is faster than subagents: it splits them between the devices with no AI at all.
 
-graphene keeps its files in the project's hidden `.graphene/` folder: runs in `.graphene/runs/`, recorded flows in `.graphene/flows/`, setup flows in `.graphene/setup/` and the screen map in `.graphene/map.md`. Git ignores that folder. Projects set up before it existed use `test-findings/`, `graphene/flows/` and `graphene/setup/` instead; use whichever exists. Don't create files elsewhere in the project for testing.
+graphene keeps its files in the project's hidden `.graphene/` folder: the results workbook for people in `.graphene/results.xlsx` (test cases with status and evidence, defects, every run), runs in `.graphene/runs/`, recorded flows in `.graphene/flows/`, setup flows in `.graphene/setup/` and the screen map in `.graphene/map.md`. Git ignores that folder. Projects set up before it existed use `test-findings/`, `graphene/flows/` and `graphene/setup/` instead; use whichever exists. Don't create files elsewhere in the project for testing. Runs write no Markdown reports: get results from the tools (`graphene_finish`, `graphene_run_suite`, `graphene_results`), not by reading files, and point people to the workbook.
 
 ## test
 
@@ -45,24 +45,24 @@ Testing is fastest when you work **before** the run (plan) and **after** it (ana
 
 1. Read `.graphene/map.md`: each screen, the way there from launch, and its elements with labels and ids. If it is missing, or the feature's screens are not in it, run `graphene_start {feature}` → `graphene_explore {focus: [feature words], minutes: 3}` → `graphene_finish {save_flow: false}` once to build it.
 2. Read the app's code for the feature: its screens, navigation, strings and accessibility ids, validation rules and the API calls it makes.
-3. Write the flows as YAML in `.graphene/flows/` (`<feature>-<case>.yaml`): the main path to the end, plus the edge cases that matter (empty or invalid input, back navigation, an API failure with a `network:` step). End each with the checks that prove it worked (`assert_visible`, `expect_api`). Use labels and ids exactly as the map or the code has them. Step syntax: `docs/flows.md`.
+3. Write the flows as YAML in `.graphene/flows/` (`<feature>-<case>.yaml`), each a test case with `feature` (its module), and `precondition`, `expected` and `priority` when you know them (they fill the Test Cases sheet of the results workbook; graphene gives ids itself): the main path to the end, plus the edge cases that matter (empty or invalid input, back navigation, an API failure with a `network:` step). End each with the checks that prove it worked (`assert_visible`, `expect_api`). Use labels and ids exactly as the map or the code has them. Step syntax: `docs/flows.md`.
 4. Steps several flows share (sign in, onboarding) go in a setup flow, `.graphene/setup/<name>.yaml`, ending with a check of the state it leaves (`assert_visible: "Home"`). Each flow names it with `setup: <name>`. graphene runs it once and restores the state before every other flow.
-5. Run all of them in one call: `graphene_run_flow {path: ".graphene/flows"}` in a session, or `graphene_run_suite` to use every booted device. A step whose element is not found does not stop the run: fix the flows it lists by editing that step (the elements on screen are in `analysis.md`), then run just those files again.
+5. Run all of them in one call: `graphene_run_flow {path: ".graphene/flows"}` in a session, or `graphene_run_suite` to use every booted device. A step whose element is not found does not stop the run: fix the flows it lists by editing that step (the elements on screen are in the analysis), then run just those files again.
 
 Drive the app yourself with `graphene_screen`/`graphene_act` only for a screen neither the map nor the code explains. graphene saves what you drove as a flow, so it is a one-time cost.
 
 ### analyse (after the run)
 
-Read the run's `analysis.md` (the path is in the result of `graphene_finish` or `graphene_run_suite`). It has everything in one file: findings grouped by root cause, new versus already in the last run, flows to repair with the elements that were on screen, screens to look over, and the command that re-runs what failed.
+`graphene_finish` and `graphene_run_suite` return the run's analysis; for an earlier run call `graphene_results {run_dir}`. It has everything in one read: findings grouped by root cause, new versus already in the last run, flows to repair with the elements that were on screen, screens to look over, and the command that re-runs what failed.
 
 1. Work through the root causes, worst first. For a `client` cause, find the code in this repo and say where it is (file and line), or fix it if the user asked (`/graphene fix`). A `backend` cause goes to the API team with its logs; never hide it in the app.
 2. Repair flows that were only out of date (an element renamed) by editing the step; a control that is really gone is a bug.
 3. If the run had screenshots of every step, look over the listed screens for visual problems the checks miss.
-4. Tell the user: pass or fail, each root cause with severity and `client`/`backend`, what is new since the last run, and the path to `analysis.md`. Offer `/graphene pdf "test report for <feature>"` and, for client issues, `/graphene fix`.
+4. Tell the user: pass or fail, each root cause with severity and `client`/`backend`, what is new since the last run, and that every run is in `.graphene/results.xlsx`. Offer `/graphene pdf "test report for <feature>"` and, for client issues, `/graphene fix`.
 
 ## fix
 
-1. Find the issue: the newest run in `.graphene/runs/` whose `findings.md` has the id (or the run the user names). Read the finding, and for a **client** issue its `fix-prompts/GF-xxx.md` (repro steps, stack trace, element, likely source files).
+1. `graphene_results {finding: "GF-xxx"}` (newest run, or `run_dir` for the one the user names): the issue, steps to reproduce, evidence, the API call and, for a **client** issue, its fix prompt (stack trace, element, likely source files).
 2. A **backend** issue is the server's to fix: never patch the app to hide it. Summarise it for the API team with the paths of its `api/GF-xxx/` logs, and stop there unless the app also mishandles the failure.
 3. Fix the code. Keep the change to what the issue needs.
 4. Rebuild the app and install it on the same device (the project's own build command, e.g. Gradle `installDebug`, or `xcodebuild` then `xcrun simctl install booted <app>`).
@@ -89,7 +89,7 @@ The PDF is built from the newest run that tested the feature; graphene finds it 
 
 - **Test report** ("test report for Checkout", "QA report"): `graphene_report {feature}`. The layout comes from `report.pdf` in `graphene.yaml`.
 - **Any other document** (release notes, QA sign-off, test summary, bug list for the API team, …):
-  1. Read the run's `findings.md`, and `run.json` for steps and status. For release notes, also read what changed in the app: `git log` since the last tag or release branch, plus the changelog if there is one.
+  1. `graphene_results {run_dir}` for the findings, and the run's `run.json` for steps and status. For release notes, also read what changed in the app: `git log` since the last tag or release branch, plus the changelog if there is one.
   2. Write the document in Markdown: `# <Title>`, then `## <Section>` blocks of short paragraphs and `-` bullets. Write it for its reader. Release notes, for example, are for users and product owners: what's new, improvements, fixes, known issues (open findings in plain words), and the tested platform and build. Leave out internal ids and file paths unless the reader is the dev or API team.
   3. `graphene_report {feature, doc: <markdown>}`. After the document, graphene adds the run's test status and known issues; pass `sections` to change that (e.g. `["cover", "custom"]` for the document alone, or add `"screenshots"`).
 - Give the user the PDF path.
@@ -102,13 +102,13 @@ Each tool call costs model time, which is slower than graphene itself.
 - Many flows: `graphene_run_suite` splits them between every booted device and runs them in parallel.
 - `graphene_act` already returns the new screen, so do not call `graphene_screen` after it.
 - Do not add `wait` steps or sleeps; graphene waits until the screen settles.
-- Analyse from `analysis.md` in one read, not finding by finding.
+- Analyse from the analysis in one read, not finding by finding.
 
 ## PINs, passwords and OTPs
 
 Never ask the user to paste a PIN, password or OTP into the chat, and never write one into a file (including MCP config `env` blocks). Use a variable name such as `APP_PIN` and pass the name: `graphene_act {action: "keypad", text: "${APP_PIN}"}` for an on-screen PIN pad, or `{action: "type", text: "${APP_PASSWORD}"}` for a field. graphene fills it in and masks it everywhere. If graphene says the variable is not set, ask the user to store it once in the macOS Keychain, which graphene reads on every use with no restart: `security add-generic-password -U -s graphene -a APP_PIN -w` (it prompts for the value without showing it). Then retry the same step. An `export` in a terminal does not reach a graphene that is already running. `keypad` also works on secure keypads whose keys are hidden from accessibility (it reads the screen). Only enter a PIN where the user asked for that step, and use test accounts and test environments.
 - When a test case for the feature exists in `.graphene/flows/`, run it instead of re-discovering the path. graphene saves every session you drive as `.graphene/flows/<feature>.yaml` when it finishes, so tell the user the next run is a single `graphene_run_flow` (or `graphene run <file>` with no AI).
-- If a step's element is gone and could not be healed, that flow stops and the others still run. Repair the flows afterwards from `analysis.md` (*Flows to repair* lists the elements that were on screen) by editing the step, then re-run just those files. For the last such step you can instead redo it on the device with `graphene_act` (graphene updates the flow file) and continue with `graphene_run_flow {path, from_step}`. If the control is really missing, report it as a bug.
+- If a step's element is gone and could not be healed, that flow stops and the others still run. Repair the flows afterwards from the analysis (*Flows to repair* lists the elements that were on screen) by editing the step, then re-run just those files. For the last such step you can instead redo it on the device with `graphene_act` (graphene updates the flow file) and continue with `graphene_run_flow {path, from_step}`. If the control is really missing, report it as a bug.
 
 ## Driving the app yourself
 
@@ -133,6 +133,7 @@ graphene devices
 graphene inspect                                                    # numbered elements on the current screen
 graphene run .graphene/flows --variants dark,large-text              # once per device setting
 graphene smoke -d "iPhone 17,emulator-5554"                         # several devices, one report
+graphene results                                                    # the newest run's analysis; `graphene results GF-003` for one issue and its fix prompt
 graphene verify GF-003                                              # after a fix: verified or still present
 graphene compare                                                    # what changed since the previous run
 graphene publish github slack --dry-run                             # issues and a summary for the team

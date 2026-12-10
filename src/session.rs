@@ -86,7 +86,7 @@ pub struct RunMeta {
     pub dir: String,
     #[serde(default)]
     pub metrics: Metrics,
-    /// The earlier run this one was compared with (see changes.md).
+    /// The earlier run this one was compared with (see changes.json).
     #[serde(default)]
     pub compared_with: Option<String>,
     /// Flow and scenario files run, by flow name: what `graphene verify` replays.
@@ -96,7 +96,7 @@ pub struct RunMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<String>,
     /// Flow steps whose element was gone and could not be healed. The run went on; each one is repaired after it
-    /// (see analysis.md).
+    /// (see the run analysis, `graphene results`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stuck: Vec<StuckStep>,
     /// Each flow file run, with its time: what the next split run orders its queue by, and how a retried flow's
@@ -106,12 +106,18 @@ pub struct RunMeta {
     /// Flows that failed once and passed when run again on another device (split runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flaky: Vec<Flaky>,
+    /// One device's part of a run on several devices: the combined run reports it (see matrix.rs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part: bool,
 }
 
 /// One run of one flow file.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FlowRun {
     pub name: String,
+    /// The flow's test-case fields (id, precondition, expected result, priority), for the results workbook.
+    #[serde(default, skip_serializing_if = "crate::flow::TestCase::is_empty")]
+    pub case: crate::flow::TestCase,
     /// The flow file, as an absolute path.
     pub file: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -345,6 +351,7 @@ impl Session {
             notes: net.notes.clone(),
             tool_version: env!("CARGO_PKG_VERSION").into(),
             dir: dir.display().to_string(),
+            part: std::env::var_os("GRAPHENE_DEVICE_LABEL").is_some() || std::env::var_os(crate::queue::ENV).is_some(),
             ..Default::default()
         };
         let checker = Checker::new(&cfg.checks);
@@ -1139,6 +1146,22 @@ impl Session {
             .collect()
     }
 
+    /// Evidence that a flow passed: a screenshot of the screen it ended on, on its last step (unless that step has
+    /// one, or `evidence.pass_screenshot` / `evidence.screenshots: off` say not to).
+    pub fn flow_evidence(&mut self) {
+        if !self.cfg.evidence.pass_screenshot || self.cfg.evidence.screenshots == crate::config::ScreenshotMode::Off {
+            return;
+        }
+        let Some(last) = self.steps.last() else { return };
+        if last.screenshot.is_some() || last.status != StepStatus::Passed {
+            return;
+        }
+        let i = last.index;
+        if let (Some(shot), Some(rec)) = (self.capture(&format!("{i:03}-passed"), None), self.steps.get_mut(i - 1)) {
+            rec.screenshot = Some(shot);
+        }
+    }
+
     fn step_screenshot(&mut self, step: Option<usize>) -> Option<String> {
         if let Some(i) = step {
             if let Some(s) = self.steps.get(i - 1).and_then(|s| s.screenshot.clone()) {
@@ -1224,12 +1247,15 @@ impl Session {
         if f.owner == Owner::Unknown {
             prompt.push_str("\nNote: ownership is unclear. First confirm the problem is in the client; if the server response is wrong, report it to the backend team instead.\n");
         }
-        let rel = format!("fix-prompts/{id}.md");
-        let _ = std::fs::create_dir_all(self.dir.join("fix-prompts"));
-        let _ = std::fs::write(self.dir.join(&rel), &prompt);
+        let file = self.cfg.report.markdown.then(|| {
+            let rel = format!("fix-prompts/{id}.md");
+            let _ = std::fs::create_dir_all(self.dir.join("fix-prompts"));
+            let _ = std::fs::write(self.dir.join(&rel), &prompt);
+            rel
+        });
         if let Some(f) = self.findings.get_mut(id) {
             f.fix_prompt = Some(prompt);
-            f.fix_prompt_file = Some(rel);
+            f.fix_prompt_file = file;
         }
     }
 
@@ -1632,14 +1658,14 @@ impl Session {
         out
     }
 
-    /// Compare with the previous run of the same test, mark findings it did not have, write changes.md.
+    /// Compare with the previous run of the same test, mark findings it did not have, write changes.json.
     fn compare_with_previous(&mut self) {
         let Ok(cur) = self.data() else { return };
         let Some((base_dir, base)) = compare::previous_run(&self.cfg.output_root(), &cur) else { return };
         let changes = compare::compare(&base, &base_dir, &cur, &compare::load_api(&base_dir), &compare::load_api(&self.dir));
         compare::mark_regressions(&mut self.findings.items, &self.steps, &changes);
         self.meta.compared_with = Some(base.meta.run_id.clone());
-        let _ = compare::write(&self.dir, &changes);
+        let _ = compare::write(&self.dir, &changes, self.cfg.report.markdown);
         self.meta.notes.push(changes.headline());
     }
 
@@ -1687,9 +1713,17 @@ impl Session {
         meta_json["feature"] = serde_json::Value::String(self.meta.feature.clone().unwrap_or_else(|| "-".into()));
         meta_json["device"] =
             serde_json::Value::String(format!("{} ({}, {})", self.meta.device, self.meta.os_version, self.meta.device_id));
-        findings::write_files(&self.dir, &meta_json, &self.findings)?;
+        if self.cfg.report.markdown {
+            findings::write_files(&self.dir, &meta_json, &self.findings)?;
+            let _ = crate::analysis::write(&self.dir, &data);
+        }
         let _ = std::fs::write(self.dir.join("junit.xml"), crate::publish::junit(&data));
-        let _ = crate::analysis::write(&self.dir, &data);
+        // A device's part of a combined run is added to the workbook with the combined run.
+        if !self.meta.part {
+            if let Err(e) = crate::workbook::update(&self.cfg) {
+                eprintln!("note: could not update the results workbook: {e:#}");
+            }
+        }
         Ok(data)
     }
 

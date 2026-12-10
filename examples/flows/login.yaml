@@ -1,6 +1,11 @@
 # A graphene flow (test case). Run: graphene run .graphene/examples/flows/login.yaml --pdf
 name: Login — happy path
-feature: Authentication
+feature: Authentication               # the Module column of the results workbook
+# Optional test-case fields for the workbook (graphene numbers test cases itself without an id):
+id: AUTH_001
+precondition: A registered test account exists
+expected: The home screen opens with the user's name
+priority: High
 env:
   EMAIL: qa@example.com
   PASSWORD: ${TEST_PASSWORD}     # read from the environment

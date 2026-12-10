@@ -138,11 +138,13 @@ pub struct EvidenceConfig {
     pub screenshots: ScreenshotMode,
     /// Draw a box around the element that was acted on.
     pub annotate: bool,
+    /// A screenshot of the screen each passing flow ends on: the evidence of a passed test case.
+    pub pass_screenshot: bool,
 }
 
 impl Default for EvidenceConfig {
     fn default() -> Self {
-        Self { screenshots: ScreenshotMode::OnIssue, annotate: true }
+        Self { screenshots: ScreenshotMode::OnIssue, annotate: true, pass_screenshot: true }
     }
 }
 
@@ -418,10 +420,21 @@ impl Default for AiConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ReportConfig {
     pub pdf: PdfConfig,
+    /// The workbook with every run's results (Runs, Issues, Steps, Changes), rebuilt after each run. Empty: none.
+    pub workbook: String,
+    /// Also write the Markdown files of earlier versions into each run folder: findings.md, analysis.md,
+    /// changes.md, devices.md and fix-prompts/.
+    pub markdown: bool,
+}
+
+impl Default for ReportConfig {
+    fn default() -> Self {
+        Self { pdf: PdfConfig::default(), workbook: ".graphene/results.xlsx".into(), markdown: false }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -536,7 +549,9 @@ impl Config {
     /// about to write into it. Call before writing runs or flows.
     pub fn ensure_workspace(&self) {
         let ws = self.root.join(WORKSPACE);
-        let used = [&self.output_dir, &self.flows.dir, &self.flows.setup_dir].iter().any(|d| self.resolve(d).starts_with(&ws));
+        let used = [&self.output_dir, &self.flows.dir, &self.flows.setup_dir, &self.report.workbook]
+            .iter()
+            .any(|d| !d.trim().is_empty() && self.resolve(d).starts_with(&ws));
         if used {
             ensure_workspace_dir(&ws);
         }

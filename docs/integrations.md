@@ -65,9 +65,10 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 | `graphene_network` | Recent (failed) API calls |
 | `graphene_test_scenario` | Plain-English scenario. Clear steps run directly; from the first unclear one, the rest comes back as a plan for the model to drive, with the current screen |
 | `graphene_run_flow` | YAML flows (path, folder or inline). Steps that cannot find their element are listed for repair and the run goes on |
-| `graphene_run_suite` | A folder of flows split between every booted device and run in parallel, with no session and no AI. Returns the status and `analysis.md` |
+| `graphene_run_suite` | A folder of flows split between every booted device and run in parallel, with no session and no AI. Returns the status and the run's analysis |
 | `graphene_explore` | Autonomous exploration; updates the screen map `.graphene/map.md` |
-| `graphene_finish` | Write findings, fix prompts and `analysis.md`, optional PDF. Says what changed since the previous run of the same test |
+| `graphene_finish` | Record findings and fix prompts, add the run to `.graphene/results.xlsx`, and return the analysis (root causes, new vs known, flows to repair), optional PDF. Says what changed since the previous run of the same test |
+| `graphene_results` | A finished run's analysis, or one finding in full: details, steps to reproduce, evidence, API call, fix prompt |
 | `graphene_report` | PDF for an existing run |
 | `graphene_verify` | After a fix: replay the flow that found an issue and mark it verified or still present |
 | `graphene_publish` | Send a run's findings to GitHub or Jira issues, or its summary to Slack |
@@ -87,13 +88,13 @@ Prompts: `test_feature` (argument `scenario`, optional `pdf`) and `explore_app` 
 
 `/graphene fix GF-003` takes an issue from finding to verified:
 
-1. The agent reads the finding and its fix prompt (`fix-prompts/GF-003.md`: repro steps, stack trace, element, likely source files) and fixes the code.
+1. The agent reads the finding and its fix prompt with `graphene_results {finding: "GF-003"}` (CLI: `graphene results GF-003`): repro steps, stack trace, element, likely source files. Then it fixes the code.
 2. It rebuilds and reinstalls the app.
 3. It calls `graphene_verify {finding: "GF-003"}` (CLI: `graphene verify GF-003`). graphene replays the flow that found the issue on the same device, with the same device setting if it came from a `--variants` pass, and compares:
    - **verified**: the steps ran past where the issue was and it did not come back;
    - **still present**: the same issue showed up again (the new run's id is given);
    - **not reached**: the replay stopped earlier, so the issue could not be checked.
-4. The result is written onto the original finding, so `findings.md` shows "✅ fixed (verified)" or "❌ still present after the fix".
+4. The result is written onto the original finding, so its status in the workbook's Defects sheet becomes "Fixed (verified)" or "Still there after the fix".
 
 Issues found by exploration or by a session that was not saved as a flow have nothing to replay: re-test those by hand, then use `graphene compare`.
 
@@ -133,13 +134,13 @@ graphene run .graphene/flows -d "iPhone 17,iPad Air,emulator-5554" --pdf
 graphene smoke -d all
 ```
 
-Each device runs in its own process at the same time, with its output prefixed by the device name. The combined run folder has `devices.md` (each device's status, then issues found on every device and issues found only on some), a combined `findings.md` and `junit.xml`, each device's own run folder, and with `--pdf` one combined report. When several iOS simulators run at once, only the first captures API calls, because they share the Mac's proxy.
+Each device runs in its own process at the same time, with its output prefixed by the device name. The combined run is one row in the workbook, with every device's issues (each title names its device) and steps, plus a combined `junit.xml` and, with `--pdf`, one combined report. Each device's own run folder stays next to it. When several iOS simulators run at once, only the first captures API calls, because they share the Mac's proxy.
 
 ## What changed since the last run
 
-Each run is compared with the previous run of the same test (same name, app and platform, the same device when there is one). `changes.md` and the end of the summary list:
+Each run is compared with the previous run of the same test (same name, app and platform, the same device when there is one). The workbook's Changes sheet, the run's analysis and the end of the summary list:
 
-- new issues (marked 🆕 regression in `findings.md`) and issues that are gone;
+- new issues (status "New since the last run" in the Defects sheet, 🆕 in the summary) and issues that are gone;
 - steps that passed before and fail now, and the other way round;
 - screens that look different (controls added or removed at a step);
 - a slower launch, slower steps and slower API calls, and memory growth;

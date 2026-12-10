@@ -85,6 +85,9 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
         }
     }
     s.replaying = None;
+    if failed.is_none() && ran > 0 {
+        s.flow_evidence();
+    }
     FlowResult { name: f.name.clone(), passed: failed.is_none(), steps: ran, failed_step: failed, mode: "flow".into() }
 }
 
@@ -258,9 +261,10 @@ pub fn run_file(s: &mut Session, path: &Path, force_ai: bool) -> Result<FlowResu
 /// `flow_runs`.
 pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<FlowResult> {
     let (t0, first_step) = (std::time::Instant::now(), s.steps.len() + 1);
-    let r = run_file_inner(s, path, force_ai, start)?;
+    let (r, case) = run_file_inner(s, path, force_ai, start)?;
     if start == 0 {
         s.meta.flow_runs.push(FlowRun {
+            case,
             name: r.name.clone(),
             file: std::fs::canonicalize(path).unwrap_or(path.to_path_buf()).display().to_string(),
             variant: s.variant.clone().unwrap_or_default(),
@@ -274,22 +278,26 @@ pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize)
     Ok(r)
 }
 
-fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<FlowResult> {
+fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<(FlowResult, flow::TestCase)> {
     let text = std::fs::read_to_string(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let source = std::fs::canonicalize(path).unwrap_or(path.to_path_buf()).display().to_string();
     if matches!(ext, "md" | "txt") {
-        let (name, feature, body) = scenario::meta(&text);
+        let (name, feature, case, body) = scenario::meta(&text);
         let name = name.unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
         s.meta.sources.insert(name.clone(), source);
-        return run_scenario(s, &name, feature.or_else(|| s.feature.clone()), &body, force_ai);
+        return Ok((run_scenario(s, &name, feature.or_else(|| s.feature.clone()), &body, force_ai)?, case));
     }
     let mut f = flow::parse_flow(&text, Some(path))?;
     s.meta.sources.insert(f.name.clone(), source);
     if f.feature.is_none() {
         f.feature = s.feature.clone();
     }
-    Ok(run_flow_from(s, &f, start))
+    let mut case = f.case.clone();
+    if case.precondition.is_none() {
+        case.precondition = f.setup.as_ref().map(|x| format!("Starts from the setup \"{x}\""));
+    }
+    Ok((run_flow_from(s, &f, start), case))
 }
 
 /// Quick health check: launch, settle, screenshot, checks, crash/API triage.

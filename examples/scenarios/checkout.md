@@ -1,5 +1,8 @@
 # Checkout with a saved card
 Feature: Checkout
+Precondition: Signed in with a saved test card
+Expected: The order is placed and its confirmation is shown
+Priority: High
 
 1. Open the app
 2. Tap "Shop"

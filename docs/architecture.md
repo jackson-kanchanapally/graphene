@@ -11,23 +11,25 @@
        ┌───────────┬──────────┴──────┬──────────────┬──────────────┐
    device/*     checks.rs       network/*       evidence.rs     findings.rs
   (Device trait) (UI heuristics) (proxy, logcat,  (screenshots,   (triage, fix prompts,
-                                   triage)         annotation)     findings.md/json)
+                                   triage)         annotation)     run.json)
                                                                         │
-                                                                   report/ (PDF)
+                                                 workbook.rs (results.xlsx) · report/ (PDF)
 ```
 
 Around a run:
 
 | Module | Role |
 |---|---|
-| `compare.rs` | Compares a run with the previous run of the same test (findings by fingerprint, UI and accessibility ones by title alone; steps, screens, timings, API shapes) → `changes.md/json` |
+| `compare.rs` | Compares a run with the previous run of the same test (findings by fingerprint, UI and accessibility ones by title alone; steps, screens, timings, API shapes) → `changes.json` |
 | `security.rs` | Scans app logs and API traffic for secrets, card numbers, plain HTTP and secrets in URLs |
 | `matrix.rs` | Runs one command on several devices as child processes and combines their runs; with `run --split`, combines them into one result (flaky flows, one compare for the whole suite) |
 | `mcp.rs` | The MCP server: sessions with ids, and tool calls on their own threads so agents on different devices run in parallel |
 | `claim.rs` | Device claims shared by every graphene process (`~/.graphene/claims/`), so runs from different harnesses never drive the same device |
 | `queue.rs` | The work queue of `run --split`: flows ordered longest first by earlier run times, taken by whichever device is free; a failed flow is queued once more for another device |
-| `analysis.rs` | `analysis.md`: findings grouped by root cause, new vs known, flows to repair, what to re-run (read by the AI after the run) |
-| `map.rs` | The screen map (`graphene/map.json` and `map.md`) built by exploration: screens, elements, routes from launch |
+| `analysis.rs` | The run's analysis for the AI: findings grouped by root cause, new vs known, flows to repair, what to re-run (returned by `graphene_finish`, `graphene_run_suite` and `graphene results`) |
+| `workbook.rs` | The results workbook (`.graphene/results.xlsx`: Test Cases, Defects, Runs, Run History, Changes), rebuilt from every run's `run.json` after each run; test-case ids it gives are kept in `.graphene/test-cases.json` |
+| `xlsx.rs` | A small in-house `.xlsx` writer (zip of XML parts; text, numbers, links, a few styles) |
+| `map.rs` | The screen map (`.graphene/map.json` and `map.md`) built by exploration: screens, elements, routes from launch |
 | `publish.rs` | JUnit XML, GitHub (via `gh`) and Jira issues, Slack summaries |
 | `verify.rs` | Replays the flow behind a finding and records whether it is fixed |
 | `network/macproxy.rs` | Saves, sets and restores the Mac's proxy for iOS simulator capture, with a watchdog for crashes |
@@ -44,7 +46,7 @@ For every action:
 7. On failure, record a functional finding, attributed to the backend when an API failure explains it.
 8. Record the screen's controls and the step's time (slow screens), and check sensitive screens (secure window flag).
 
-`Session::finish` then samples memory, saves `api.json`, puts back every device setting the run changed, scans the app's logs and traffic (security), compares with the previous run, and writes `findings.md`, `changes.md` and `junit.xml`.
+`Session::finish` then samples memory, saves `api.json`, puts back every device setting the run changed, scans the app's logs and traffic (security), compares with the previous run, writes `run.json`, `changes.json` and `junit.xml`, and rebuilds the results workbook. With `report.markdown: true` it also writes the Markdown files of earlier versions.
 
 Every mode (flows, scenarios, AI agent, explorer, MCP) shares this path, so behaviour and evidence are identical whichever way a test is driven.
 
@@ -61,4 +63,4 @@ Element coordinates must use the same units as `tap()`. Return `screenshot_scale
 
 - A single static binary with no runtime, and no test app to install on the device. On Android, graphene pushes a 4 KB helper to `/data/local/tmp` and runs it only during a session, for fast screen reads (`src/device/android-helper/`); everything else is plain `adb`. On iOS it uses `simctl` and idb.
 - No telemetry, and no network calls except the ones the user configured.
-- TLS uses `ring`, so no C toolchain is needed for most builds. The PDF writer is in-house (standard fonts, JPEG images).
+- TLS uses `ring`, so no C toolchain is needed for most builds. The PDF and xlsx writers are in-house (standard fonts and JPEG images; inline strings and deflate from `miniz_oxide`).

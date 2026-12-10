@@ -173,6 +173,30 @@ impl Action {
     }
 }
 
+/// How a flow reads as a test case in the results workbook. Every field is optional; graphene fills in the rest
+/// (an id, the steps, the expected results from the flow's checks).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TestCase {
+    /// e.g. `CB_001`. Without one, graphene numbers test cases per module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What the test case checks, in a sentence (the flow's `description`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precondition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+impl TestCase {
+    pub fn is_empty(&self) -> bool {
+        *self == TestCase::default()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)] // description/tags/source are parsed for tooling and future filters
 pub struct Flow {
@@ -186,6 +210,20 @@ pub struct Flow {
     /// A setup flow to start from (`setup: logged-in`): run once per test run, its app state saved and put back
     /// before each flow that names it, instead of repeating the same login or onboarding steps in every flow.
     pub setup: Option<String>,
+    /// Test-case fields for the results workbook: `id`, `precondition`, `expected`, `priority`.
+    pub case: TestCase,
+}
+
+/// A text field that may also be written as a list (one item per line).
+fn get_text(v: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| match get(v, k)? {
+        Value::Sequence(items) => {
+            let lines: Vec<String> = items.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect();
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        }
+        Value::Number(n) => Some(n.to_string()),
+        x => x.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    })
 }
 
 pub fn parse_ms(v: &Value) -> Option<u64> {
@@ -439,8 +477,15 @@ pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
     let fallback_name = source.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "inline flow".into());
     Ok(Flow {
         name: get_str(&meta, "name").unwrap_or(fallback_name),
-        feature: get_str(&meta, "feature"),
+        feature: get_str(&meta, "feature").or_else(|| get_str(&meta, "module")),
         description: get_str(&meta, "description"),
+        case: TestCase {
+            id: get_text(&meta, &["id", "test_case_id", "test_case"]),
+            scenario: get_text(&meta, &["scenario", "description"]),
+            precondition: get_text(&meta, &["precondition", "pre_condition", "preconditions"]),
+            expected: get_text(&meta, &["expected", "expected_result", "expected_results"]),
+            priority: get_text(&meta, &["priority"]),
+        },
         tags: get(&meta, "tags")
             .and_then(Value::as_sequence)
             .map(|s| s.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
@@ -480,6 +525,19 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_case_fields() {
+        let f = parse_flow(
+            "name: Pay\nmodule: Payments\nid: PAY_001\nprecondition: Signed in\nexpected: [Paid is shown, Balance goes down]\npriority: High\nsteps: [launch]\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(f.feature.as_deref(), Some("Payments"));
+        assert_eq!(f.case.id.as_deref(), Some("PAY_001"));
+        assert_eq!(f.case.expected.as_deref(), Some("Paid is shown\nBalance goes down"));
+        assert_eq!(f.case.priority.as_deref(), Some("High"));
+    }
 
     #[test]
     fn secrets_are_masked() {

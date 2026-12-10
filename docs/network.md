@@ -81,7 +81,7 @@ API findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh`, `exchang
 
 ## API changes between runs
 
-Each run saves `api.json`: every call's method, endpoint (ids such as `/orders/1234` become `/orders/{id}`), status, time and the shape of its JSON response (field names and types, not values). The next run of the same test is compared with it, and `changes.md` lists calls that are new, gone, slower, or whose status or response shape changed ("`GET /v1/profile`: field `address.city` removed"). A changed shape is often why a screen breaks after a backend deploy.
+Each run saves `api.json`: every call's method, endpoint (ids such as `/orders/1234` become `/orders/{id}`), status, time and the shape of its JSON response (field names and types, not values). The next run of the same test is compared with it, and the Changes sheet of the workbook lists calls that are new, gone, slower, or whose status or response shape changed ("`GET /v1/profile`: field `address.city` removed"). A changed shape is often why a screen breaks after a backend deploy.
 
 ## Security checks
 

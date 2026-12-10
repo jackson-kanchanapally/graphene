@@ -24,6 +24,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `timeouts.launch_ms` | 15000 | Wait for the first screen after launch |
 | `evidence.screenshots` | `on_issue` | `on_issue`: failed steps and steps with findings. `every_step`: a screenshot of every step (slower). `off`: none except `screenshot` steps and findings. `--screenshots every-step` on the command line, or `screenshots` in `graphene_start`, overrides it for one run |
 | `evidence.annotate` | true | Box the element acted on |
+| `evidence.pass_screenshot` | true | A screenshot of the screen each passing flow ends on, as the evidence of a passed test case |
 | `network.capture` | `auto` | `auto` / `proxy` / `logcat` / `off` |
 | `network.proxy_port` | 8899 | The first port tried: when another run has it, the next free one is used |
 | `network.mitm` | true | Decrypt HTTPS in proxy mode |
@@ -80,6 +81,13 @@ Used by `graphene publish` and `--publish` (see [integrations](integrations.md#t
 | `slack_webhook_var` | `SLACK_WEBHOOK_URL` | Variable holding the Slack incoming-webhook URL |
 
 Tokens and webhook URLs are never read from `graphene.yaml`: they come from the environment or, on macOS, the Keychain item with service `graphene` and the variable's name as account (`security add-generic-password -U -s graphene -a JIRA_TOKEN -w`).
+
+## `report`
+
+| Key | Default | Description |
+|---|---|---|
+| `workbook` | `.graphene/results.xlsx` | One Excel workbook with every run (sheets Test Cases, Defects, Runs, Run History, Changes), rebuilt after each run. Empty for none. `graphene results --workbook` rebuilds it by hand |
+| `markdown` | false | Also write the Markdown files of earlier versions into each run folder (`findings.md`, `findings.json`, `analysis.md`, `changes.md`, `devices.md`, `fix-prompts/`) |
 
 ## `report.pdf`
 
