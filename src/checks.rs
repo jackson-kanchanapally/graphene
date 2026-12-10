@@ -32,8 +32,12 @@ impl Checker {
             return vec![];
         }
         let mut out = vec![];
-        let vis: Vec<&Element> =
-            els.iter().filter(|e| e.bounds.w() > 0 && e.bounds.h() > 0 && e.bounds.y1 < screen.1 && e.bounds.y2 > 0).collect();
+        // The system keyboard is not the app's UI: its keys are not checked.
+        let vis: Vec<&Element> = els
+            .iter()
+            .filter(|e| e.class != "Key")
+            .filter(|e| e.bounds.w() > 0 && e.bounds.h() > 0 && e.bounds.y1 < screen.1 && e.bounds.y2 > 0)
+            .collect();
 
         // System crash / ANR dialogs.
         for e in &vis {
@@ -250,6 +254,15 @@ mod tests {
         assert!(titles.iter().any(|t| t.starts_with("Small touch target")), "{titles:?}");
         assert!(titles.iter().any(|t| t.starts_with("Unlabelled")), "{titles:?}");
         assert!(titles.iter().any(|t| t.starts_with("Content cut off")), "{titles:?}");
+    }
+
+    #[test]
+    fn system_keyboard_is_not_checked() {
+        let c = Checker::new(&ChecksConfig::default());
+        let key = Element { class: "Key".into(), ..el("q", Rect { x1: 0, y1: 600, x2: 30, y2: 640 }, true) };
+        let title = el("Enter amount", Rect { x1: 20, y1: 100, x2: 370, y2: 160 }, false);
+        let found = c.analyze(&[title, key], (390, 844), 1.0, Platform::Ios, "com.x");
+        assert!(found.is_empty(), "{:?}", found.iter().map(|i| &i.title).collect::<Vec<_>>());
     }
 
     #[test]

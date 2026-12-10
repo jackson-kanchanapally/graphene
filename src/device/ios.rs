@@ -325,6 +325,8 @@ pub fn parse_describe_all(json: &str) -> Result<Vec<Element>> {
             f["height"].as_f64().unwrap_or(0.0),
         );
         let ty = n["type"].as_str().unwrap_or("Other").to_string();
+        // A key of the system keyboard reports as a Button: name it Key, as XCUITest does.
+        let key = n["traits"].as_array().is_some_and(|t| t.iter().any(|x| x == "KeyboardKey"));
         let s = |k: &str| n[k].as_str().unwrap_or("").to_string();
         let label = s("AXLabel");
         let value = s("AXValue");
@@ -341,12 +343,12 @@ pub fn parse_describe_all(json: &str) -> Result<Vec<Element>> {
             text,
             id: s("AXUniqueId"),
             desc,
-            clickable: CLICKABLE_TYPES.contains(&ty.as_str()),
+            clickable: key || CLICKABLE_TYPES.contains(&ty.as_str()),
             editable,
             password: ty == "SecureTextField",
             enabled: n["enabled"].as_bool().unwrap_or(true),
             scrollable: matches!(ty.as_str(), "ScrollView" | "Table" | "CollectionView"),
-            class: ty,
+            class: if key { "Key".into() } else { ty },
             bounds: Rect { x1: x as i32, y1: y as i32, x2: (x + w) as i32, y2: (y + h) as i32 },
             focused: false,
             in_scroll: false,
@@ -702,5 +704,14 @@ mod tests {
         assert!(els[2].editable);
         assert_eq!(els[2].text, "a@b.c");
         assert_eq!(els[2].desc, "Email");
+    }
+
+    #[test]
+    fn keyboard_keys_are_keys() {
+        let json = r#"[{"frame":{"y":560,"x":5,"width":128,"height":54},"AXLabel":"1","type":"Button","traits":["PlaysSound","KeyboardKey"],"enabled":true},
+        {"frame":{"y":300,"x":20,"width":350,"height":44},"AXLabel":"Done","type":"Button","traits":["Button"],"enabled":true}]"#;
+        let els = parse_describe_all(json).unwrap();
+        assert_eq!((els[0].class.as_str(), els[0].text.as_str(), els[0].clickable), ("Key", "1", true));
+        assert_eq!(els[1].class, "Button");
     }
 }

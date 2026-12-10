@@ -181,9 +181,27 @@ pub struct Verification {
 }
 
 /// Identifies "the same issue" across runs: category, flow and title, with numbers (sizes, timings, counts)
-/// left out.
+/// and ids (`POST /orders/Qx7rT2kLm9pZa4WbN8c…`) left out.
 pub fn fingerprint(f: &Finding) -> String {
-    let title: String = f.title.to_lowercase().chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+    let mut title = String::new();
+    let mut word = String::new();
+    let put = |word: &mut String, title: &mut String| {
+        // Plain numbers are masked below, as before, so the ids of published issues stay the same.
+        let digits = word.chars().filter(char::is_ascii_digit).count();
+        let id = digits < word.len() && (crate::compare::id_like(word) || (word.len() >= 20 && digits > 0));
+        title.push_str(if id { "{id}" } else { word });
+        word.clear();
+    };
+    for c in f.title.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            word.push(c);
+        } else {
+            put(&mut word, &mut title);
+            title.push(c);
+        }
+    }
+    put(&mut word, &mut title);
+    let title: String = title.to_lowercase().chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
     let mut t = String::new();
     for c in title.chars() {
         if !(c == '#' && t.ends_with('#')) {
@@ -593,6 +611,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_same_issue_matches_whatever_ids_and_numbers_it_carries() {
+        let api = |id: &str| {
+            Finding::new(
+                format!("API reported a failure (200): POST /v1/pay/{id}: \"Limit\""),
+                Severity::Medium,
+                Category::Api,
+                Owner::Backend,
+                "x",
+            )
+        };
+        assert_eq!(fingerprint(&api("Qx7rT2kLm9pZa4WbN8cVd3Ye")), fingerprint(&api("Hf2nKw8sJq5RtYzXmPbLuEcA")));
+        assert_ne!(fingerprint(&api("Qx7rT2kLm9pZa4WbN8cVd3Ye")), fingerprint(&api("refund")));
+        // Titles with plain numbers keep the fingerprint they had, so published issue ids do not change.
+        let small = Finding::new("Small touch target: \"Help\" (30x20pt)", Severity::Low, Category::Accessibility, Owner::Client, "x");
+        assert_eq!(fingerprint(&small), "accessibility||small touch target: \"help\" (#x#pt)");
+    }
 
     #[test]
     fn dedup_and_ids() {

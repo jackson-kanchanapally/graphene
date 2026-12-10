@@ -27,7 +27,7 @@ Around a run:
 | `claim.rs` | Device claims shared by every graphene process (`~/.graphene/claims/`), so runs from different harnesses never drive the same device |
 | `queue.rs` | The work queue of `run --split`: flows ordered longest first by earlier run times, taken by whichever device is free; a failed flow is queued once more for another device |
 | `analysis.rs` | The run's analysis for the AI: findings grouped by root cause, new vs known, flows to repair, what to re-run (returned by `graphene_finish`, `graphene_run_suite` and `graphene results`) |
-| `workbook.rs` | The results workbook (`.graphene/results.xlsx`: Test Cases, Defects, Runs, Run History, Changes), rebuilt from every run's `run.json` after each run; test-case ids it gives are kept in `.graphene/test-cases.json` |
+| `workbook.rs` | The results workbook (`graphene-results.xlsx`: Test Cases, Defects, Runs, Run History, Changes), rebuilt from every run's `run.json` after each run; test-case ids it gives are kept in `.graphene/test-cases.json` |
 | `xlsx.rs` | A small in-house `.xlsx` writer (zip of XML parts; text, numbers, links, a few styles) |
 | `map.rs` | The screen map (`.graphene/map.json` and `map.md`) built by exploration: screens, elements, routes from launch |
 | `publish.rs` | JUnit XML, GitHub (via `gh`) and Jira issues, Slack summaries |

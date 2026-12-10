@@ -228,7 +228,7 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
     }
 
     let created: Vec<&str> = HARNESS_FILES.iter().copied().filter(|f| !existed.contains(f) && root.join(f).exists()).collect();
-    match hide_from_git(root, &created) {
+    match crate::util::git_exclude(root, &created, "graphene init") {
         Ok(Some(exclude)) => log.push(format!("  hidden    {} new harness file(s) from git, in {}", created.len(), exclude.display())),
         Ok(None) => {}
         Err(e) => log.push(format!("  note      could not hide the new harness files from git: {e:#}")),
@@ -250,42 +250,6 @@ const HARNESS_FILES: &[&str] = &[
     ".codex/config.toml",
     "AGENTS.md",
 ];
-
-/// List `files` (new, relative to `root`) in the repository's `.git/info/exclude`: git ignores them in this
-/// clone only, and nothing in the project's own `.gitignore` changes. Files that existed before are the
-/// project's own and are left alone. Returns the exclude file, or None outside a git repository.
-fn hide_from_git(root: &Path, files: &[&str]) -> Result<Option<PathBuf>> {
-    if files.is_empty() {
-        return Ok(None);
-    }
-    let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git").arg("-C").arg(root).args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
-    };
-    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else { return Ok(None) };
-    let Some(exclude) = git(&["rev-parse", "--git-path", "info/exclude"]) else { return Ok(None) };
-    let exclude = if Path::new(&exclude).is_absolute() { PathBuf::from(exclude) } else { root.join(exclude) };
-    let top = PathBuf::from(top);
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let rel = root.strip_prefix(top.canonicalize().unwrap_or(top.clone())).map(Path::to_path_buf).unwrap_or_default();
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    let mut add = String::new();
-    for f in files {
-        let line = format!("/{}", rel.join(f).to_string_lossy().replace('\\', "/"));
-        if !existing.lines().any(|l| l.trim() == line) {
-            add.push_str(&line);
-            add.push('\n');
-        }
-    }
-    if !add.is_empty() {
-        if let Some(p) = exclude.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
-        std::fs::write(&exclude, format!("{existing}{sep}# Added by `graphene init` (local to this clone)\n{add}"))?;
-    }
-    Ok(Some(exclude))
-}
 
 #[cfg(test)]
 mod tests {

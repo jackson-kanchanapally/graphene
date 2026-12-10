@@ -15,8 +15,15 @@ pub const WORKSPACE: &str = ".graphene";
 const DEFAULT_OUTPUT: &str = ".graphene/runs";
 const DEFAULT_FLOWS: &str = ".graphene/flows";
 const DEFAULT_SETUP: &str = ".graphene/setup";
+pub const DEFAULT_WORKBOOK: &str = "graphene-results.xlsx";
+/// Where the workbook was before it moved into view.
+pub const OLD_WORKBOOK: &str = ".graphene/results.xlsx";
 const WORKSPACE_GITIGNORE: &str = "# Written by graphene: test runs, recorded flows and screen maps.\n\
 # Everything here is ignored by git. To share recorded flows with your team: git add -f .graphene/flows\n\
+*\n";
+/// The same for the visible folders of projects set up before `.graphene/` (`test-findings/`, `graphene/`).
+const LEGACY_GITIGNORE: &str = "# Written by graphene: everything in this folder is ignored by git.\n\
+# Delete this file to commit the folder, or share one file with: git add -f <file>\n\
 *\n";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -48,6 +55,9 @@ pub struct Config {
     /// Where this config was loaded from (not serialized).
     #[serde(skip)]
     pub root: PathBuf,
+    /// The folders of a project from before `.graphene/` that graphene still writes into (not serialized).
+    #[serde(skip)]
+    pub legacy_dirs: Vec<String>,
 }
 
 impl Default for Config {
@@ -69,6 +79,7 @@ impl Default for Config {
             integrations: IntegrationsConfig::default(),
             ai: AiConfig::default(),
             root: PathBuf::from("."),
+            legacy_dirs: vec![],
         }
     }
 }
@@ -424,7 +435,8 @@ impl Default for AiConfig {
 #[serde(default)]
 pub struct ReportConfig {
     pub pdf: PdfConfig,
-    /// The workbook with every run's results (Runs, Issues, Steps, Changes), rebuilt after each run. Empty: none.
+    /// The workbook with every run's results (Test Cases, Defects, Runs, Run History, Changes), rebuilt after each
+    /// run. In the project folder where people find it, and kept out of git. Empty: none.
     pub workbook: String,
     /// Also write the Markdown files of earlier versions into each run folder: findings.md, analysis.md,
     /// changes.md, devices.md and fix-prompts/.
@@ -433,7 +445,7 @@ pub struct ReportConfig {
 
 impl Default for ReportConfig {
     fn default() -> Self {
-        Self { pdf: PdfConfig::default(), workbook: ".graphene/results.xlsx".into(), markdown: false }
+        Self { pdf: PdfConfig::default(), workbook: DEFAULT_WORKBOOK.into(), markdown: false }
     }
 }
 
@@ -521,12 +533,14 @@ impl Config {
         } else {
             serde_yaml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?
         };
-        let mut parent = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        // Resolved first, so that `--config ../graphene.yaml` from inside `.graphene/` is seen for what it is.
+        let mut parent = parent.canonicalize().unwrap_or(parent);
         // `.graphene/graphene.yaml` belongs to the project folder around it.
         if parent.file_name().is_some_and(|n| n == WORKSPACE) {
-            parent = parent.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+            parent = parent.parent().map(Path::to_path_buf).unwrap_or(parent);
         }
-        cfg.root = parent.canonicalize().unwrap_or(parent);
+        cfg.root = parent;
         cfg.keep_legacy_layout();
         Ok(cfg)
     }
@@ -534,19 +548,26 @@ impl Config {
     /// Projects set up before the `.graphene/` folder keep their visible folders (`test-findings/`,
     /// `graphene/flows/`, `graphene/setup/`) while those exist and the config does not name others.
     fn keep_legacy_layout(&mut self) {
-        let legacy = |cur: &mut String, default: &str, old: &str, root: &Path| {
+        let root = self.root.clone();
+        let mut kept = vec![];
+        // `folder` is what gets hidden from git: all of `graphene/`, which also holds the screen map.
+        let mut legacy = |cur: &mut String, default: &str, old: &str, folder: &str| {
             if cur == default && root.join(old).is_dir() && !root.join(default).exists() {
                 *cur = old.into();
+                if !kept.iter().any(|k| k == folder) {
+                    kept.push(folder.to_string());
+                }
             }
         };
-        let root = self.root.clone();
-        legacy(&mut self.output_dir, DEFAULT_OUTPUT, "test-findings", &root);
-        legacy(&mut self.flows.dir, DEFAULT_FLOWS, "graphene/flows", &root);
-        legacy(&mut self.flows.setup_dir, DEFAULT_SETUP, "graphene/setup", &root);
+        legacy(&mut self.output_dir, DEFAULT_OUTPUT, "test-findings", "test-findings");
+        legacy(&mut self.flows.dir, DEFAULT_FLOWS, "graphene/flows", "graphene");
+        legacy(&mut self.flows.setup_dir, DEFAULT_SETUP, "graphene/setup", "graphene");
+        self.legacy_dirs = kept;
     }
 
     /// Create the project's `.graphene/` folder with the `.gitignore` that hides it from git, when graphene is
-    /// about to write into it. Call before writing runs or flows.
+    /// about to write into it. Call before writing runs or flows. The older visible folders a project still uses
+    /// are hidden the same way, unless git already tracks files in them (the team commits that folder).
     pub fn ensure_workspace(&self) {
         let ws = self.root.join(WORKSPACE);
         let used = [&self.output_dir, &self.flows.dir, &self.flows.setup_dir, &self.report.workbook]
@@ -554,6 +575,9 @@ impl Config {
             .any(|d| !d.trim().is_empty() && self.resolve(d).starts_with(&ws));
         if used {
             ensure_workspace_dir(&ws);
+        }
+        for d in &self.legacy_dirs {
+            hide_from_git(&self.resolve(d));
         }
     }
 
@@ -585,6 +609,29 @@ pub fn ensure_workspace_dir(dir: &Path) {
     if !gi.exists() {
         let _ = std::fs::write(gi, WORKSPACE_GITIGNORE);
     }
+}
+
+/// Give `dir` a `.gitignore` that ignores everything in it, itself included, unless it has one or git tracks
+/// files in it.
+fn hide_from_git(dir: &Path) {
+    let gi = dir.join(".gitignore");
+    if gi.exists() || !dir.is_dir() || tracks_files(dir) {
+        return;
+    }
+    if std::fs::write(&gi, LEGACY_GITIGNORE).is_ok() {
+        eprintln!("graphene: {} is now ignored by git ({} added; delete it to commit the folder)", dir.display(), gi.display());
+    }
+}
+
+/// Whether git tracks any file in `dir`. False outside a git repository or without git.
+fn tracks_files(dir: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--", "."])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
 fn find_config() -> Option<PathBuf> {
@@ -624,6 +671,25 @@ mod tests {
     }
 
     #[test]
+    fn an_old_folder_the_team_commits_is_left_visible() {
+        let root = std::env::temp_dir().join(format!("graphene-committed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("graphene/flows")).unwrap();
+        std::fs::write(root.join("graphene/flows/login.yaml"), "- launch\n").unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&root).args(args).output();
+        if !git(&["init", "-q"]).is_ok_and(|o| o.status.success()) {
+            return; // no git here
+        }
+        git(&["add", "graphene/flows/login.yaml"]).unwrap();
+        let mut cfg = Config { root: root.clone(), ..Config::default() };
+        cfg.keep_legacy_layout();
+        assert_eq!(cfg.legacy_dirs, ["graphene"]);
+        cfg.ensure_workspace();
+        assert!(!root.join("graphene/.gitignore").exists(), "tracked files mean the team commits the folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn files_go_into_a_hidden_self_ignoring_folder_and_old_projects_keep_theirs() {
         let root = std::env::temp_dir().join(format!("graphene-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -635,6 +701,10 @@ mod tests {
         cfg.ensure_workspace();
         let gi = std::fs::read_to_string(root.join(".graphene/.gitignore")).unwrap();
         assert!(gi.lines().any(|l| l == "*"));
+        // Named from inside the folder (`--config ../graphene.yaml` run in a folder under it).
+        std::fs::create_dir_all(root.join(".graphene/notes")).unwrap();
+        let inside = Config::load(Some(&root.join(".graphene/notes/../graphene.yaml"))).unwrap();
+        assert_eq!(inside.root, cfg.root);
 
         // A project from before keeps its folders.
         std::fs::create_dir_all(root.join("graphene/flows")).unwrap();
@@ -643,6 +713,13 @@ mod tests {
         assert_eq!(old.output_dir, "test-findings");
         assert_eq!(old.flows.dir, "graphene/flows");
         assert_eq!(old.flows.setup_dir, ".graphene/setup");
+        // ...and they are hidden from git like `.graphene/`.
+        old.ensure_workspace();
+        assert_eq!(old.legacy_dirs, ["test-findings", "graphene"]);
+        for d in ["test-findings", "graphene"] {
+            let gi = std::fs::read_to_string(root.join(d).join(".gitignore")).unwrap();
+            assert!(gi.lines().any(|l| l == "*"), "{d} ignores itself");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

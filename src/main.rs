@@ -228,7 +228,7 @@ enum Cmd {
         dry_run: bool,
     },
     /// A run's results for reading in a terminal or by an AI: the analysis (issues by root cause, new vs known,
-    /// flows to repair), or everything about one issue with its fix prompt. All runs are in .graphene/results.xlsx
+    /// flows to repair), or everything about one issue with its fix prompt. All runs are in graphene-results.xlsx
     #[command(alias = "findings")]
     Results {
         /// Finding id, e.g. GF-003 (default: the whole run)

@@ -33,7 +33,7 @@ It trusts graphene's CA in the simulator and remembers that it did. From then on
 - Simulators share the Mac's network, so graphene points the Mac's HTTP and HTTPS proxy at itself for the length of the run, on the active network service (Wi-Fi, Ethernet…).
 - Only simulator traffic is captured. graphene checks which process opened each connection; connections from other Mac apps (your browser, Slack…) are passed straight through, never decrypted or recorded. Local addresses (`localhost`, `*.local`, `127.0.0.1`, `169.254/16`) bypass the proxy entirely.
 - The Mac's proxy settings are saved before the change and put back exactly when the run ends. If graphene is killed or crashes, a small watchdog process restores them within a few seconds. If even that was stopped (say, the Mac lost power), the next graphene command restores them. `graphene doctor` shows whether a restore is pending and which simulators are set up.
-- Running several simulators at once, only one captures; the others run without capture rather than mixing their traffic.
+- Running several simulators at once, only one captures, and it records only its own simulator's calls: the others' traffic passes through untouched, and they run without capture rather than mixing their traffic.
 
 If the Mac's proxy cannot be changed (for example, a managed Mac), the run continues without capture and its notes say why.
 
@@ -77,7 +77,7 @@ For every failed call graphene reads both bodies and writes what it found into t
 
 The finding's title ends with the server's message, e.g. `Request rejected (422): POST /orders: "amount must not exceed 5000"`.
 
-API findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh`, `exchange.json` and `why.txt`. Headers in `redact_headers` are masked, and so are the values of body fields named like secrets (`pin`, `password`, `otp`, `cvv`, `token`, `secret`, `key`, …). Other body values are kept, so use test accounts.
+API findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh`, `exchange.json` and `why.txt`. Headers in `redact_headers`, and any header named like a credential (`auth`, `token`, `session`, `signature`, `secret`… in its name), are masked, and so are the values of body fields named like secrets (`pin`, `password`, `otp`, `cvv`, `token`, `secret`, `key`, …). Other body values are kept, so use test accounts.
 
 ## API changes between runs
 

@@ -26,7 +26,7 @@ $ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and 
   GF-001 high  BACKEND  Server error 500: GET /v1/feed          → logs: api/GF-001/request.http
   GF-002 high  client   Placeholder/unbound value rendered…    → fix prompt: graphene results GF-002
 
-results:  .graphene/results.xlsx
+results:  graphene-results.xlsx
 ```
 
 graphene drives your app on an emulator, simulator or phone, and checks every step for crashes, broken API calls, UI glitches and accessibility gaps. Each issue comes with a screenshot and is sorted into **client** issues, which get a ready-to-paste fix prompt, and **backend** issues, which get the exact request and response.
@@ -107,23 +107,23 @@ An AI that taps through an app one step at a time spends most of its time waitin
 
 ## What you get
 
-All results go into **one Excel workbook**, `.graphene/results.xlsx`, laid out like a hand-written test-case sheet (bold header row, borders, wrapped text, filters) and rebuilt after every run:
+All results go into **one Excel workbook**, `graphene-results.xlsx` in your project folder, laid out like a hand-written test-case sheet (bold header row, borders, wrapped text, filters) and rebuilt after every run. It sits in plain view but stays out of git: graphene lists it in the clone's `.git/info/exclude` (local, never committed), so your `.gitignore` is not changed.
 
 | Sheet | One row per | Columns |
 |---|---|---|
-| **Test Cases** | test case (flow or scenario), with its latest result | Test Case ID · Module · Scenario · Pre-Condition · Test Steps · Expected Result · Priority · Status (Pass, Fail, Flaky, Blocked) · Actual Result · **Evidence** (link to the screenshot) · Defects · Executed On · Device · Earlier Results |
-| **Defects** | issue | Defect ID · Test Case ID · Summary · Severity · Status (open, new, fixed and verified, still there after a fix) · Owner (client or backend) · Details · Steps to Reproduce · Fix Prompt · API Call · Evidence · API Logs |
+| **Test Cases** | test case (flow or scenario), with its latest result | Test Case ID · Module · Scenario · Pre-Condition · Test Steps · Expected Result · Priority · Status (Pass, Fail, Flaky, Blocked) · Actual Result · **Evidence** (the screenshot, in the cell) · Defects · Executed On · Device · Earlier Results |
+| **Defects** | issue, once however many runs found it | Defect ID · Test Case ID · Summary · Severity · Status (open, new, fixed and verified, still there after a fix, not seen in the latest run) · Times Seen · Owner (client or backend) · Details · Steps to Reproduce · Fix Prompt · API Call · Evidence (screenshot) · API Logs |
 | **Runs** | run | status, device, test cases passed and failed, defects, new and fixed since the last run |
 | **Run History** | test case run | every execution, so you can see when a test case started failing |
 | **Changes** | change since the last run | new and fixed defects, broken steps, changed screens, slower calls, changed API responses |
 
-Flows fill the test-case columns with `id`, `precondition`, `expected` and `priority` (all optional). Without them, graphene numbers test cases per module (`CO_001` for Checkout) and takes the expected results from the flow's checks. Passing flows save a screenshot of the screen they end on, so every test case has evidence.
+Flows fill the test-case columns with `id`, `precondition`, `expected` and `priority` (all optional). Without them, graphene numbers test cases per module (`CO_001` for Checkout) and takes the expected results from the flow's checks. Passing flows save a screenshot of the screen they end on, so every test case has evidence. Screenshots show in the Evidence cells (on Run History, for the newest 100 rows; older rows link to them), and a click on one opens the full-size file.
 
-The evidence stays next to it:
+Everything else is in the hidden `.graphene/` folder, which git ignores:
 
 ```
+graphene-results.xlsx                  ← open this
 .graphene/
-├── results.xlsx                       ← open this
 ├── test-cases.json                    ← the ids graphene gave test cases
 └── runs/20261208-184024-checkout/
     ├── screenshots/                   ← the tapped element boxed on every failure

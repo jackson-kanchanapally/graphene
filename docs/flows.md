@@ -4,7 +4,7 @@ A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and
 
 ## Test-case fields
 
-Each flow is one row of the **Test Cases** sheet in `.graphene/results.xlsx`. These optional keys fill its columns:
+Each flow is one row of the **Test Cases** sheet in `graphene-results.xlsx`. These optional keys fill its columns:
 
 ```yaml
 name: Pay a bill with a saved card     # Scenario
@@ -20,7 +20,7 @@ steps: [...]
 
 Without them, graphene fills the row itself: an id numbered per module (`PAY_001`, `PAY_002`…, kept in `.graphene/test-cases.json` so it stays the same between runs), the setup flow as the precondition, and the expected results from the flow's checks (`assert_visible`, `wait_for`, `expect_api`). Scenario files take the same fields as lines: `ID:`, `Module:`, `Precondition:`, `Expected:` and `Priority:`.
 
-The Status column says Pass, Fail, Flaky (failed, then passed when run again) or Blocked (not run because its setup failed). Evidence links to the screenshot of the failed step, or for a passed test case to the screen it ended on.
+The Status column says Pass, Fail, Flaky (failed, then passed when run again) or Blocked (not run because its setup failed). Evidence shows the screenshot of the failed step, or for a passed test case the screen it ended on; click it for the full-size file.
 
 ## Selectors
 

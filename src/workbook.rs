@@ -1,19 +1,25 @@
-//! The results workbook (`.graphene/results.xlsx`): every run in one place, laid out like a test-case sheet and
+//! The results workbook (`graphene-results.xlsx`): every run in one place, laid out like a test-case sheet and
 //! rebuilt from the runs' `run.json` after each run. Sheets: Test Cases (each flow once, with its latest result and
 //! evidence), Defects, Runs, Run History (every execution) and Changes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::compare::{self, Changes};
 use crate::config::Config;
-use crate::findings::{Finding, Severity};
+use crate::findings::{Finding, Severity, issue_key};
 use crate::flow::TestCase;
 use crate::session::{RunData, StepRecord, StepStatus};
-use crate::xlsx::{Cell, Sheet, Style};
+use crate::xlsx::{Cell, Picture, Sheet, Style};
 
 /// Runs kept in the workbook, newest first; older runs stay in their folders.
 const MAX_RUNS: usize = 300;
+/// Run History rows (newest first) that show their screenshot; older rows link to it, which keeps the workbook small.
+const HISTORY_PICTURES: usize = 100;
+/// Longest edge, in pixels, of a screenshot copied into the workbook: about twice its shown size, so it stays sharp
+/// on high-resolution screens. The full-size file is a click away.
+const PICTURE_EDGE: u32 = 480;
 
 /// Where the workbook goes, or None when `report.workbook` is empty.
 pub fn path(cfg: &Config) -> Option<PathBuf> {
@@ -27,12 +33,49 @@ pub fn update(cfg: &Config) -> anyhow::Result<Option<PathBuf>> {
     cfg.ensure_workspace();
     let runs = load_runs(&cfg.output_root());
     let base = absolute(path.parent().unwrap_or(Path::new(".")));
-    let ids_file = base.join("test-cases.json");
-    let mut ids = Ids::load(&ids_file);
+    // The ids stay in `.graphene/` wherever the workbook is; earlier versions kept them next to it.
+    let ws = cfg.root.join(crate::config::WORKSPACE);
+    let ids_file = ws.join("test-cases.json");
+    let mut ids = if ids_file.is_file() { Ids::load(&ids_file) } else { Ids::load(&base.join("test-cases.json")) };
     let sheets = sheets(&runs, &base, &mut ids);
     crate::xlsx::write(&path, &sheets)?;
+    crate::config::ensure_workspace_dir(&ws);
     std::fs::write(&ids_file, serde_json::to_vec_pretty(&ids)?)?;
+    keep_out_of_git(cfg, &path);
+    // The copy where the workbook used to be is out of date from now on.
+    let old = cfg.resolve(crate::config::OLD_WORKBOOK);
+    if old != path && old.is_file() {
+        let _ = std::fs::remove_file(old);
+    }
     Ok(Some(path))
+}
+
+/// List the workbook, and the lock files Excel and LibreOffice put next to it while it is open, in this clone's
+/// `.git/info/exclude`, so it can sit in plain view without showing in `git status`. Nothing is listed when git
+/// already ignores the workbook (it is in `.graphene/`, say) or tracks it (the team commits it).
+fn keep_out_of_git(cfg: &Config, path: &Path) {
+    let root = absolute(&cfg.root);
+    let Ok(rel) = absolute(path).strip_prefix(&root).map(Path::to_path_buf) else { return };
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .arg(&rel)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if git(&["check-ignore", "-q", "--"]) || git(&["ls-files", "--error-unmatch", "--"]) {
+        return;
+    }
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let dir = rel.parent().map(|d| d.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let at = |f: String| if dir.is_empty() { f } else { format!("{dir}/{f}") };
+    let files = [at(name.clone()), at(format!("~${name}")), at(format!(".~lock.{name}#"))];
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let _ = crate::util::git_exclude(&root, &files, "graphene");
 }
 
 struct Run {
@@ -82,11 +125,65 @@ fn relative(from: &Path, to: &Path) -> String {
     parts.join("/")
 }
 
-/// A file of a run (relative to its folder, or absolute) as a link from the workbook's folder.
-fn link(base: &Path, run_dir: &Path, file: &str, text: &str) -> Cell {
+/// A file of a run (relative to its folder, or absolute) as an absolute path.
+fn run_file(run_dir: &Path, file: &str) -> PathBuf {
     let p = Path::new(file);
-    let abs = if p.is_absolute() { p.to_path_buf() } else { run_dir.join(p) };
-    Cell::link(text, relative(base, &abs))
+    if p.is_absolute() { p.to_path_buf() } else { run_dir.join(p) }
+}
+
+/// A file of a run as a link from the workbook's folder.
+fn link(base: &Path, run_dir: &Path, file: &str, text: &str) -> Cell {
+    Cell::link(text, relative(base, &run_file(run_dir, file)))
+}
+
+fn is_image(file: &str) -> bool {
+    let f = file.to_ascii_lowercase();
+    f.ends_with(".jpg") || f.ends_with(".jpeg") || f.ends_with(".png")
+}
+
+/// Small JPEG copies of screenshots, for showing them in the workbook's cells.
+struct Thumbs(HashMap<PathBuf, (Arc<Vec<u8>>, u32, u32)>);
+
+impl Thumbs {
+    /// Copies of the image files among `files`, made several at a time. Files that cannot be read are left out.
+    fn make(files: Vec<PathBuf>) -> Thumbs {
+        let files: Vec<PathBuf> = files.into_iter().collect::<HashSet<_>>().into_iter().collect();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        let chunk = files.len().div_ceil(threads).max(1);
+        let made = std::thread::scope(|s| {
+            let jobs: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter()
+                            .filter_map(|f| {
+                                let (jpeg, w, h) = crate::evidence::to_jpeg(f, PICTURE_EDGE, 75).ok()?;
+                                Some((f.clone(), (Arc::new(jpeg), w, h)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+        });
+        Thumbs(made)
+    }
+
+    /// The screenshot `file` of a run shown in the cell, opening the full-size file when clicked; a link to it when
+    /// there is no copy (not an image, or not readable).
+    fn cell(&self, base: &Path, run_dir: &Path, file: &str, what: &str) -> Cell {
+        let abs = run_file(run_dir, file);
+        match self.0.get(&abs) {
+            Some((jpeg, w, h)) => Cell::picture(Picture {
+                jpeg: jpeg.clone(),
+                width: *w,
+                height: *h,
+                link: Some(relative(base, &abs)),
+                alt: what.to_string(),
+            }),
+            None => link(base, run_dir, file, what),
+        }
+    }
 }
 
 fn when(started_at: &str) -> String {
@@ -158,6 +255,67 @@ fn expectation(action: &str) -> Option<String> {
     action.starts_with("Expect API").then(|| action.replacen("Expect API ", "API ", 1))
 }
 
+/// A step as people read it: `Tap contains="Pay"` → `Tap "Pay"`, `Tap class=Switch [1]` → `Tap Switch #2`.
+fn plain_action(action: &str) -> String {
+    use std::sync::LazyLock;
+    static QUOTED: LazyLock<regex_lite::Regex> = LazyLock::new(|| regex_lite::Regex::new(r#"\b(?:text|desc|contains)="([^"]*)""#).unwrap());
+    static ID: LazyLock<regex_lite::Regex> = LazyLock::new(|| regex_lite::Regex::new(r#"\bid=([^\s"]+)"#).unwrap());
+    static CLASS: LazyLock<regex_lite::Regex> = LazyLock::new(|| regex_lite::Regex::new(r"\bclass=(\S+)").unwrap());
+    static NTH: LazyLock<regex_lite::Regex> = LazyLock::new(|| regex_lite::Regex::new(r" \[(\d+)\]").unwrap());
+    static POINT: LazyLock<regex_lite::Regex> = LazyLock::new(|| regex_lite::Regex::new(r"\bpoint\(([^)]*)\)").unwrap());
+    let a = QUOTED.replace_all(action, "\"$1\"");
+    let a = ID.replace_all(&a, "\"$1\"");
+    let a = CLASS.replace_all(&a, "$1");
+    let a = NTH.replace_all(&a, |c: &regex_lite::Captures| format!(" #{}", c[1].parse::<usize>().unwrap_or(0) + 1));
+    POINT.replace_all(&a, "the point at $1").into_owned()
+}
+
+/// What went wrong in a failed step, in a sentence: `"Payment Failed" was shown.`
+fn plain_failure(action: &str, error: &str) -> String {
+    let (error, visible) = error.split_once(". Visible:").unwrap_or((error, ""));
+    let error = error.trim();
+    let secs = |ms: &str| ms.trim().parse::<u64>().map(|ms| format!("{} s", ms.div_ceil(1000))).unwrap_or_else(|_| format!("{ms} ms"));
+    if let Some((what, _)) = error.split_once(" is still visible") {
+        let what = plain_action(what);
+        // The text it matched and the two lines after it: the message and its reason.
+        let lines: Vec<&str> = visible.split("\", \"").map(|t| t.trim().trim_matches('"')).filter(|t| !t.is_empty()).collect();
+        let needle = what.trim_matches('"').to_lowercase();
+        return match lines.iter().position(|t| t.to_lowercase().contains(&needle)) {
+            Some(i) => {
+                let said: Vec<String> = lines[i..].iter().take(3).map(|t| format!("\"{t}\"")).collect();
+                format!("{what} was shown. The screen said: {}.", said.join(" · "))
+            }
+            None => format!("{what} was shown."),
+        };
+    }
+    if let Some((what, rest)) = error.split_once(" not found within ") {
+        let wait = secs(rest.trim_end_matches(" ms").trim_end_matches('.'));
+        let what = plain_action(what);
+        return if action.starts_with("Verify") || action.starts_with("Wait") {
+            format!("{what} did not appear (waited {wait}).")
+        } else {
+            format!("{what} was not on the screen (waited {wait}), so this step could not be done.")
+        };
+    }
+    if error.starts_with("text recognition failed") {
+        return "The text on the screen could not be read (text recognition failed), so the keys could not be found.".into();
+    }
+    let first = error.lines().next().unwrap_or_default();
+    format!("{}: {}", plain_action(action), crate::util::truncate(first, 300))
+}
+
+/// The server's own words in an API finding's title (`… : "Account does not exist"`), and the call.
+fn server_said(f: &Finding) -> Option<String> {
+    let b = f.backend.as_ref()?;
+    let msg = f.title.rsplit_once(": \"").map(|(_, m)| m.trim_end_matches('"').to_string());
+    let path = crate::compare::endpoint(&b.url);
+    let call = path.split('/').skip(1).collect::<Vec<_>>().join("/");
+    Some(match msg {
+        Some(m) => format!("The server replied \"{m}\" ({} /{call}, HTTP {}).", b.method, b.status),
+        None => format!("{}: {} /{call} (HTTP {}).", f.title.split(':').next().unwrap_or(&f.title), b.method, b.status),
+    })
+}
+
 /// A flow's steps in a run: (name, test-case fields, file, variant, steps, attempt).
 type Group<'a> = (String, TestCase, String, String, Vec<&'a StepRecord>, u32);
 
@@ -203,40 +361,50 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
         let key = if m.mode == "devices" { format!("{key}|{device}") } else { key };
         let idx: std::collections::BTreeSet<usize> = st.iter().map(|s| s.index).collect();
         let found: Vec<&Finding> = run.data.findings.iter().filter(|f| f.step.is_some_and(|i| idx.contains(&i))).collect();
-        let failed = st.iter().find(|s| s.status == StepStatus::Failed);
+        let failed = st.iter().position(|s| s.status == StepStatus::Failed).map(|i| (i + 1, st[i]));
         let mut status = match failed {
             Some(_) => "Fail",
             None if !st.is_empty() && st.iter().all(|s| s.status == StepStatus::Skipped) => "Blocked",
             None => "Pass",
         };
         let mut actual = match failed {
-            Some(f) => {
-                // The list of what was on screen is for repairing the flow, not for this sheet.
-                let err = f.error.clone().unwrap_or_default();
-                let err = err.split(". Visible:").next().unwrap_or_default().to_string();
-                format!("Failed at step {} ({}): {}", f.index, f.action, crate::util::truncate(&err, 600))
-            }
+            Some((n, f)) => format!("Step {n} failed: {}", plain_failure(&f.action, f.error.as_deref().unwrap_or_default())),
             None if status == "Blocked" => "Not run: an earlier step or its setup failed.".into(),
             None => "As expected.".into(),
         };
+        // What the server said explains most failures; the rest of the issues are in the Defects sheet.
+        for line in found.iter().filter_map(|f| server_said(f)).take(2) {
+            actual.push('\n');
+            actual.push_str(&line);
+        }
         // A retry that passed after a failure on another device (split runs).
         if attempt > 1 {
             if let Some(prev) = out.iter().position(|e| e.key == key) {
                 let earlier = out.remove(prev);
                 if status == "Pass" && earlier.status == "Fail" {
                     status = "Flaky";
-                    actual = format!("Failed once, then passed when run again. First attempt: {}", earlier.actual);
+                    let first = earlier.actual.lines().next().unwrap_or_default();
+                    actual = format!("Failed once, then passed when run again. First attempt: {first}");
                 }
             }
         }
-        if !found.is_empty() {
-            actual.push_str("\nIssues found:");
-            for f in &found {
-                actual.push_str(&format!("\n- {} ({}): {}", f.id, f.severity.as_str(), f.title));
-            }
+        let others: Vec<&&Finding> = found.iter().filter(|f| f.backend.is_none() && !f.title.starts_with("Step failed")).collect();
+        for f in others.iter().filter(|f| f.severity <= Severity::High) {
+            actual.push_str(&format!("\nAlso found: {} ({}, {}).", f.title, f.severity.as_str(), f.id));
+        }
+        let minor: Vec<String> = [Severity::Medium, Severity::Low, Severity::Info]
+            .iter()
+            .filter_map(|sev| {
+                let n = others.iter().filter(|f| f.severity == *sev).count();
+                (n > 0).then(|| format!("{n} {}", sev.as_str()))
+            })
+            .collect();
+        if !minor.is_empty() {
+            actual.push_str(&format!("\nOther issues on these screens: {} (see the Defects sheet).", minor.join(", ")));
         }
         let image = |p: &str| p.ends_with(".jpg") || p.ends_with(".png");
         let evidence = failed
+            .map(|(_, f)| f)
             .and_then(|f| f.screenshot.clone().map(|p| (p, format!("Screenshot of step {}", f.index))))
             .or_else(|| {
                 found.iter().find_map(|f| f.evidence.iter().find(|e| image(e)).map(|p| (p.clone(), format!("Screenshot ({})", f.id))))
@@ -303,6 +471,25 @@ impl Ids {
 
 fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
     let execs: Vec<Exec> = runs.iter().flat_map(executions).collect();
+
+    // The screenshots shown in cells: each test case's latest one, the newest Run History rows' and those of the
+    // issues on the Defects sheet (each issue as its newest run found it).
+    let mut shown: Vec<PathBuf> = vec![];
+    let mut first = HashSet::new();
+    for (i, e) in execs.iter().enumerate() {
+        if first.insert(e.key.as_str()) || i < HISTORY_PICTURES {
+            shown.extend(e.evidence.iter().filter(|(p, _)| is_image(p)).map(|(p, _)| run_file(&e.run.dir, p)));
+        }
+    }
+    let mut keys = HashSet::new();
+    for run in runs {
+        let new: HashSet<String> = run.data.findings.iter().map(issue_key).filter(|k| !keys.contains(k)).collect();
+        for f in run.data.findings.iter().filter(|f| new.contains(&issue_key(f))) {
+            shown.extend(f.evidence.iter().find(|e| is_image(e)).map(|p| run_file(&run.dir, p)));
+        }
+        keys.extend(new);
+    }
+    let thumbs = Thumbs::make(shown);
     // Ids in the order test cases first ran, so numbering follows the order they were written.
     let taken: HashSet<String> = execs.iter().filter_map(|e| e.case.id.clone()).collect();
     let mut id_of: HashMap<String, String> = HashMap::new();
@@ -352,13 +539,13 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             .iter()
             .enumerate()
             .map(|(i, s)| match s.status {
-                StepStatus::Failed => format!("{}. {}  ✘ failed", i + 1, s.action),
-                StepStatus::Skipped => format!("{}. {}  (not run)", i + 1, s.action),
-                StepStatus::Passed => format!("{}. {}", i + 1, s.action),
+                StepStatus::Failed => format!("{}. {}  ✘ failed", i + 1, plain_action(&s.action)),
+                StepStatus::Skipped => format!("{}. {}  (not run)", i + 1, plain_action(&s.action)),
+                StepStatus::Passed => format!("{}. {}", i + 1, plain_action(&s.action)),
             })
             .collect();
         let expected = e.case.expected.clone().unwrap_or_else(|| {
-            let checks: Vec<String> = e.steps.iter().filter_map(|s| expectation(&s.action)).collect();
+            let checks: Vec<String> = e.steps.iter().filter_map(|s| expectation(&plain_action(&s.action))).collect();
             if checks.is_empty() { "The steps complete with no errors or crashes.".into() } else { checks.join("\n") }
         });
         vec![
@@ -371,7 +558,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             Cell::text(e.case.priority.clone().unwrap_or_default()),
             Cell::text(e.status).styled(exec_style(e.status)),
             Cell::text(&e.actual),
-            e.evidence.as_ref().map_or(Cell::empty(), |(p, what)| link(base, &e.run.dir, p, what)),
+            e.evidence.as_ref().map_or(Cell::empty(), |(p, what)| thumbs.cell(base, &e.run.dir, p, what)),
             Cell::text(e.defects.join(", ")),
             Cell::text(when(&e.run.data.meta.started_at)),
             Cell::text(&e.device),
@@ -396,7 +583,10 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
         let earlier: Vec<&str> = earlier.iter().take(5).copied().collect();
         cases.rows.push(row_for(e, &earlier.join(", ")));
     }
-    for e in &execs {
+    for (i, e) in execs.iter().enumerate() {
+        let evidence = |(p, what): &(String, String)| {
+            if i < HISTORY_PICTURES { thumbs.cell(base, &e.run.dir, p, what) } else { link(base, &e.run.dir, p, what) }
+        };
         history.rows.push(vec![
             Cell::text(when(&e.run.data.meta.started_at)),
             Cell::text(&e.run.data.meta.name),
@@ -405,7 +595,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             Cell::text(e.case.scenario.clone().unwrap_or_else(|| e.scenario.clone())),
             Cell::text(e.status).styled(exec_style(e.status)),
             Cell::text(&e.actual),
-            e.evidence.as_ref().map_or(Cell::empty(), |(p, what)| link(base, &e.run.dir, p, what)),
+            e.evidence.as_ref().map_or(Cell::empty(), evidence),
             Cell::text(&e.device),
         ]);
     }
@@ -419,6 +609,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             ("Summary", 40.0),
             ("Severity", 10.0),
             ("Status", 16.0),
+            ("Times Seen", 8.0),
             ("Owner", 10.0),
             ("Category", 13.0),
             ("Details", 50.0),
@@ -460,6 +651,17 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
         &[("Executed On", 17.0), ("Run", 24.0), ("Compared With", 24.0), ("Change", 18.0), ("What", 60.0), ("Detail", 45.0)],
     );
 
+    // Defects: each issue once, as its newest run found it, with the number of runs that found it.
+    let mut times_seen: HashMap<String, usize> = HashMap::new();
+    for run in runs {
+        let keys: HashSet<String> = run.data.findings.iter().map(issue_key).collect();
+        for k in keys {
+            *times_seen.entry(k).or_default() += 1;
+        }
+    }
+    let newest_run: HashMap<&str, &Run> = latest.iter().map(|(e, _)| (e.key.as_str(), e.run)).collect();
+    let mut listed = HashSet::new();
+
     for run in runs {
         let m = &run.data.meta;
         let t = when(&m.started_at);
@@ -490,9 +692,15 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
         let mut fs: Vec<&Finding> = run.data.findings.iter().collect();
         fs.sort_by_key(|f| (f.severity, f.id.clone()));
         for f in fs {
-            let (state, state_style) = issue_status(f);
+            let key = issue_key(f);
+            if !listed.insert(key.clone()) {
+                continue;
+            }
             let case = ex.iter().find(|e| e.defects.contains(&f.id));
-            let shot = f.evidence.iter().find(|e| e.ends_with(".jpg") || e.ends_with(".png"));
+            // Its test case ran again later and did not find it.
+            let gone = case.and_then(|e| newest_run.get(e.key.as_str())).is_some_and(|r| !std::ptr::eq(*r, run));
+            let (state, state_style) = if gone { ("Not seen in the latest run", Style::Good) } else { issue_status(f) };
+            let shot = f.evidence.iter().find(|e| is_image(e));
             let mut details = f.description.clone();
             if let Some(st) = &f.stack_trace {
                 details.push_str("\n\nStack trace:\n");
@@ -506,6 +714,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
                 Cell::text(&f.title),
                 Cell::text(f.severity.as_str()).styled(severity_style(f.severity)),
                 Cell::text(state).styled(state_style),
+                Cell::num(times_seen.get(&key).copied().unwrap_or(1) as f64),
                 Cell::text(f.owner.as_str()),
                 Cell::text(f.category.as_str()),
                 Cell::text(details),
@@ -514,7 +723,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
                 Cell::text(
                     f.backend.as_ref().map(|b| format!("{} {} → {} ({} ms)", b.method, b.url, b.status, b.duration_ms)).unwrap_or_default(),
                 ),
-                shot.map_or(Cell::empty(), |s| link(base, &run.dir, s, "Screenshot")),
+                shot.map_or(Cell::empty(), |s| thumbs.cell(base, &run.dir, s, &format!("Screenshot: {}", f.title))),
                 f.backend.as_ref().map_or(Cell::empty(), |b| link(base, &run.dir, &b.request_file, "Request")),
                 Cell::text(&t),
                 Cell::text(case.map(|e| e.device.clone()).unwrap_or_else(|| m.device.clone())),
@@ -601,7 +810,7 @@ mod tests {
             duration_ms: 100,
             screenshot: (status == StepStatus::Failed).then(|| format!("screenshots/{i:03}.jpg")),
             screen: None,
-            error: (status == StepStatus::Failed).then(|| "\"Pay\" not found".into()),
+            error: (status == StepStatus::Failed).then(|| "\"Pay\" not found within 8000 ms. Visible: \"Home\"".into()),
             findings: vec![],
             started_ms: 0,
             controls: vec![],
@@ -645,6 +854,10 @@ mod tests {
             f.id = "GF-001".into();
             f.step = Some(3);
             let findings = if pay == StepStatus::Failed { vec![f] } else { vec![] };
+            if pay == StepStatus::Failed {
+                std::fs::create_dir_all(dir.join("screenshots")).unwrap();
+                image::RgbImage::new(40, 80).save(dir.join("screenshots/003.jpg")).unwrap();
+            }
             let meta =
                 RunMeta { run_id: id.into(), name: "Checkout".into(), status: "failed".into(), part, flow_runs, ..RunMeta::default() };
             std::fs::write(dir.join("run.json"), serde_json::to_vec(&RunData { meta, steps, findings }).unwrap()).unwrap();
@@ -654,7 +867,7 @@ mod tests {
         save("20261202-100001-checkout-pixel", true, StepStatus::Failed);
 
         let path = update(&cfg).unwrap().unwrap();
-        assert_eq!(path, root.join(".graphene/results.xlsx"));
+        assert_eq!(path, root.join("graphene-results.xlsx"));
         assert!(root.join(".graphene/.gitignore").is_file(), "the workbook's folder is hidden from git");
         let runs = load_runs(&cfg.output_root());
         assert_eq!(runs.len(), 2, "the device part of a combined run is left out");
@@ -677,8 +890,11 @@ mod tests {
         let pay = row("CO_100");
         assert_eq!(text(&pay[6]), "High");
         assert_eq!(text(&pay[7]), "Fail");
-        assert!(text(&pay[8]).starts_with("Failed at step 3 (Tap \"Pay\"): \"Pay\" not found") && text(&pay[8]).contains("GF-001"));
-        assert_eq!(text(&pay[9]), "Screenshot of step 3");
+        assert_eq!(text(&pay[8]), "Step 1 failed: \"Pay\" was not on the screen (waited 8 s), so this step could not be done.");
+        // The screenshot is in the workbook, and a click opens the full-size file.
+        let crate::xlsx::Value::Picture(shot) = &pay[9].value else { panic!("no picture: {:?}", pay[9]) };
+        assert_eq!((shot.alt.as_str(), shot.width, shot.height), ("Screenshot of step 3", 40, 80));
+        assert_eq!(shot.link.as_deref(), Some("runs/20261202-100000-checkout/screenshots/003.jpg"));
         assert_eq!(text(&pay[10]), "GF-001");
         assert_eq!(text(&pay[13]), "Pass", "the earlier result");
         assert_eq!(text(&sh[1].rows[0][1]), "CO_100", "the defect names its test case");
@@ -688,7 +904,92 @@ mod tests {
             Ids::load(&root.join(".graphene/test-cases.json")).ids.get("file:/p/flows/cart.yaml|").map(String::as_str),
             Some("CO_001")
         );
+
+        // Found again by a later run: still one defect, seen in two runs.
+        save("20261203-100000-checkout", false, StepStatus::Failed);
+        let sh = sheets(&load_runs(&cfg.output_root()), &root.join(".graphene"), &mut ids);
+        assert_eq!(sh[1].rows.len(), 1, "each defect once");
+        assert!(matches!(sh[1].rows[0][6].value, crate::xlsx::Value::Number(n) if n == 2.0), "times seen");
+        assert_eq!(text(&sh[1].rows[0][5]), "Open");
+        // Its test case then passes: the defect is no longer seen.
+        save("20261204-100000-checkout", false, StepStatus::Passed);
+        let sh = sheets(&load_runs(&cfg.output_root()), &root.join(".graphene"), &mut ids);
+        assert_eq!(text(&sh[1].rows[0][5]), "Not seen in the latest run");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_workbook_is_in_plain_view_and_out_of_git() {
+        let root = std::env::temp_dir().join(format!("graphene-workbook-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".graphene")).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&root).args(args).output();
+        if !git(&["init", "-q"]).is_ok_and(|o| o.status.success()) {
+            return; // no git here
+        }
+        // A project from before: the workbook and its ids in `.graphene/`.
+        std::fs::write(root.join(".graphene/results.xlsx"), b"old").unwrap();
+        std::fs::write(root.join(".graphene/test-cases.json"), br#"{"ids":{"k":"CO_007"}}"#).unwrap();
+        let cfg = Config { root: root.clone(), ..Config::default() };
+
+        let path = update(&cfg).unwrap().unwrap();
+        assert_eq!(path, root.join("graphene-results.xlsx"));
+        assert!(path.is_file());
+        assert!(!root.join(".graphene/results.xlsx").exists(), "the out-of-date copy is gone");
+        assert_eq!(Ids::load(&root.join(".graphene/test-cases.json")).ids.get("k").map(String::as_str), Some("CO_007"));
+        assert!(!root.join("test-cases.json").exists(), "the ids stay in .graphene/");
+        for f in ["graphene-results.xlsx", "~$graphene-results.xlsx"] {
+            assert!(git(&["check-ignore", "-q", f]).unwrap().status.success(), "{f} is ignored");
+        }
+        let status = git(&["status", "--porcelain", "--untracked-files=all"]).unwrap();
+        assert!(status.stdout.is_empty(), "git status stays clean: {}", String::from_utf8_lossy(&status.stdout));
+        // Rebuilding does not list it twice.
+        update(&cfg).unwrap();
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.lines().filter(|l| *l == "/graphene-results.xlsx").count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn results_read_as_sentences() {
+        assert_eq!(plain_action("Tap contains=\"Pay ₹\""), "Tap \"Pay ₹\"");
+        assert_eq!(plain_action("Tap class=Switch [1]"), "Tap Switch #2");
+        assert_eq!(plain_action("Verify text=\"Done\" is visible"), "Verify \"Done\" is visible");
+        assert_eq!(plain_action("Tap point(88%,61%)"), "Tap the point at 88%,61%");
+        assert_eq!(
+            plain_failure("Verify contains=\"Order failed\" is not visible", "contains=\"Order failed\" is still visible (at [1,2][3,4])"),
+            "\"Order failed\" was shown."
+        );
+        assert_eq!(
+            plain_failure(
+                "Verify contains=\"Order failed\" is not visible",
+                "contains=\"Order failed\" is still visible (at [1,2][3,4]). Visible: \"Details\", \"Order failed!\", \"Card expired\", \"₹10.00\", \"Retry\""
+            ),
+            "\"Order failed\" was shown. The screen said: \"Order failed!\" · \"Card expired\" · \"₹10.00\"."
+        );
+        assert_eq!(
+            plain_failure("Verify text=\"Welcome\" is visible", "text=\"Welcome\" not found within 45000 ms. Visible: \"Home\""),
+            "\"Welcome\" did not appear (waited 45 s)."
+        );
+        let mut f = Finding::new(
+            "API reported a failure (200): POST /v1/orders/{id}: \"Card declined\"",
+            Severity::Medium,
+            Category::Api,
+            Owner::Backend,
+            "d",
+        );
+        f.backend = Some(crate::findings::BackendEvidence {
+            method: "POST".into(),
+            url: "https://api.example.com/v1/orders/Qx7rT2kLm9pZa4WbN8cVd3Ye".into(),
+            status: 200,
+            duration_ms: 90,
+            request_file: String::new(),
+            response_file: String::new(),
+            curl_file: String::new(),
+            request_excerpt: String::new(),
+            response_excerpt: String::new(),
+        });
+        assert_eq!(server_said(&f).unwrap(), "The server replied \"Card declined\" (POST /v1/orders/{id}, HTTP 200).");
     }
 
     #[test]

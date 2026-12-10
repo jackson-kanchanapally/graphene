@@ -67,7 +67,7 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 | `graphene_run_flow` | YAML flows (path, folder or inline). Steps that cannot find their element are listed for repair and the run goes on |
 | `graphene_run_suite` | A folder of flows split between every booted device and run in parallel, with no session and no AI. Returns the status and the run's analysis |
 | `graphene_explore` | Autonomous exploration; updates the screen map `.graphene/map.md` |
-| `graphene_finish` | Record findings and fix prompts, add the run to `.graphene/results.xlsx`, and return the analysis (root causes, new vs known, flows to repair), optional PDF. Says what changed since the previous run of the same test |
+| `graphene_finish` | Record findings and fix prompts, add the run to `graphene-results.xlsx`, and return the analysis (root causes, new vs known, flows to repair), optional PDF. Says what changed since the previous run of the same test |
 | `graphene_results` | A finished run's analysis, or one finding in full: details, steps to reproduce, evidence, API call, fix prompt |
 | `graphene_report` | PDF for an existing run |
 | `graphene_verify` | After a fix: replay the flow that found an issue and mark it verified or still present |

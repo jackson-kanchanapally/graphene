@@ -76,7 +76,16 @@ pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
     let path = std::env::temp_dir()
         .join(format!("graphene-ocr-{}-{:?}.png", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
     std::fs::write(&path, png)?;
-    let out = std::process::Command::new(&bin).arg(&path).output();
+    // Vision sometimes fails outright when several processes read text at once (parallel runs): try again.
+    let mut tries = 0;
+    let out = loop {
+        tries += 1;
+        let out = std::process::Command::new(&bin).arg(&path).output();
+        match out {
+            Ok(o) if !o.status.success() && tries < 3 => std::thread::sleep(std::time::Duration::from_millis(400 * tries)),
+            o => break o,
+        }
+    };
     let _ = std::fs::remove_file(&path);
     let out = out.context("running text recognition")?;
     if !out.status.success() {

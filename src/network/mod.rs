@@ -267,10 +267,19 @@ fn by_status(ex: &Exchange, cfg: &NetworkConfig, d: &diagnose::Diagnosis) -> Opt
     }
 }
 
+/// Words in a header's name that mark its value as a credential, whatever the API calls it
+/// (`X-Auth-Token`, `X-Session-Id`, `X-Client-Tkn`, `X-Signature`…).
+const SECRET_WORDS: &[&str] = &["auth", "token", "tkn", "secret", "session", "apikey", "api-key", "signature", "password", "otp"];
+
+fn secret_header(name: &str, cfg: &NetworkConfig) -> bool {
+    let n = name.to_ascii_lowercase();
+    cfg.redact_headers.iter().any(|r| r.eq_ignore_ascii_case(name)) || SECRET_WORDS.iter().any(|w| n.contains(w))
+}
+
 fn redact(h: &[(String, String)], cfg: &NetworkConfig) -> Vec<(String, String)> {
     h.iter()
         .map(|(k, val)| {
-            if cfg.redact_headers.iter().any(|r| r.eq_ignore_ascii_case(k)) {
+            if secret_header(k, cfg) {
                 let keep: String = val.chars().take(10).collect();
                 (k.clone(), format!("{keep}…[redacted]"))
             } else {
@@ -486,6 +495,8 @@ impl NetworkCapture {
                         nc.notes.push(format!("Could not set device proxy: {e:#}"));
                     } else if platform == Platform::Ios {
                         // The Mac's own traffic now goes through graphene too: leave it alone.
+                        // …and so do the other simulators': record this one's only.
+                        *handle.simulator.lock().unwrap() = Some(device.info().id.clone());
                         handle.simulators_only.store(true, std::sync::atomic::Ordering::SeqCst);
                         if !macproxy::ca_marker(&device.info().id).is_file() {
                             nc.notes.push(
@@ -642,5 +653,14 @@ mod tests {
         e.req_headers.push(("Authorization".into(), "Bearer supersecrettoken".into()));
         assert!(request_text(&e, &cfg).contains("[redacted]"));
         assert!(!request_text(&e, &cfg).contains("supersecrettoken"));
+        // Custom credential headers too, by their name.
+        for h in ["X-Auth-Token", "X-Client-Tkn", "X-Session-Id", "X-Signature"] {
+            let mut e = ex(500, "/a");
+            e.req_headers.push((h.into(), "abcdefghij-SECRETVALUE".into()));
+            assert!(!request_text(&e, &cfg).contains("SECRETVALUE"), "{h}");
+        }
+        let mut e = ex(500, "/a");
+        e.req_headers.push(("Accept-Language".into(), "en-IN".into()));
+        assert!(request_text(&e, &cfg).contains("en-IN"));
     }
 }

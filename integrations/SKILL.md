@@ -27,7 +27,7 @@ Screenshots are saved only for failed steps and issues, which keeps runs fast. W
 
 Several tests at once (subagents or separate agents, one per device): each calls `graphene_start` with its own `device` (or none, and graphene takes a free one) and passes the `session` id it returns to every later call, `graphene_finish` included. A device another run is using, from any harness, is refused, never taken over; `graphene_devices` shows which are free. To run flows that already exist, `graphene_run_suite` is faster than subagents: it splits them between the devices with no AI at all.
 
-graphene keeps its files in the project's hidden `.graphene/` folder: the results workbook for people in `.graphene/results.xlsx` (test cases with status and evidence, defects, every run), runs in `.graphene/runs/`, recorded flows in `.graphene/flows/`, setup flows in `.graphene/setup/` and the screen map in `.graphene/map.md`. Git ignores that folder. Projects set up before it existed use `test-findings/`, `graphene/flows/` and `graphene/setup/` instead; use whichever exists. Don't create files elsewhere in the project for testing. Runs write no Markdown reports: get results from the tools (`graphene_finish`, `graphene_run_suite`, `graphene_results`), not by reading files, and point people to the workbook.
+The results workbook for people is `graphene-results.xlsx` in the project folder (test cases with status and evidence, defects, every run); git ignores it. graphene keeps its other files in the project's hidden `.graphene/` folder: runs in `.graphene/runs/`, recorded flows in `.graphene/flows/`, setup flows in `.graphene/setup/` and the screen map in `.graphene/map.md`. Git ignores that folder. Projects set up before it existed use `test-findings/`, `graphene/flows/` and `graphene/setup/` instead; use whichever exists. Don't create files elsewhere in the project for testing. Runs write no Markdown reports: get results from the tools (`graphene_finish`, `graphene_run_suite`, `graphene_results`), not by reading files, and point people to the workbook.
 
 ## test
 
@@ -58,7 +58,7 @@ Drive the app yourself with `graphene_screen`/`graphene_act` only for a screen n
 1. Work through the root causes, worst first. For a `client` cause, find the code in this repo and say where it is (file and line), or fix it if the user asked (`/graphene fix`). A `backend` cause goes to the API team with its logs; never hide it in the app.
 2. Repair flows that were only out of date (an element renamed) by editing the step; a control that is really gone is a bug.
 3. If the run had screenshots of every step, look over the listed screens for visual problems the checks miss.
-4. Tell the user: pass or fail, each root cause with severity and `client`/`backend`, what is new since the last run, and that every run is in `.graphene/results.xlsx`. Offer `/graphene pdf "test report for <feature>"` and, for client issues, `/graphene fix`.
+4. Tell the user: pass or fail, each root cause with severity and `client`/`backend`, what is new since the last run, and that every run is in `graphene-results.xlsx`. Offer `/graphene pdf "test report for <feature>"` and, for client issues, `/graphene fix`.
 
 ## fix
 

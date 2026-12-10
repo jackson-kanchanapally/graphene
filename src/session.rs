@@ -509,14 +509,27 @@ impl Session {
         let mut read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some();
         // A replayed step whose element is gone: after a short wait, try healing before waiting it out.
         let mut may_heal = self.healable && self.replaying.is_some() && self.cfg.flows.heal;
+        // (fingerprint, since): how long the screen has looked the same.
+        let mut same: Option<(u64, Instant)> = None;
+        let settled = Duration::from_millis(self.cfg.timeouts.stable_ms);
         loop {
             let els = self.hierarchy()?;
-            if let Some(e) = ui::find(&els, sel, screen) {
-                self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
-                return Ok((Some(e.clone()), e.bounds.center()));
+            let sig = ui::fingerprint(&els);
+            if same.is_none_or(|(s, _)| s != sig) {
+                same = Some((sig, Instant::now()));
+            }
+            let found = ui::find(&els, sel, screen);
+            if let Some(e) = found {
+                // "PAY" contained in "Payment from …" may only mean the screen is still loading:
+                // take a partial match once the screen has settled, and an exact one at once.
+                let steady = same.is_some_and(|(_, t)| t.elapsed() >= settled);
+                if ui::exact(e, sel) || steady || Instant::now() >= deadline {
+                    self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
+                    return Ok((Some(e.clone()), e.bounds.center()));
+                }
             }
             // Not in the accessibility tree: look for the text in a screenshot, once, before waiting it out.
-            if std::mem::take(&mut read_text) {
+            if found.is_none() && std::mem::take(&mut read_text) {
                 if let Ok(r) = self.recognized_elements() {
                     if let Some(e) = ui::find(&r, sel, screen) {
                         self.last_target = Some((e.clone(), record::stable_selector(e, &r, screen)));
@@ -524,7 +537,7 @@ impl Session {
                     }
                 }
             }
-            if may_heal && started.elapsed() >= Duration::from_millis(timeout_ms.min(2500)) {
+            if found.is_none() && may_heal && started.elapsed() >= Duration::from_millis(timeout_ms.min(2500)) {
                 may_heal = false;
                 if let Some(e) = record::heal(&els, sel, screen) {
                     let new_sel = record::stable_selector(&e, &els, screen);
@@ -917,7 +930,22 @@ impl Session {
                         None => return Ok(None),
                         Some(e) if Instant::now() >= deadline => {
                             let r = e.bounds;
-                            bail!("{} is still visible (at [{},{}][{},{}])", target.describe(), r.x1, r.y1, r.x2, r.y2)
+                            // What else the screen says (an error's reason, usually right below it).
+                            let visible: Vec<String> = ui::interesting(&els, screen)
+                                .iter()
+                                .filter(|e| !e.text.trim().is_empty())
+                                .take(20)
+                                .map(|e| format!("\"{}\"", util::short(&e.text, 60)))
+                                .collect();
+                            bail!(
+                                "{} is still visible (at [{},{}][{},{}]). Visible: {}",
+                                target.describe(),
+                                r.x1,
+                                r.y1,
+                                r.x2,
+                                r.y2,
+                                visible.join(", ")
+                            )
                         }
                         Some(_) => std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms)),
                     }

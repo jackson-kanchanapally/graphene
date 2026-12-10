@@ -45,6 +45,9 @@ pub struct ProxyHandle {
     /// Only decrypt, record and slow down connections from iOS simulator processes (used while the proxy is the
     /// Mac's system proxy: the Mac's own apps don't trust graphene's CA and must pass through untouched).
     pub simulators_only: Arc<AtomicBool>,
+    /// With `simulators_only`: the one simulator (UDID) whose traffic is this run's. Simulators share the Mac's
+    /// proxy, so another simulator's calls pass through here too, and are passed through untouched.
+    pub simulator: Arc<Mutex<Option<String>>>,
 }
 
 impl ProxyHandle {
@@ -140,13 +143,14 @@ struct Ctx {
     provider: Arc<rustls::crypto::CryptoProvider>,
     faults: Arc<Mutex<Faults>>,
     simulators_only: Arc<AtomicBool>,
-    /// Process id → is it an iOS simulator process.
+    simulator: Arc<Mutex<Option<String>>>,
+    /// Process id → is it a process of this run's iOS simulator.
     sim_pids: Mutex<HashMap<u32, bool>>,
     port: u16,
 }
 
 impl Ctx {
-    /// Does this connection come from a process running in an iOS simulator? (macOS: the client end of a
+    /// Does this connection come from a process running in this run's iOS simulator? (macOS: the client end of a
     /// loopback connection is found with `lsof`, its program path with `ps`.)
     fn is_simulator_client(&self, client_port: u16) -> bool {
         let Some(pid) = loopback_client_pid(client_port, self.port) else { return false };
@@ -158,10 +162,21 @@ impl Ctx {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
-        let sim = path.contains("/CoreSimulator/");
+        let sim = simulator_process(&path, self.simulator.lock().unwrap().as_deref());
         self.sim_pids.lock().unwrap().insert(pid, sim);
         sim
     }
+}
+
+/// Is the program at `path` one of a simulator's, and if `udid` is given, that simulator's? An app's binary lives
+/// in its simulator's folder (`…/CoreSimulator/Devices/<UDID>/…`); a program of the shared runtime names no
+/// simulator and is taken as ours.
+fn simulator_process(path: &str, udid: Option<&str>) -> bool {
+    path.contains("/CoreSimulator/")
+        && match (udid, path.split_once("/CoreSimulator/Devices/")) {
+            (Some(u), Some((_, rest))) => rest.starts_with(u),
+            _ => true,
+        }
 }
 
 /// The process owning the client end of a loopback connection to the proxy, from `lsof` (netstat's pid
@@ -210,6 +225,7 @@ pub fn start(port: u16, mitm: bool, passthrough: Vec<String>, store: Arc<Mutex<V
 
     let faults = Arc::new(Mutex::new(Faults::default()));
     let simulators_only = Arc::new(AtomicBool::new(false));
+    let simulator = Arc::new(Mutex::new(None));
     let ctx = Arc::new(Ctx {
         ca: if mitm { Some(Ca::load_or_create()?) } else { None },
         store,
@@ -220,6 +236,7 @@ pub fn start(port: u16, mitm: bool, passthrough: Vec<String>, store: Arc<Mutex<V
         provider,
         faults: faults.clone(),
         simulators_only: simulators_only.clone(),
+        simulator: simulator.clone(),
         sim_pids: Mutex::new(HashMap::new()),
         port,
     });
@@ -238,7 +255,7 @@ pub fn start(port: u16, mitm: bool, passthrough: Vec<String>, store: Arc<Mutex<V
             });
         }
     });
-    Ok(ProxyHandle { stop, port, faults, simulators_only })
+    Ok(ProxyHandle { stop, port, faults, simulators_only, simulator })
 }
 
 struct Head {
@@ -652,6 +669,19 @@ mod tests {
     fn finds_the_client_of_a_loopback_connection() {
         assert_eq!(parse_lsof_pid("p900\nf12\np36476\nf30\n", 900), Some(36476));
         assert_eq!(parse_lsof_pid("p900\n", 900), None);
+    }
+
+    #[test]
+    fn keeps_only_this_simulators_processes() {
+        let app = |udid: &str| {
+            format!("/Users/me/Library/Developer/CoreSimulator/Devices/{udid}/data/Containers/Bundle/Application/X/Demo.app/Demo")
+        };
+        let runtime = "/Library/Developer/CoreSimulator/Volumes/iOS_23A/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/nsurlsessiond";
+        assert!(simulator_process(&app("AAAA-1"), Some("AAAA-1")));
+        assert!(!simulator_process(&app("BBBB-2"), Some("AAAA-1")), "another simulator's app");
+        assert!(simulator_process(&app("BBBB-2"), None));
+        assert!(simulator_process(runtime, Some("AAAA-1")), "the shared runtime names no simulator");
+        assert!(!simulator_process("/Applications/Safari.app/Contents/MacOS/Safari", None));
     }
 
     #[test]

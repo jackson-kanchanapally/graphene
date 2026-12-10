@@ -38,21 +38,22 @@ pub fn api_calls(exs: &[Exchange]) -> Vec<ApiCall> {
         .collect()
 }
 
+/// Does this word look like a record's id (`42`, a UUID, `Qx7rT2kLm9pZa4WbN8c…`) rather than a name?
+pub fn id_like(seg: &str) -> bool {
+    let digits = seg.chars().filter(char::is_ascii_digit).count();
+    !seg.is_empty()
+        && (seg.chars().all(|c| c.is_ascii_digit())
+            || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+            || (seg.len() >= 12 && digits >= 4))
+}
+
 /// `https://api.x.com/v1/users/42/orders?page=2` → `api.x.com/v1/users/{id}/orders`
 pub fn endpoint(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     rest.split('/')
         .enumerate()
-        .map(|(i, seg)| {
-            let digits = seg.chars().filter(char::is_ascii_digit).count();
-            let id_like = i > 0
-                && !seg.is_empty()
-                && (seg.chars().all(|c| c.is_ascii_digit())
-                    || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-                    || (seg.len() >= 12 && digits >= 4));
-            if id_like { "{id}".to_string() } else { seg.to_string() }
-        })
+        .map(|(i, seg)| if i > 0 && id_like(seg) { "{id}".to_string() } else { seg.to_string() })
         .collect::<Vec<_>>()
         .join("/")
 }

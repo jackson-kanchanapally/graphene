@@ -28,7 +28,7 @@ use crate::session::{Session, StartOptions};
 use crate::ui::Selector;
 
 const INSTRUCTIONS: &str = "graphene tests Android/iOS apps on a real device or emulator/simulator. \
-Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (returns the analysis of the run, adds it to the results workbook .graphene/results.xlsx, optional PDF). graphene_results gives a past run's analysis or one finding's details and fix prompt. \
+Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (returns the analysis of the run, adds it to the results workbook graphene-results.xlsx, optional PDF). graphene_results gives a past run's analysis or one finding's details and fix prompt. \
 While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds an issue; ask for one (screenshot: true) when you need to see the layout. \
 Elements are referenced by the numbers shown in the latest screen listing. \
 graphene_finish says what changed since the last run of the same test (new and fixed issues, steps that broke, screens and API responses that changed, slower launches and calls): lead with regressions when you report. \
@@ -221,7 +221,7 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_finish",
-            "Finish the session: record the findings, fix prompts and backend logs, add the run to the results workbook (.graphene/results.xlsx), and return the analysis (findings grouped by root cause, new vs known, flows to repair); optionally build the PDF report. The steps you drove are saved as a replayable flow (.graphene/flows/<feature>.yaml) unless one exists.",
+            "Finish the session: record the findings, fix prompts and backend logs, add the run to the results workbook (graphene-results.xlsx), and return the analysis (findings grouped by root cause, new vs known, flows to repair); optionally build the PDF report. The steps you drove are saved as a replayable flow (.graphene/flows/<feature>.yaml) unless one exists.",
             json!({
                 "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphene.yaml report.pdf)"},
                 "feature": {"type": "string", "description": "Limit the PDF to this feature"},

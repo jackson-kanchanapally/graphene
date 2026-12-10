@@ -2,7 +2,7 @@
 
 graphene looks for `graphene.yaml`, `graphene.yml`, `.graphene.yaml` or `.graphene/graphene.yaml` (where `graphene init` puts it) in the current directory and its parents (or `--config PATH`). Every key is optional. Paths are relative to the project folder (the folder holding the config, or holding `.graphene/`).
 
-graphene keeps everything it writes in a project in the hidden `.graphene/` folder: runs, recorded flows, setup flows, the screen map and the examples. The folder has its own `.gitignore` that ignores everything in it, so nothing shows up in `git status` and your `.gitignore` is never changed. To share recorded flows with your team, add them once with `git add -f .graphene/flows`; git tracks them from then on. Projects set up before this folder existed keep using `test-findings/`, `graphene/flows/` and `graphene/setup/` while those folders exist. A commented template is in [`graphene.example.yaml`](../graphene.example.yaml).
+graphene keeps everything it writes in a project in the hidden `.graphene/` folder: runs, recorded flows, setup flows, the screen map and the examples. The folder has its own `.gitignore` that ignores everything in it, so nothing shows up in `git status` and your `.gitignore` is never changed. To share recorded flows with your team, add them once with `git add -f .graphene/flows`; git tracks them from then on. Projects set up before this folder existed keep using `test-findings/`, `graphene/flows/` and `graphene/setup/` while those folders exist, and graphene hides them from git the same way (a `.gitignore` of `*` in `test-findings/` and `graphene/`), unless git already tracks files in them because your team commits that folder. Delete that `.gitignore` to commit the folder. A commented template is in [`graphene.example.yaml`](../graphene.example.yaml).
 
 | Key | Default | Description |
 |---|---|---|
@@ -33,7 +33,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `network.passthrough_hosts` | `[]` | Tunnelled without decryption |
 | `network.slow_ms` | 3000 | Slow-response threshold |
 | `network.logcat_tags` | OkHttp tags | logcat tags to parse |
-| `network.redact_headers` | auth, cookies, api keys | Masked in saved logs |
+| `network.redact_headers` | auth, cookies, api keys | Masked in saved logs, with any header named like a credential (`X-Auth-Token`, `X-Session-Id`…) |
 | `network.ios_system_proxy` | false | Capture iOS simulator traffic even without `graphene setup-capture` (normally it turns on by itself for simulators set up with it) |
 | `network.macos_network_service` | `Wi-Fi` | Used when the active network service cannot be detected |
 | `checks.enabled` | true | |
@@ -86,7 +86,7 @@ Tokens and webhook URLs are never read from `graphene.yaml`: they come from the 
 
 | Key | Default | Description |
 |---|---|---|
-| `workbook` | `.graphene/results.xlsx` | One Excel workbook with every run (sheets Test Cases, Defects, Runs, Run History, Changes), rebuilt after each run. Empty for none. `graphene results --workbook` rebuilds it by hand |
+| `workbook` | `graphene-results.xlsx` | One Excel workbook with every run (sheets Test Cases, Defects, Runs, Run History, Changes), rebuilt after each run. In the project folder, and kept out of git through the clone's `.git/info/exclude` (with Excel's `~$` lock file) unless git already tracks or ignores it. Empty for none. `graphene results --workbook` rebuilds it by hand |
 | `markdown` | false | Also write the Markdown files of earlier versions into each run folder (`findings.md`, `findings.json`, `analysis.md`, `changes.md`, `devices.md`, `fix-prompts/`) |
 
 ## `report.pdf`

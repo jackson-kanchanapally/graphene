@@ -155,6 +155,21 @@ pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> V
     out
 }
 
+/// Whether `e` matches the selector as written, not only by containing its shorthand text.
+pub fn exact(e: &Element, sel: &Selector) -> bool {
+    sel.any.as_ref().is_none_or(|a| eq_ci(&e.text, a) || eq_ci(&e.desc, a) || id_matches(&e.id, a))
+}
+
+/// Everything the screen shows, positions included, to tell when it has stopped changing.
+pub fn fingerprint(els: &[Element]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for e in els {
+        (&e.class, &e.text, &e.desc, e.bounds).hash(&mut h);
+    }
+    h.finish()
+}
+
 pub fn find<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Option<&'a Element> {
     find_all(els, sel, screen).into_iter().next()
 }
@@ -248,6 +263,21 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tells_exact_from_partial_matches() {
+        let els = vec![el("Payment from Sam", "", true)];
+        let s = (1080, 2400);
+        let pay = Selector::any("PAY");
+        let e = find(&els, &pay, s).unwrap();
+        assert!(!exact(e, &pay));
+        assert!(exact(e, &Selector::any("payment from sam")));
+        assert!(exact(e, &Selector { contains: Some("Pay".into()), ..Default::default() }));
+        let mut moved = els.clone();
+        moved[0].bounds.y1 += 10;
+        assert_eq!(fingerprint(&els), fingerprint(&els.clone()));
+        assert_ne!(fingerprint(&els), fingerprint(&moved));
     }
 
     #[test]

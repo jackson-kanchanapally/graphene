@@ -84,7 +84,7 @@ ai:
 
 # PDF report format.
 report:
-  workbook: .graphene/results.xlsx   # every run's results in one Excel file ("" for none)
+  workbook: graphene-results.xlsx    # every run's results in one Excel file, kept out of git ("" for none)
   # markdown: true                   # also write findings.md, analysis.md… into each run folder
   pdf:
     title: "{{feature}} — Test Report"
