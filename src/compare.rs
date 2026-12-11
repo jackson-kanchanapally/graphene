@@ -23,6 +23,16 @@ pub struct ApiCall {
     /// Key paths of a JSON response (`data.items[].id`), values left out.
     #[serde(default)]
     pub shape: Vec<String>,
+    /// When the call started (ms since the epoch): which test case made it. 0 in runs from before it was kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub started_ms: u64,
+    /// The device that made it, in a run on several devices (empty otherwise).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 pub fn api_calls(exs: &[Exchange]) -> Vec<ApiCall> {
@@ -34,6 +44,8 @@ pub fn api_calls(exs: &[Exchange]) -> Vec<ApiCall> {
             status: e.status,
             duration_ms: e.duration_ms,
             shape: serde_json::from_str::<serde_json::Value>(&e.resp_body).map(|v| shape(&v)).unwrap_or_default(),
+            started_ms: e.started_ms,
+            device: String::new(),
         })
         .collect()
 }
@@ -536,6 +548,8 @@ mod tests {
             status,
             duration_ms: ms,
             shape: shape.iter().map(|s| s.to_string()).collect(),
+            started_ms: 0,
+            device: String::new(),
         };
         let base = vec![
             call("api.x/v1/me", 200, 100, &["name", "email"]),

@@ -391,7 +391,12 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
             stuck.push(st);
         }
         for fr in &r.meta.flow_runs {
-            flow_runs.push(FlowRun { first_step: fr.first_step + offset, last_step: fr.last_step + offset, ..fr.clone() });
+            flow_runs.push(FlowRun {
+                first_step: fr.first_step + offset,
+                last_step: fr.last_step + offset,
+                device: d.name.clone(),
+                ..fr.clone()
+            });
         }
         sources.extend(r.meta.sources.clone());
         for fl in &r.meta.flows {
@@ -399,7 +404,7 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
                 flows.push(fl.clone());
             }
         }
-        api.extend(crate::compare::load_api(rdir));
+        api.extend(crate::compare::load_api(rdir).into_iter().map(|a| crate::compare::ApiCall { device: d.name.clone(), ..a }));
     }
     if !by_issue.is_empty() && !split {
         let n = runs.len();
@@ -496,6 +501,9 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
     let _ = std::fs::write(dir.join("junit.xml"), crate::publish::junit(&data));
     if let Err(e) = crate::workbook::update(cfg) {
         eprintln!("note: could not update the results workbook: {e:#}");
+    }
+    if let Err(e) = crate::flowreport::write(cfg, &dir) {
+        eprintln!("note: could not write the result files per test case: {e:#}");
     }
     Ok((dir, data))
 }

@@ -232,7 +232,52 @@ struct Exec<'a> {
     /// File (relative to the run folder, or absolute) and what it shows.
     evidence: Option<(String, String)>,
     device: String,
+    /// The flow file (absolute), when it ran from one.
+    file: String,
     run: &'a Run,
+}
+
+/// One test case of a run as the workbook reports it: what the per-test-case result files (flowreport.rs) are
+/// built from, so they say the same as the Test Cases sheet.
+pub struct CaseResult {
+    /// Its Test Case ID, when it has one (set in the flow, or given by graphene in `.graphene/test-cases.json`).
+    pub id: Option<String>,
+    pub module: String,
+    pub scenario: String,
+    pub case: TestCase,
+    /// Pass, Fail, Flaky or Blocked.
+    pub status: &'static str,
+    /// The Actual Result: what went wrong, in a sentence, or "As expected."
+    pub actual: String,
+    pub defects: Vec<String>,
+    /// File (relative to the run folder, or absolute) and what it shows.
+    pub evidence: Option<(String, String)>,
+    pub device: String,
+    pub file: String,
+    /// Its steps' run step numbers, in order (setup steps left out).
+    pub steps: Vec<usize>,
+}
+
+/// The test cases of the run in `dir`, as the workbook reports them.
+pub fn case_results(cfg: &Config, dir: &Path, data: &RunData) -> Vec<CaseResult> {
+    let ids = Ids::load(&cfg.root.join(crate::config::WORKSPACE).join("test-cases.json"));
+    let run = Run { dir: dir.to_path_buf(), data: data.clone(), changes: None };
+    executions(&run)
+        .into_iter()
+        .map(|e| CaseResult {
+            id: e.case.id.clone().or_else(|| ids.ids.get(&e.key).cloned()),
+            module: e.module,
+            scenario: e.scenario,
+            case: e.case,
+            status: e.status,
+            actual: e.actual,
+            defects: e.defects,
+            evidence: e.evidence,
+            device: e.device,
+            file: e.file,
+            steps: e.steps.iter().map(|s| s.index).collect(),
+        })
+        .collect()
 }
 
 fn exec_style(status: &str) -> Style {
@@ -316,8 +361,8 @@ fn server_said(f: &Finding) -> Option<String> {
     })
 }
 
-/// A flow's steps in a run: (name, test-case fields, file, variant, steps, attempt).
-type Group<'a> = (String, TestCase, String, String, Vec<&'a StepRecord>, u32);
+/// A flow's steps in a run: (name, test-case fields, file, variant, steps, attempt, device when known).
+type Group<'a> = (String, TestCase, String, String, Vec<&'a StepRecord>, u32, String);
 
 /// The test cases a run executed, in order.
 fn executions(run: &Run) -> Vec<Exec<'_>> {
@@ -330,7 +375,7 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
             let name = s.flow.clone().unwrap_or_else(|| m.name.clone());
             match groups.last_mut() {
                 Some(g) if g.0 == name => g.4.push(s),
-                _ => groups.push((name, TestCase::default(), String::new(), String::new(), vec![s], 1)),
+                _ => groups.push((name, TestCase::default(), String::new(), String::new(), vec![s], 1, String::new())),
             }
         }
     } else {
@@ -341,15 +386,16 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
                 range.iter().copied().filter(|s| s.flow.as_deref().is_some_and(|f| f.contains(fr.name.as_str()))).collect();
             let st = if own.is_empty() { range } else { own };
             let name = st.iter().find_map(|s| s.flow.clone()).unwrap_or_else(|| fr.name.clone());
-            groups.push((name, fr.case.clone(), fr.file.clone(), fr.variant.clone(), st, fr.attempt));
+            groups.push((name, fr.case.clone(), fr.file.clone(), fr.variant.clone(), st, fr.attempt, fr.device.clone()));
         }
     }
 
     let mut out: Vec<Exec> = vec![];
-    for (name, case, file, variant, st, attempt) in groups {
-        // Several devices: steps are named "<device> · <flow>".
+    for (name, case, file, variant, st, attempt, ran_on) in groups {
+        // Several devices: steps are named "<device> · <flow>"; a split run knows which device ran each flow.
         let (device, scenario) = match name.split_once(" · ") {
             Some((d, f)) if m.mode == "devices" => (d.to_string(), f.to_string()),
+            _ if !ran_on.is_empty() => (ran_on, name.clone()),
             _ => (m.device.clone(), name.clone()),
         };
         let module = st.iter().find_map(|s| s.feature.clone()).or_else(|| m.feature.clone()).unwrap_or_else(|| "General".into());
@@ -424,6 +470,7 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
             defects: found.iter().map(|f| f.id.clone()).collect(),
             evidence,
             device,
+            file,
             run,
         });
     }

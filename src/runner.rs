@@ -273,6 +273,7 @@ pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize)
             duration_ms: t0.elapsed().as_millis() as u64,
             first_step,
             last_step: s.steps.len(),
+            device: String::new(),
         });
     }
     Ok(r)

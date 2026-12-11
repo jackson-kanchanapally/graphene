@@ -14,6 +14,7 @@ mod evidence;
 mod explore;
 mod findings;
 mod flow;
+mod flowreport;
 mod integrate;
 mod map;
 mod matrix;
@@ -239,6 +240,9 @@ enum Cmd {
         /// Rebuild the results workbook from every run and print its path
         #[arg(long)]
         workbook: bool,
+        /// One test case's result file instead: its number in the run, its Test Case ID or part of its name
+        #[arg(long, conflicts_with = "finding")]
+        flow: Option<String>,
     },
     /// After a fix: replay the flow that found an issue and mark it verified or still present
     Verify {
@@ -742,7 +746,7 @@ fn real_main(cli: Cli) -> Result<i32> {
             print!("{}", publish::publish(&cfg, &targets, &run, min_severity.as_deref(), dry_run)?);
             Ok(0)
         }
-        Cmd::Results { finding, run, workbook: rebuild } => {
+        Cmd::Results { finding, run, workbook: rebuild, flow } => {
             if rebuild {
                 match workbook::update(&cfg)? {
                     Some(p) => println!("{}", p.display()),
@@ -754,9 +758,11 @@ fn real_main(cli: Cli) -> Result<i32> {
                 Some(r) => r,
                 None => report::latest_run(&cfg, None)?,
             };
-            match finding {
-                Some(id) => println!("{}", analysis::finding_text(&run, &id)?),
-                None => println!("{}", analysis::run_text(&run)?),
+            flowreport::ensure(&cfg, &run);
+            match (finding, flow) {
+                (_, Some(which)) => println!("{}", std::fs::read_to_string(flowreport::find(&run, &which)?.0)?),
+                (Some(id), None) => println!("{}", analysis::finding_text(&run, &id)?),
+                (None, None) => println!("{}", analysis::run_text(&run)?),
             }
             Ok(0)
         }

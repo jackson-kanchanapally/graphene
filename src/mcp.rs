@@ -231,9 +231,10 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_results",
-            "Results of a finished run: its analysis (findings grouped by root cause, new vs known, flows to repair, what to re-run), or with `finding` everything about one issue: description, steps to reproduce, evidence paths, the API call and why it failed, and the fix prompt. Use it for `/graphene findings` and before fixing an issue.",
+            "Results of a finished run: its analysis (findings grouped by root cause, new vs known, flows to repair, what to re-run, and the result file of each test case), with `flow` one test case's result file (status, what went wrong, every step, its issues with evidence, its API calls, steps to repair), or with `finding` everything about one issue: description, steps to reproduce, evidence paths, the API call and why it failed, and the fix prompt. Use it for `/graphene findings`, to evaluate a run test case by test case, and before fixing an issue.",
             json!({
                 "finding": {"type": "string", "description": "Finding id, e.g. GF-003 (default: the whole run)"},
+                "flow": {"type": "string", "description": "A test case: its number in the run, its Test Case ID or part of its name"},
                 "run_dir": {"type": "string", "description": "Run folder (default: the newest run)"}
             }),
             &[]
@@ -627,9 +628,11 @@ impl Server {
                     Some(d) => PathBuf::from(d),
                     None => crate::report::latest_run(&self.cfg, None)?,
                 };
-                text(match s_arg("finding") {
-                    Some(id) => crate::analysis::finding_text(&dir, &id)?,
-                    None => crate::analysis::run_text(&dir)?,
+                crate::flowreport::ensure(&self.cfg, &dir);
+                text(match (s_arg("finding"), s_arg("flow")) {
+                    (_, Some(which)) => std::fs::read_to_string(crate::flowreport::find(&dir, &which)?.0)?,
+                    (Some(id), None) => crate::analysis::finding_text(&dir, &id)?,
+                    (None, None) => crate::analysis::run_text(&dir)?,
                 })
             }
             "graphene_verify" => {
@@ -1005,6 +1008,7 @@ impl Server {
                 if !data.findings.is_empty() || !data.meta.stuck.is_empty() {
                     msg.push_str(&format!("\n{}", crate::analysis::render(&data, crate::compare::load(&s.dir).as_ref())));
                 }
+                msg.push_str(&crate::analysis::files_section(&s.dir));
                 if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
                     let p = crate::report::build(
                         &self.cfg,

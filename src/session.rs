@@ -129,6 +129,9 @@ pub struct FlowRun {
     /// The run steps it took (1-based, inclusive): setup steps included.
     pub first_step: usize,
     pub last_step: usize,
+    /// The device it ran on, in a run on several devices (empty otherwise: the run's device).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
 }
 
 /// A flow that failed on one device and passed when retried on another.
@@ -1783,6 +1786,10 @@ impl Session {
             if let Err(e) = crate::workbook::update(&self.cfg) {
                 eprintln!("note: could not update the results workbook: {e:#}");
             }
+        }
+        // One result file per test case, for evaluating the run afterwards (after the workbook: it gives the ids).
+        if let Err(e) = crate::flowreport::write(&self.cfg, &self.dir) {
+            eprintln!("note: could not write the result files per test case: {e:#}");
         }
         Ok(data)
     }

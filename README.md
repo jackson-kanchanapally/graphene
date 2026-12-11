@@ -103,7 +103,7 @@ An AI that taps through an app one step at a time spends most of its time waitin
 |---|---|---|
 | **1. Plan** | AI | Writes flows from your code and the screen map, with no device needed |
 | **2. Run** | graphene | `graphene run .graphene/flows --split` shares the flows between every booted device, logs in once per device, and keeps going past broken steps |
-| **3. Analyse** | AI | Gets the run's analysis in one read from `graphene_finish` (or `graphene results`): issues grouped by root cause, what's new since the last run, flows to repair, and what to re-run |
+| **3. Analyse** | AI | Gets the run's analysis in one read from `graphene_finish` (or `graphene results`): issues grouped by root cause, what's new since the last run, flows to repair, and what to re-run. Then it evaluates the run one test case at a time from each test case's result file |
 
 ## What you get
 
@@ -128,12 +128,15 @@ graphene-results.xlsx                  ← open this
 └── runs/20261208-184024-checkout/
     ├── screenshots/                   ← the tapped element boxed on every failure
     ├── api/GF-001/                    ← backend issues: request, response, curl.sh
+    ├── flows/01-checkout.json         ← one result file per test case, for an AI to evaluate
     ├── run.json                       ← the run's data (comparisons, PDF, verify)
     ├── junit.xml                      ← for CI
     └── report-checkout.pdf            ← with --pdf, branded your way
 ```
 
-Your AI agent gets the same results from graphene's tools instead of files: `graphene_finish` returns the analysis, and `graphene results GF-002` (MCP: `graphene_results`) gives one issue with its fix prompt. `report.markdown: true` brings back the per-run Markdown files of earlier versions.
+Your AI agent gets the same results from graphene's tools: `graphene_finish` returns the analysis, `graphene results GF-002` (MCP: `graphene_results`) gives one issue with its fix prompt, and `graphene results --flow 3` (MCP: `graphene_results {flow}`) gives one test case's result file.
+
+Each result file (`flows/NN-<test case>.json` in the run folder) says what the Test Cases sheet says about one test case, and everything behind it, so an AI can judge a run it did not drive: status and the Actual Result first, then the failed step with the elements on screen, every step (time, screen, error, screenshot), its issues with evidence and API logs, the API calls it made, and the steps to repair. Paths are absolute. PINs and passwords stay masked. `report.markdown: true` brings back the per-run Markdown files of earlier versions.
 
 Exit codes: `0` passed · `1` issues found · `2` setup error.
 

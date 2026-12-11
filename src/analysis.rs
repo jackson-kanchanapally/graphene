@@ -24,7 +24,18 @@ pub fn write(dir: &Path, data: &RunData) -> std::io::Result<PathBuf> {
 /// The analysis of the run in `dir`, as `graphene_finish` and `graphene results` give it.
 pub fn run_text(dir: &Path) -> anyhow::Result<String> {
     let data = RunData::load(dir)?;
-    Ok(render(&data, compare::load(dir).as_ref()))
+    Ok(render(&data, compare::load(dir).as_ref()) + &files_section(dir))
+}
+
+/// The result file of each test case (flowreport.rs): what to read to evaluate the run one test case at a time.
+pub fn files_section(dir: &Path) -> String {
+    let index = crate::flowreport::index(dir);
+    if index.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n## Result per test case\n\nEach file has the test case's status and what went wrong, every step (errors, screens, screenshots), its issues with evidence and API logs, the API calls it made and the steps to repair. Read one with `graphene results --flow <number, id or name>` (`graphene_results` with `flow` for an AI agent).\n\n{index}"
+    )
 }
 
 /// Everything about one finding of the run in `dir`: what happened, how to reproduce it, its evidence (absolute
