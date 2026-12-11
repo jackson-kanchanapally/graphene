@@ -439,6 +439,16 @@ impl Server {
         for n in &sess.meta.notes {
             msg.push_str(&format!("Note: {n}\n"));
         }
+        // Saved test cases for what is being tested: replaying them takes seconds, driving step by step minutes.
+        let what = format!("{} {}", s("name").unwrap_or_default(), s("feature").unwrap_or_default());
+        let saved = crate::flow::matching(&sess.cfg.resolve(&sess.cfg.flows.dir), &what);
+        if !saved.is_empty() {
+            msg.push_str("Saved test cases that may cover this (graphene_run_flow with their path replays them, no AI needed; several paths or a folder run in one call):\n");
+            for (p, title) in saved.iter().take(8) {
+                let shown = p.strip_prefix(&sess.cfg.root).unwrap_or(p).display().to_string();
+                msg.push_str(&format!("- {shown}{}\n", if title.is_empty() { String::new() } else { format!(": {title}") }));
+            }
+        }
         if args.get("launch").and_then(Value::as_bool).unwrap_or(true) {
             let out = sess.perform(&Action::Launch { clear_state: args.get("clear_state").and_then(Value::as_bool).unwrap_or(false) });
             if let Some(e) = out.error {

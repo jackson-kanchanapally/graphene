@@ -24,6 +24,85 @@ fn prefs_file(data_copy: &std::path::Path) -> std::path::PathBuf {
     p.into()
 }
 
+/// The app's keychain items saved next to a copy of its data (SQL for the simulator's keychain database).
+fn keychain_file(data_copy: &std::path::Path) -> std::path::PathBuf {
+    let mut p = data_copy.as_os_str().to_owned();
+    p.push(".keychain.sql");
+    p.into()
+}
+
+/// A simulator keeps every app's keychain items in one SQLite database; an app's rows are told apart by their
+/// access group (`<TEAM>.<bundle id>`). The rows are encrypted with that simulator's keys, so they can only be
+/// put back on the simulator they came from, which is all a run's saved setup state needs.
+mod keychain {
+    use anyhow::{Result, bail};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    const TABLES: [&str; 4] = ["genp", "inet", "cert", "keys"];
+
+    /// The keychain database of the simulator an app's data container is in
+    /// (`…/Devices/<UDID>/data/Containers/Data/Application/<id>`).
+    pub fn db(container: &Path) -> Option<PathBuf> {
+        let s = container.to_str()?;
+        let root = &s[..s.find("/data/Containers/")?];
+        Some(PathBuf::from(format!("{root}/data/Library/Keychains/keychain-2-debug.db"))).filter(|p| p.is_file())
+    }
+
+    /// The rows of the app's own access groups. `None` for an id that is not a plain bundle id.
+    pub fn rows_of(app: &str) -> Option<String> {
+        (!app.is_empty() && app.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            .then(|| format!("(agrp = '{app}' OR agrp LIKE '%.{app}')"))
+    }
+
+    fn sqlite(db: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
+        use std::io::Write;
+        let mut child = Command::new("sqlite3")
+            .args(["-cmd", ".timeout 5000"])
+            .arg(db)
+            .args(args)
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let (Some(text), Some(mut w)) = (input, child.stdin.take()) {
+            w.write_all(text.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("sqlite3: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The app's keychain rows as SQL `INSERT`s.
+    pub fn save(db: &Path, app: &str) -> Result<String> {
+        let Some(rows) = rows_of(app) else { bail!("not a bundle id: {app}") };
+        let mut sql = String::new();
+        for t in TABLES {
+            sql.push_str(&sqlite(db, &[&format!(".mode insert {t}"), &format!("SELECT * FROM {t} WHERE {rows}")], None)?);
+        }
+        Ok(sql)
+    }
+
+    /// The script that replaces the app's keychain rows with saved ones, in one transaction.
+    pub fn restore_script(app: &str, saved: &str) -> Option<String> {
+        let rows = rows_of(app)?;
+        let mut sql = String::from("BEGIN;\n");
+        for t in TABLES {
+            sql.push_str(&format!("DELETE FROM {t} WHERE {rows};\n"));
+        }
+        sql.push_str(saved);
+        sql.push_str("\nCOMMIT;\n");
+        Some(sql)
+    }
+
+    pub fn restore(db: &Path, app: &str, saved: &str) -> Result<()> {
+        let Some(script) = restore_script(app, saved) else { bail!("not a bundle id: {app}") };
+        sqlite(db, &[], Some(&script)).map(|_| ())
+    }
+}
+
 /// idb_companion on PATH or in a Homebrew prefix (GUI-launched harnesses may not have /opt/homebrew/bin on PATH).
 pub fn idb_companion() -> Option<std::path::PathBuf> {
     util::which("idb_companion")
@@ -46,6 +125,11 @@ fn idb_command() -> Command {
 }
 
 const IDB_SERVER: &str = include_str!("idb_server.py");
+
+/// An idb error that means its companion lost the simulator (it restarted since the companion started).
+fn stale_companion(err: &str) -> bool {
+    err.contains("has been invalidated") || err.contains("Failed to connect to companion")
+}
 
 /// One long-lived Python process that runs idb commands (see idb_server.py): ~0.05 s a command instead of ~0.25 s.
 struct IdbServer {
@@ -267,6 +351,29 @@ impl Ios {
     }
 
     fn idb(&mut self, args: &[&str]) -> Result<String> {
+        match self.idb_once(args) {
+            Err(e) if stale_companion(&format!("{e:#}")) => {
+                self.reset_companion();
+                self.idb_once(args)
+            }
+            r => r,
+        }
+    }
+
+    /// idb_companion keeps its link to a simulator after the simulator shuts down and boots again: every tap
+    /// then fails ("… connection … has been invalidated"). Stop this simulator's companion and make idb forget
+    /// it, so the next command starts a fresh one (~8 s, once).
+    fn reset_companion(&mut self) {
+        let udid = self.info.id.clone();
+        if let Ok(o) = Command::new("pgrep").args(["-f", &format!("idb_companion --udid {udid}")]).output() {
+            for pid in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+        }
+        let _ = idb_command().args(["disconnect", &udid]).output();
+    }
+
+    fn idb_once(&mut self, args: &[&str]) -> Result<String> {
         if util::which("idb").is_none() || idb_companion().is_none() {
             bail!("{IDB_HINT}");
         }
@@ -522,6 +629,14 @@ impl Device for Ios {
         if self.simctl(&["spawn", &id, "defaults", "export", app, &prefs.to_string_lossy()]).is_err() {
             let _ = std::fs::remove_file(&prefs);
         }
+        // Sign-in tokens usually live in the keychain, which is not in the data folder.
+        let kc = keychain_file(to);
+        match keychain::db(&data).map(|db| keychain::save(&db, app)) {
+            Some(Ok(sql)) => std::fs::write(&kc, sql)?,
+            _ => {
+                let _ = std::fs::remove_file(&kc);
+            }
+        }
         Ok(true)
     }
 
@@ -536,6 +651,12 @@ impl Device for Ios {
             self.simctl(&["spawn", &id, "defaults", "import", app, &prefs.to_string_lossy()])?;
         } else {
             let _ = self.simctl(&["spawn", &id, "defaults", "delete", app]);
+        }
+        // The keychain as the setup left it (an earlier flow may have signed out). The simulator's security
+        // daemon is restarted so it serves the restored items, not what it remembers; it starts again on demand.
+        if let (Ok(saved), Some(db)) = (std::fs::read_to_string(keychain_file(from)), keychain::db(&data)) {
+            keychain::restore(&db, app, &saved)?;
+            let _ = self.simctl(&["spawn", &id, "launchctl", "stop", "com.apple.securityd"]);
         }
         Ok(true)
     }
@@ -659,8 +780,7 @@ impl Device for Ios {
         // are saved and put back afterwards (see network/macproxy.rs).
         match port {
             Some(p) if self.system_proxy.is_none() => {
-                let fallback = std::env::var("GRAPHENE_MACOS_NETWORK_SERVICE").unwrap_or_else(|_| "Wi-Fi".into());
-                self.system_proxy = Some(crate::network::macproxy::SystemProxy::enable(p, &fallback)?);
+                self.system_proxy = Some(crate::network::macproxy::SystemProxy::enable(p, &crate::network::macproxy::fallback_service())?);
             }
             Some(_) => {}
             None => {
@@ -691,6 +811,48 @@ impl Device for Ios {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_a_companion_that_lost_its_simulator() {
+        assert!(stale_companion(
+            "idb ui tap 195 451 failed: The dtuhidd connection (com.apple.coredevice.feature.remote.hid.digitizer) has been invalidated; events sent on it would be discarded"
+        ));
+        assert!(stale_companion("Failed to connect to companion at address DomainSocketAddress(path='/tmp/idb/X_companion.sock')"));
+        assert!(!stale_companion("idb ui tap failed: element not found"));
+    }
+
+    #[test]
+    fn puts_back_only_the_apps_keychain_items() {
+        assert_eq!(keychain::rows_of("x'; DROP TABLE genp; --"), None);
+        let container = std::path::Path::new("/Users/me/Library/Developer/CoreSimulator/Devices/AAAA/data/Containers/Data/Application/B");
+        assert_eq!(keychain::db(container), None, "no database there");
+        if util::which("sqlite3").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("graphene-kc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("keychain-2-debug.db");
+        let _ = std::fs::remove_file(&db);
+        let sql = |q: &str| {
+            let out = Command::new("sqlite3").arg(&db).arg(q).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        for t in ["genp", "inet", "cert", "keys"] {
+            sql(&format!("CREATE TABLE {t}(rowid INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB, agrp TEXT NOT NULL)"));
+        }
+        sql("INSERT INTO genp(data, agrp) VALUES (X'0102', 'TEAM1.com.example.shop'), (X'09', 'apple'), (X'03', 'com.example.shop')");
+        let saved = keychain::save(&db, "com.example.shop").unwrap();
+        // A flow signs out (its items go) and signs in again (a new one), while another app's item changes.
+        sql("DELETE FROM genp WHERE agrp LIKE '%com.example.shop'; INSERT INTO genp(data, agrp) VALUES (X'FF', 'TEAM1.com.example.shop')");
+        sql("UPDATE genp SET data = X'0A' WHERE agrp = 'apple'");
+        keychain::restore(&db, "com.example.shop", &saved).unwrap();
+        assert_eq!(
+            sql("SELECT group_concat(rowid || ':' || hex(data) || ':' || agrp, ' ') FROM genp ORDER BY rowid"),
+            "1:0102:TEAM1.com.example.shop 2:0A:apple 3:03:com.example.shop"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_idb() {

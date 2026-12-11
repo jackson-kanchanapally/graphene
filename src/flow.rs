@@ -522,9 +522,62 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Saved YAML flows in `dir` that look like they test `what` (a run's name and feature): one of its words appears in
+/// a flow's file name, `name` or `feature`. Each with a one-line title. Used to point an agent at test cases it can
+/// replay instead of driving the app step by step.
+pub fn matching(dir: &Path, what: &str) -> Vec<(PathBuf, String)> {
+    const IGNORE: &[&str] = &["then", "with", "from", "into", "test", "tests", "flow", "flows", "session", "screen", "graphene", "check"];
+    let words: Vec<String> = what
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4 && !IGNORE.contains(w))
+        .map(|w| w.trim_end_matches('s').to_string())
+        .collect();
+    if words.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![];
+    for f in collect_files(&[dir.to_path_buf()]) {
+        if !matches!(f.extension().and_then(|x| x.to_str()), Some("yaml" | "yml")) {
+            continue;
+        }
+        let Ok(v) = std::fs::read_to_string(&f).map(|t| serde_yaml::from_str::<Value>(&t).unwrap_or(Value::Null)) else { continue };
+        let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (name, feature) = (field("name"), field("feature"));
+        let stem = f.file_stem().map(|x| x.to_string_lossy().replace(['-', '_'], " ")).unwrap_or_default();
+        let text = format!("{stem} {name} {feature}").to_lowercase();
+        if words.iter().any(|w| text.contains(w.as_str())) {
+            let title = match (name.is_empty(), feature.is_empty()) {
+                (false, false) => format!("{name} [{feature}]"),
+                (false, true) => name,
+                (true, false) => format!("[{feature}]"),
+                (true, true) => String::new(),
+            };
+            out.push((f, title));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_saved_flows_for_a_test() {
+        let dir = std::env::temp_dir().join(format!("graphene-match-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("setup")).unwrap();
+        std::fs::write(dir.join("order-history.yaml"), "name: Open past orders\nfeature: Orders\nsteps: [launch]\n").unwrap();
+        std::fs::write(dir.join("login.yaml"), "name: Sign in\nfeature: Auth\nsteps: [launch]\n").unwrap();
+        std::fs::write(dir.join("setup/history.yaml"), "name: Setup\nsteps: [launch]\n").unwrap();
+        let names = |what: &str| -> Vec<String> {
+            matching(&dir, what).iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(names("Check Orders, then Order History"), vec!["order-history.yaml"]);
+        assert!(names("Check the screen").is_empty(), "generic words match nothing");
+        assert!(names("Payments").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_case_fields() {

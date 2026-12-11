@@ -4,7 +4,12 @@
 //! that restores them if graphene is killed (Ctrl-C, `kill -9`, a closed terminal).
 //!
 //! While the system proxy points at graphene, only simulator connections are decrypted, recorded or slowed
-//! down; the Mac's own apps are tunnelled untouched (see `proxy::Ctx::is_simulator_client`).
+//! down; the Mac's own apps are tunnelled untouched (see `proxy::Ctx::client`).
+//!
+//! Several runs can capture at once, each its own simulator. Every capturing run registers its simulator and
+//! proxy port (`~/.graphene/capture/<udid>.json`). The run that has the system proxy hands each connection from
+//! another registered simulator to that run's proxy, which records it and applies its own network faults. The
+//! other runs wait on standby and one of them takes the system proxy over when its owner finishes.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -42,6 +47,56 @@ pub fn home() -> PathBuf {
 
 fn restore_file() -> PathBuf {
     home().join("proxy-restore.json")
+}
+
+/// The network service to use when the one carrying the default route cannot be found.
+pub fn fallback_service() -> String {
+    std::env::var("GRAPHENE_MACOS_NETWORK_SERVICE").unwrap_or_else(|_| "Wi-Fi".into())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Capturing {
+    pid: u32,
+    port: u16,
+}
+
+fn capture_file(udid: &str) -> PathBuf {
+    home().join("capture").join(format!("{udid}.json"))
+}
+
+/// A run capturing a simulator's API calls on a proxy port; unregisters when dropped.
+pub struct Registration {
+    file: PathBuf,
+}
+
+/// Register this run as the one capturing `udid` on `port`, so whichever run has the system proxy hands it that
+/// simulator's connections.
+pub fn register(udid: &str, port: u16) -> Result<Registration> {
+    let file = capture_file(udid);
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&file, serde_json::to_vec(&Capturing { pid: std::process::id(), port })?)?;
+    Ok(Registration { file })
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // Only our own entry: a later run on the same simulator may have registered since.
+        let ours = std::fs::read_to_string(&self.file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Capturing>(&t).ok())
+            .is_some_and(|c| c.pid == std::process::id());
+        if ours {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+}
+
+/// The proxy port of the live run capturing `udid`, if any.
+pub fn capture_port(udid: &str) -> Option<u16> {
+    let c: Capturing = serde_json::from_str(&std::fs::read_to_string(capture_file(udid)).ok()?).ok()?;
+    alive(c.pid).then_some(c.port)
 }
 
 /// Marks a simulator whose keychain trusts graphene's CA (`graphene setup-capture` / `graphene ca --install`):
@@ -172,23 +227,29 @@ impl SystemProxy {
             eprintln!("note: {n}");
         }
         let file = restore_file();
-        if let Ok(t) = std::fs::read_to_string(&file) {
-            if let Ok(s) = serde_json::from_str::<Snapshot>(&t) {
-                if alive(s.pid) {
-                    bail!("another graphene run (pid {}) is capturing iOS traffic through the Mac's proxy; run one at a time", s.pid);
-                }
-            }
+        if let Some(pid) = owner() {
+            bail!("another graphene run (process {pid}) has the Mac's proxy");
         }
         let service = active_service(fallback_service);
         let snapshot = read(&service)?;
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&file, serde_json::to_vec_pretty(&snapshot)?)?;
+        // Created, never overwritten: of two runs starting at once, one gets the proxy and the other waits.
+        {
+            use std::io::Write;
+            let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("another graphene run has the Mac's proxy"),
+                Err(e) => return Err(e.into()),
+            };
+            f.write_all(&serde_json::to_vec_pretty(&snapshot)?)?;
+        }
 
         // The watchdog: once graphene's process is gone, put the settings back if graphene did not.
         let script = format!(
-            "trap '' INT HUP TERM; while kill -0 {pid} 2>/dev/null; do sleep 1; done; if [ -f {f} ]; then {cmds} && rm -f {f}; fi",
+            // Only while the file is still this run's: a run on standby may already have taken the proxy over.
+            "trap '' INT HUP TERM; while kill -0 {pid} 2>/dev/null; do sleep 1; done; if grep -Eq '\"pid\": {pid}([^0-9]|$)' {f} 2>/dev/null; then {cmds} && rm -f {f}; fi",
             pid = std::process::id(),
             f = sh_quote(&file.display().to_string()),
             cmds = restore_commands(&snapshot)

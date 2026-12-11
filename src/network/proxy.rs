@@ -46,7 +46,8 @@ pub struct ProxyHandle {
     /// Mac's system proxy: the Mac's own apps don't trust graphene's CA and must pass through untouched).
     pub simulators_only: Arc<AtomicBool>,
     /// With `simulators_only`: the one simulator (UDID) whose traffic is this run's. Simulators share the Mac's
-    /// proxy, so another simulator's calls pass through here too, and are passed through untouched.
+    /// proxy, so another simulator's calls come here too: they go to the proxy of the run capturing that
+    /// simulator (macproxy's registry), or pass through untouched when no run does.
     pub simulator: Arc<Mutex<Option<String>>>,
 }
 
@@ -144,39 +145,79 @@ struct Ctx {
     faults: Arc<Mutex<Faults>>,
     simulators_only: Arc<AtomicBool>,
     simulator: Arc<Mutex<Option<String>>>,
-    /// Process id → is it a process of this run's iOS simulator.
-    sim_pids: Mutex<HashMap<u32, bool>>,
+    /// Process id → the simulator it runs in (see `process_simulator`).
+    sim_pids: Mutex<HashMap<u32, Option<Option<String>>>>,
     port: u16,
 }
 
+/// Who a connection to the proxy comes from, in system proxy mode.
+#[derive(Debug, PartialEq)]
+enum Client {
+    /// One of the Mac's own apps, or a simulator nobody captures: tunnelled untouched.
+    Mac,
+    /// This run's simulator.
+    Ours,
+    /// A simulator another run captures, on this proxy port: the connection is handed to it.
+    Other(u16),
+}
+
 impl Ctx {
-    /// Does this connection come from a process running in this run's iOS simulator? (macOS: the client end of a
-    /// loopback connection is found with `lsof`, its program path with `ps`.)
-    fn is_simulator_client(&self, client_port: u16) -> bool {
-        let Some(pid) = loopback_client_pid(client_port, self.port) else { return false };
-        if let Some(&known) = self.sim_pids.lock().unwrap().get(&pid) {
-            return known;
-        }
-        let path = std::process::Command::new("ps")
-            .args(["-o", "comm=", "-p", &pid.to_string()])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-        let sim = simulator_process(&path, self.simulator.lock().unwrap().as_deref());
-        self.sim_pids.lock().unwrap().insert(pid, sim);
-        sim
+    /// Who this connection comes from. (macOS: the client end of a loopback connection is found with `lsof`, its
+    /// program and parents with `ps`.)
+    fn client(&self, client_port: u16) -> Client {
+        let Some(pid) = loopback_client_pid(client_port, self.port) else { return Client::Mac };
+        let known = self.sim_pids.lock().unwrap().get(&pid).cloned();
+        let sim = known.unwrap_or_else(|| {
+            let sim = process_simulator(pid);
+            self.sim_pids.lock().unwrap().insert(pid, sim.clone());
+            sim
+        });
+        let own = self.simulator.lock().unwrap().clone();
+        classify(sim, own.as_deref(), self.port, super::macproxy::capture_port)
     }
 }
 
-/// Is the program at `path` one of a simulator's, and if `udid` is given, that simulator's? An app's binary lives
-/// in its simulator's folder (`…/CoreSimulator/Devices/<UDID>/…`); a program of the shared runtime names no
-/// simulator and is taken as ours.
-fn simulator_process(path: &str, udid: Option<&str>) -> bool {
-    path.contains("/CoreSimulator/")
-        && match (udid, path.split_once("/CoreSimulator/Devices/")) {
-            (Some(u), Some((_, rest))) => rest.starts_with(u),
-            _ => true,
+fn classify(sim: Option<Option<String>>, own: Option<&str>, port: u16, capture_port: impl Fn(&str) -> Option<u16>) -> Client {
+    match sim {
+        None => Client::Mac,
+        // A simulator process whose simulator is not known is taken as ours.
+        Some(None) => Client::Ours,
+        Some(Some(u)) if own.is_none_or(|o| o == u) => Client::Ours,
+        Some(Some(u)) => match capture_port(&u) {
+            Some(p) if p != port => Client::Other(p),
+            _ => Client::Mac,
+        },
+    }
+}
+
+/// The simulator a process runs in: `Some(Some(udid))`, `Some(None)` for a simulator process whose simulator
+/// cannot be told, `None` for a process of the Mac. An app's binary lives in its simulator's folder
+/// (`…/CoreSimulator/Devices/<UDID>/…`); a daemon of the shared runtime (nsurlsessiond) does not, but its parent
+/// `launchd_sim` names that folder.
+fn process_simulator(pid: u32) -> Option<Option<String>> {
+    let mut pid = pid;
+    let mut sim = false;
+    for _ in 0..6 {
+        let out = std::process::Command::new("ps").args(["-o", "ppid=,args=", "-p", &pid.to_string()]).output().ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let (ppid, args) = line.split_once(' ').unwrap_or((&line, ""));
+        if let Some(u) = simulator_in(args) {
+            return Some(Some(u.to_string()));
         }
+        sim |= args.contains("/CoreSimulator/");
+        match ppid.trim().parse::<u32>() {
+            Ok(p) if p > 1 => pid = p,
+            _ => break,
+        }
+    }
+    sim.then_some(None)
+}
+
+/// The simulator UDID in a program path or command line (`…/CoreSimulator/Devices/<UDID>/…`).
+fn simulator_in(args: &str) -> Option<&str> {
+    let rest = args.split_once("/CoreSimulator/Devices/")?.1;
+    let udid = rest.split('/').next()?;
+    (udid.len() >= 8 && udid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then_some(udid)
 }
 
 /// The process owning the client end of a loopback connection to the proxy, from `lsof` (netstat's pid
@@ -373,7 +414,13 @@ fn split_host_port(s: &str, default: u16) -> (String, u16) {
 fn handle_client(s: TcpStream, ctx: Arc<Ctx>) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
     // Traffic of the Mac's own apps (system proxy mode) is passed through: not decrypted, recorded or slowed.
-    let ours = !ctx.simulators_only.load(Ordering::SeqCst) || s.peer_addr().is_ok_and(|a| ctx.is_simulator_client(a.port()));
+    // Another run's simulator goes, untouched, to that run's proxy.
+    let ours = !ctx.simulators_only.load(Ordering::SeqCst)
+        || match s.peer_addr().map(|a| ctx.client(a.port())).unwrap_or(Client::Mac) {
+            Client::Ours => true,
+            Client::Mac => false,
+            Client::Other(port) => return tunnel(s, "127.0.0.1", port),
+        };
     if ours && ctx.faults.lock().unwrap().offline {
         // Close without answering: to the app this looks like no network.
         let _ = s.shutdown(Shutdown::Both);
@@ -672,16 +719,28 @@ mod tests {
     }
 
     #[test]
-    fn keeps_only_this_simulators_processes() {
-        let app = |udid: &str| {
-            format!("/Users/me/Library/Developer/CoreSimulator/Devices/{udid}/data/Containers/Bundle/Application/X/Demo.app/Demo")
+    fn hands_another_runs_simulator_to_its_proxy() {
+        let registered = |u: &str| match u {
+            "BBBB-2222" => Some(8081),
+            "AAAA-1111" => Some(8080),
+            _ => None,
         };
-        let runtime = "/Library/Developer/CoreSimulator/Volumes/iOS_23A/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/nsurlsessiond";
-        assert!(simulator_process(&app("AAAA-1"), Some("AAAA-1")));
-        assert!(!simulator_process(&app("BBBB-2"), Some("AAAA-1")), "another simulator's app");
-        assert!(simulator_process(&app("BBBB-2"), None));
-        assert!(simulator_process(runtime, Some("AAAA-1")), "the shared runtime names no simulator");
-        assert!(!simulator_process("/Applications/Safari.app/Contents/MacOS/Safari", None));
+        let sim = |u: &str| Some(Some(u.to_string()));
+        assert_eq!(classify(sim("AAAA-1111"), Some("AAAA-1111"), 8080, registered), Client::Ours);
+        assert_eq!(classify(sim("BBBB-2222"), Some("AAAA-1111"), 8080, registered), Client::Other(8081));
+        assert_eq!(classify(sim("CCCC-3333"), Some("AAAA-1111"), 8080, registered), Client::Mac, "nobody captures it");
+        assert_eq!(classify(None, Some("AAAA-1111"), 8080, registered), Client::Mac);
+        assert_eq!(classify(Some(None), Some("AAAA-1111"), 8080, registered), Client::Ours);
+        assert_eq!(classify(sim("BBBB-2222"), None, 8080, registered), Client::Ours, "no simulator set: every one is ours");
+    }
+
+    #[test]
+    fn reads_the_simulator_from_a_path_or_launchd_sim() {
+        let app = "/Users/me/Library/Developer/CoreSimulator/Devices/0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9/data/Containers/Bundle/Application/X/Demo.app/Demo";
+        assert_eq!(simulator_in(app), Some("0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9"));
+        let launchd = "launchd_sim /Users/me/Library/Developer/CoreSimulator/Devices/AAAA1111-2222/data/var/run/launchd_bootstrap.plist";
+        assert_eq!(simulator_in(launchd), Some("AAAA1111-2222"));
+        assert_eq!(simulator_in("/Library/Developer/CoreSimulator/Volumes/iOS_23F77/usr/libexec/nsurlsessiond"), None);
     }
 
     #[test]

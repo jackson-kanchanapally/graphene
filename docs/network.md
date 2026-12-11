@@ -33,7 +33,7 @@ It trusts graphene's CA in the simulator and remembers that it did. From then on
 - Simulators share the Mac's network, so graphene points the Mac's HTTP and HTTPS proxy at itself for the length of the run, on the active network service (Wi-Fi, Ethernet…).
 - Only simulator traffic is captured. graphene checks which process opened each connection; connections from other Mac apps (your browser, Slack…) are passed straight through, never decrypted or recorded. Local addresses (`localhost`, `*.local`, `127.0.0.1`, `169.254/16`) bypass the proxy entirely.
 - The Mac's proxy settings are saved before the change and put back exactly when the run ends. If graphene is killed or crashes, a small watchdog process restores them within a few seconds. If even that was stopped (say, the Mac lost power), the next graphene command restores them. `graphene doctor` shows whether a restore is pending and which simulators are set up.
-- Running several simulators at once, only one captures, and it records only its own simulator's calls: the others' traffic passes through untouched, and they run without capture rather than mixing their traffic.
+- Several simulators can capture at once, each in its own run. The run that has the Mac's proxy keeps its own simulator's calls and hands each other simulator's connections to the run testing that simulator (runs register in `~/.graphene/capture/`), which records them and applies its own `network:` conditions. A simulator no run is testing passes through untouched. When the run with the proxy ends, one of the others takes it over within a second.
 
 If the Mac's proxy cannot be changed (for example, a managed Mac), the run continues without capture and its notes say why.
 

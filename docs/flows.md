@@ -151,7 +151,7 @@ The first flow that names `logged-in` runs the setup flow. graphene then saves t
 - If the setup flow fails, the flows that need it are skipped with that reason, without trying it again.
 - Saved states only live for the run. Each device of a split run (`--split`) makes its own.
 - Saving app data works on iOS simulators (the app's data folder and its settings) and on Android for debug builds (through `run-as`). On release builds and physical iPhones, graphene says so and runs the setup steps before each flow instead.
-- On iOS simulators the keychain is not part of the saved state. An app that keeps its sign-in token in the keychain stays signed in, but a flow that signs out also signs out the flows after it; the check above then runs the setup again.
+- On iOS simulators the app's keychain items are saved and put back too (the items of its own access groups, `<TEAM>.<bundle id>`), so a flow that signs out does not sign out the flows after it. Items in a keychain group shared with other apps under another name are not included.
 
 ## Self-healing
 

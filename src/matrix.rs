@@ -64,14 +64,6 @@ pub fn resolve(cfg: &Config, spec: &str, platform: Option<Platform>) -> Result<V
     Ok(out)
 }
 
-/// Simulators capture API calls through the Mac's one system proxy: only one of them can at a time.
-pub fn captures_via_mac_proxy(cfg: &Config, d: &DeviceInfo) -> bool {
-    d.platform == Platform::Ios
-        && d.kind == "simulator"
-        && cfg.network.capture != crate::config::CaptureMode::Off
-        && (cfg.network.ios_system_proxy || crate::network::macproxy::ca_marker(&d.id).is_file())
-}
-
 /// The command line with the device and platform options taken out (each device gets its own).
 fn args_without_device() -> Vec<String> {
     let mut out = vec![];
@@ -121,9 +113,6 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
     let exe = std::env::current_exe()?;
     let base_args = args_without_device();
     let has_json = base_args.iter().any(|a| a == "--json");
-    let captures = |d: &DeviceInfo| captures_via_mac_proxy(cfg, d);
-    let capturing: Vec<&DeviceInfo> = devices.iter().filter(|d| captures(d)).collect();
-    let ios_proxy = capturing.len() > 1;
     if !json_out {
         eprintln!(
             "graphene · {} devices{}: {}",
@@ -131,12 +120,6 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             if split { ", flows split between them" } else { "" },
             devices.iter().map(|d| format!("{} ({})", d.name, d.platform)).collect::<Vec<_>>().join(", ")
         );
-        if ios_proxy {
-            eprintln!(
-                "note: the iOS simulators share the Mac's network, so only {} captures API calls.",
-                capturing.first().map(|d| d.name.as_str()).unwrap_or("one")
-            );
-        }
     }
     let mut handles = vec![];
     for (i, d) in devices.iter().enumerate() {
@@ -154,9 +137,6 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             .env("GRAPHENE_PROXY_PORT", (cfg.network.proxy_port + i as u16).to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if ios_proxy && captures(d) && capturing.first().is_some_and(|f| f.id != d.id) {
-            cmd.env("GRAPHENE_NO_NETWORK", "1");
-        }
         let mut child = cmd.spawn()?;
         let label = d.name.clone();
         let quiet = json_out;

@@ -439,11 +439,63 @@ pub struct NetworkCapture {
     seen: usize,
     pub mode: String,
     pub notes: Vec<String>,
+    /// iOS simulator: this run is the one capturing its simulator (other runs' proxies hand it its connections).
+    registration: Option<macproxy::Registration>,
+    /// iOS simulator while another run has the Mac's proxy: waits to take it over.
+    standby: Option<Standby>,
+}
+
+/// Waits for the run that has the Mac's proxy to finish, then points the proxy at this run's port. Meanwhile the
+/// owner hands this run's simulator connections over, so nothing is missed but the second or so in between.
+struct Standby {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Standby {
+    #[cfg(feature = "proxy")]
+    fn start(port: u16, simulators_only: Arc<std::sync::atomic::AtomicBool>) -> Standby {
+        use std::sync::atomic::Ordering;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quit = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut held = None;
+            while !quit.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if held.is_none() && macproxy::owner().is_none() {
+                    if let Ok(sp) = macproxy::SystemProxy::enable(port, &macproxy::fallback_service()) {
+                        // Now the Mac's apps and other simulators reach this proxy too: keep to our own.
+                        simulators_only.store(true, Ordering::SeqCst);
+                        held = Some(sp);
+                    }
+                }
+            }
+            drop(held); // puts the Mac's settings back
+        });
+        Standby { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl NetworkCapture {
     pub fn off() -> Self {
-        NetworkCapture { source: Source::Off, store: Default::default(), seen: 0, mode: "off".into(), notes: vec![] }
+        NetworkCapture {
+            source: Source::Off,
+            store: Default::default(),
+            seen: 0,
+            mode: "off".into(),
+            notes: vec![],
+            registration: None,
+            standby: None,
+        }
     }
 
     pub fn start(cfg: &NetworkConfig, device: &mut dyn Device) -> Result<Self> {
@@ -474,31 +526,41 @@ impl NetworkCapture {
                 #[cfg(feature = "proxy")]
                 {
                     let sim = device.info().kind == "simulator";
-                    // Simulators share the Mac's one system proxy: while another graphene process has it, this
-                    // session runs without API capture rather than taking it over.
-                    if platform == Platform::Ios && sim {
-                        if let Some(pid) = macproxy::owner() {
-                            nc.notes.push(format!(
-                                "API capture is off for this run: another graphene session (process {pid}) is capturing simulator traffic through the Mac's proxy, which all simulators share."
-                            ));
-                            return Ok(nc);
-                        }
-                    }
                     let (handle, port) = start_proxy(cfg, nc.store.clone())?;
                     if port != cfg.proxy_port {
                         nc.notes
                             .push(format!("Proxy port {} is in use (another graphene run?): capturing on port {port}.", cfg.proxy_port));
                     }
+                    let udid = device.info().id.clone();
                     if platform == Platform::Ios && !sim {
                         nc.notes.push("Proxy running but a physical iPhone's traffic is not routed through it: set the iPhone's Wi-Fi proxy to this Mac (port {}) and trust the CA (`graphene ca`).".replace("{}", &port.to_string()));
-                    } else if let Err(e) = device.set_proxy(Some(port)) {
-                        nc.notes.push(format!("Could not set device proxy: {e:#}"));
-                    } else if platform == Platform::Ios {
-                        // The Mac's own traffic now goes through graphene too: leave it alone.
-                        // …and so do the other simulators': record this one's only.
-                        *handle.simulator.lock().unwrap() = Some(device.info().id.clone());
-                        handle.simulators_only.store(true, std::sync::atomic::Ordering::SeqCst);
-                        if !macproxy::ca_marker(&device.info().id).is_file() {
+                    } else if platform != Platform::Ios {
+                        if let Err(e) = device.set_proxy(Some(port)) {
+                            nc.notes.push(format!("Could not set device proxy: {e:#}"));
+                        }
+                    } else {
+                        // Simulators share the Mac's one system proxy. This run records its own simulator's calls
+                        // only; the run that has the proxy hands this one its simulator's connections.
+                        *handle.simulator.lock().unwrap() = Some(udid.clone());
+                        nc.registration = macproxy::register(&udid, port).ok();
+                        let took = match macproxy::owner() {
+                            None => device.set_proxy(Some(port)),
+                            Some(pid) => Err(anyhow::anyhow!("another graphene run (process {pid}) has the Mac's proxy")),
+                        };
+                        match (took, macproxy::owner()) {
+                            // The Mac's own traffic now goes through graphene too: leave it alone.
+                            (Ok(()), _) => handle.simulators_only.store(true, std::sync::atomic::Ordering::SeqCst),
+                            // Another run has it (or took it just now): its proxy sends this simulator's calls here,
+                            // and this run takes the proxy over when that run ends.
+                            (Err(_), Some(pid)) if nc.registration.is_some() => {
+                                nc.notes.push(format!(
+                                    "Another graphene run (process {pid}) has the Mac's proxy: it passes this simulator's API calls on to this run."
+                                ));
+                                nc.standby = Some(Standby::start(port, handle.simulators_only.clone()));
+                            }
+                            (Err(e), _) => nc.notes.push(format!("Could not set device proxy: {e:#}")),
+                        }
+                        if !macproxy::ca_marker(&udid).is_file() {
                             nc.notes.push(
                                 "HTTPS calls show up only once the simulator trusts graphene's CA: run `graphene setup-capture` once."
                                     .into(),
@@ -558,6 +620,8 @@ impl NetworkCapture {
     }
 
     pub fn stop(&mut self, device: &mut dyn Device) {
+        self.standby = None;
+        self.registration = None;
         #[cfg(feature = "proxy")]
         if let Source::Proxy(h) = &mut self.source {
             let _ = device.set_proxy(None);

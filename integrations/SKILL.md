@@ -98,6 +98,7 @@ The PDF is built from the newest run that tested the feature; graphene finds it 
 
 Each tool call costs model time, which is slower than graphene itself.
 
+- `graphene_start` lists saved test cases that may cover what you are testing. Run those first, all in one `graphene_run_flow` call, and drive by hand only what they do not cover.
 - Write flows and run them in one call instead of driving step by step. Known steps (from the map, the code, the current screen or an earlier run) go in **one** call: `graphene_run_flow` with a path or inline `yaml`, or `graphene_test_scenario` with clear steps. A wait is built in.
 - Many flows: `graphene_run_suite` splits them between every booted device and runs them in parallel.
 - `graphene_act` already returns the new screen, so do not call `graphene_screen` after it.

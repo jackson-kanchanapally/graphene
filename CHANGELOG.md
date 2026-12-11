@@ -23,6 +23,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
   - Text recognition (for text missing from the accessibility tree) runs only once a screen has settled, once per screen, not straight after a tap while the next screen loads. That read was what made "wait for the home screen" steps take 20-40 s when Vision was cold or busy with another run; they now take about as long as the screen does.
   - When Vision fails on the Neural Engine (two runs reading text at once), the retry runs on the CPU.
   - `graphene_act` returns a screenshot for a failed step or a serious finding, not for every small-touch-target or cut-off-text finding, so AI turns stay small. Those findings still come back as text.
+- Several iOS simulators testing at once each capture their own API calls. Before, only the first did and the others ran without capture. The run that has the Mac's proxy hands each other simulator's connections to the run testing it, and when that run ends another takes the proxy over. Only one run at a time can claim the Mac's proxy now, and a crashed run's watchdog no longer undoes the settings of the run that took over.
+- `setup:` on iOS simulators also saves and restores the app's keychain items, where sign-in tokens usually are, so a flow that signs out no longer signs out the flows after it.
 - An API failure whose URL carries a per-call id (`/pay/Qx7rT2kL…`) is recognised as the same issue from run to run.
 
 ### Added

@@ -78,7 +78,7 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 graphene works the same whether parallel agents share one MCP server (subagents in Claude Code) or each have their own (Antigravity agents, Cursor, Codex, several windows, the CLI next to them):
 
 - Every run claims its device in `~/.graphene/claims/`. A run with no device named takes a device nobody is using; naming a device that is in use is refused with the run that has it, never taken over. A claim whose process has ended (a crash, a closed harness) no longer counts.
-- A busy proxy port moves to the next free one. iOS simulators share the Mac's proxy, so only one run at a time captures their API calls; the others say so when they start.
+- A busy proxy port moves to the next free one. iOS simulators share the Mac's proxy: the run that has it passes each other simulator's API calls on to the run testing that simulator, so every run captures its own.
 - `graphene_devices` / `graphene devices` show which run is using each device (`in_use_by`).
 - In one server, `graphene_start` returns a session id (`s1`, `s2`…) and the session tools (`graphene_screen`, `graphene_act`, `graphene_assert`, `graphene_report_issue`, `graphene_network`, `graphene_test_scenario`, `graphene_run_flow`, `graphene_explore`, `graphene_finish`) take it as `session`. It can be left out while only one session is active. Calls to different sessions run at the same time.
 
@@ -134,7 +134,7 @@ graphene run .graphene/flows -d "iPhone 17,iPad Air,emulator-5554" --pdf
 graphene smoke -d all
 ```
 
-Each device runs in its own process at the same time, with its output prefixed by the device name. The combined run is one row in the workbook, with every device's issues (each title names its device) and steps, plus a combined `junit.xml` and, with `--pdf`, one combined report. Each device's own run folder stays next to it. When several iOS simulators run at once, only the first captures API calls, because they share the Mac's proxy.
+Each device runs in its own process at the same time, with its output prefixed by the device name. The combined run is one row in the workbook, with every device's issues (each title names its device) and steps, plus a combined `junit.xml` and, with `--pdf`, one combined report. Each device's own run folder stays next to it. Every device captures its own API calls, iOS simulators included (they share the Mac's proxy, and the run that has it passes the others' calls on).
 
 ## What changed since the last run
 
