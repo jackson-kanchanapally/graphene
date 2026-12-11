@@ -9,6 +9,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `graphene init` lists the harness files it creates in the clone's `.git/info/exclude` (local, never committed) instead of leaving them untracked, and prints a short summary (`-v` lists every file).
 
 ### Fixed
+- The workbook's Evidence for a passed test case is the screen it ended on (or the `screenshot` step the flow asked for), not the picture of an issue found on an earlier screen, which was often the app's start screen. Captions number the step within the test case.
 - Projects still on the older visible folders (`test-findings/`, `graphene/flows/`) no longer fill `git status` with every run's screenshots and logs: graphene gives those folders the same self-ignoring `.gitignore` as `.graphene/`, unless git already tracks files in them.
 - The workbook shows screenshots in its Evidence cells (Test Cases, Defects and the newest 100 Run History rows) instead of links: small copies that sort and filter with their rows, each opening the full-size file when clicked. A screenshot used in several places is stored once.
 - The workbook's Actual Result reads as a sentence: what went wrong (`Step 14 failed: "Order failed" was shown. The screen said: "Order failed!" · "Card expired"`), what the server replied, and a count of the other issues instead of listing each one. Steps drop selector syntax (`Tap "Pay"`, not `Tap contains="Pay"`) and are numbered within their test case.

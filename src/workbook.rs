@@ -402,14 +402,16 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
         if !minor.is_empty() {
             actual.push_str(&format!("\nOther issues on these screens: {} (see the Defects sheet).", minor.join(", ")));
         }
-        let image = |p: &str| p.ends_with(".jpg") || p.ends_with(".png");
+        // The picture that shows the result: the failed step's screen, or else the last screen the test case saved
+        // (its end screen, or a `screenshot` step the flow asked for). Issue pictures, often of an early screen,
+        // only when the steps saved none. Steps are numbered within the test case.
+        let shot = |(n, s): (usize, &&StepRecord)| s.screenshot.clone().map(|p| (p, format!("Screenshot of step {}", n + 1)));
         let evidence = failed
-            .map(|(_, f)| f)
-            .and_then(|f| f.screenshot.clone().map(|p| (p, format!("Screenshot of step {}", f.index))))
+            .and_then(|(n, f)| shot((n - 1, &f)))
+            .or_else(|| st.iter().enumerate().rev().find_map(shot))
             .or_else(|| {
-                found.iter().find_map(|f| f.evidence.iter().find(|e| image(e)).map(|p| (p.clone(), format!("Screenshot ({})", f.id))))
+                found.iter().find_map(|f| f.evidence.iter().find(|e| is_image(e)).map(|p| (p.clone(), format!("Screenshot ({})", f.id))))
             })
-            .or_else(|| st.iter().rev().find_map(|s| s.screenshot.clone().map(|p| (p, format!("Screenshot of step {}", s.index)))))
             .or_else(|| found.iter().find_map(|f| f.backend.as_ref().map(|b| (b.request_file.clone(), format!("API log ({})", f.id)))));
         out.push(Exec {
             key,
@@ -893,7 +895,7 @@ mod tests {
         assert_eq!(text(&pay[8]), "Step 1 failed: \"Pay\" was not on the screen (waited 8 s), so this step could not be done.");
         // The screenshot is in the workbook, and a click opens the full-size file.
         let crate::xlsx::Value::Picture(shot) = &pay[9].value else { panic!("no picture: {:?}", pay[9]) };
-        assert_eq!((shot.alt.as_str(), shot.width, shot.height), ("Screenshot of step 3", 40, 80));
+        assert_eq!((shot.alt.as_str(), shot.width, shot.height), ("Screenshot of step 1", 40, 80));
         assert_eq!(shot.link.as_deref(), Some("runs/20261202-100000-checkout/screenshots/003.jpg"));
         assert_eq!(text(&pay[10]), "GF-001");
         assert_eq!(text(&pay[13]), "Pass", "the earlier result");
@@ -948,6 +950,40 @@ mod tests {
         let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
         assert_eq!(exclude.lines().filter(|l| *l == "/graphene-results.xlsx").count(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_passed_test_case_shows_the_screen_it_ended_on() {
+        // The flow's own screenshots: an early one, and the result it asked for at the end.
+        let mut steps = vec![
+            step(1, "Balance", "Launch app", StepStatus::Passed),
+            step(2, "Balance", "Tap \"Check\"", StepStatus::Passed),
+            step(3, "Balance", "Screenshot \"balance\"", StepStatus::Passed),
+        ];
+        steps[0].screenshot = Some("screenshots/001-evidence.jpg".into());
+        steps[2].screenshot = Some("screenshots/003-balance.jpg".into());
+        // An issue seen on the first screen.
+        let mut f = Finding::new("Small touch target", Severity::Low, Category::Accessibility, Owner::Client, "d");
+        f.id = "GF-001".into();
+        f.step = Some(1);
+        f.evidence = vec!["screenshots/001-evidence.jpg".into()];
+        let flow_runs = vec![FlowRun {
+            name: "Balance".into(),
+            file: "/p/flows/balance.yaml".into(),
+            first_step: 1,
+            last_step: 3,
+            attempt: 1,
+            ..FlowRun::default()
+        }];
+        let meta = RunMeta { run_id: "r".into(), name: "Balance".into(), status: "passed".into(), flow_runs, ..RunMeta::default() };
+        let run = Run { dir: PathBuf::from("/p/runs/r"), data: RunData { meta, steps, findings: vec![f] }, changes: None };
+        let ex = executions(&run);
+        assert_eq!(ex[0].status, "Pass");
+        assert_eq!(
+            ex[0].evidence,
+            Some(("screenshots/003-balance.jpg".into(), "Screenshot of step 3".into())),
+            "the end screen, not the issue's"
+        );
     }
 
     #[test]
