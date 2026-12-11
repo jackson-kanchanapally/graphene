@@ -17,14 +17,85 @@ pub const FILE: &str = "analysis.md";
 /// Write `analysis.md` into the run folder. Returns its path.
 pub fn write(dir: &Path, data: &RunData) -> std::io::Result<PathBuf> {
     let path = dir.join(FILE);
-    std::fs::write(&path, render(data, compare::load(dir).as_ref()))?;
+    std::fs::write(&path, render(data, compare::load(dir).as_ref()) + &timings(data, &compare::load_api(dir)))?;
     Ok(path)
 }
 
 /// The analysis of the run in `dir`, as `graphene_finish` and `graphene results` give it.
 pub fn run_text(dir: &Path) -> anyhow::Result<String> {
     let data = RunData::load(dir)?;
-    Ok(render(&data, compare::load(dir).as_ref()) + &files_section(dir))
+    Ok(render(&data, compare::load(dir).as_ref()) + &timings(&data, &compare::load_api(dir)) + &files_section(dir))
+}
+
+/// How long things took: each test case, the app's launches and memory, and the API endpoints by latency
+/// (p50/p95/max), slowest first. Empty when the run has none of it.
+pub fn timings(data: &RunData, api: &[compare::ApiCall]) -> String {
+    let mut s = String::new();
+    let runs = &data.meta.flow_runs;
+    if !runs.is_empty() {
+        let split = runs.iter().any(|r| !r.device.is_empty());
+        s.push_str(if split {
+            "| Test case | Device | Result | Steps | Time |\n|---|---|---|---|---|\n"
+        } else {
+            "| Test case | Result | Steps | Time |\n|---|---|---|---|\n"
+        });
+        for r in runs {
+            let result = if r.passed { "pass" } else { "FAIL" };
+            let steps = (r.last_step + 1).saturating_sub(r.first_step);
+            let name = if r.attempt > 1 { format!("{} (retry)", r.name) } else { r.name.clone() };
+            let secs = format!("{:.1} s", r.duration_ms as f64 / 1000.0);
+            let _ = if split {
+                writeln!(s, "| {name} | {} | {result} | {steps} | {secs} |", r.device)
+            } else {
+                writeln!(s, "| {name} | {result} | {steps} | {secs} |")
+            };
+        }
+        s.push('\n');
+    }
+    let m = &data.meta.metrics;
+    if let (Some(lo), Some(hi)) = (m.launch_ms.iter().min(), m.launch_ms.iter().max()) {
+        let _ = writeln!(
+            s,
+            "App launch: {} launch(es), {:.1} s to {:.1} s to the first screen.",
+            m.launch_ms.len(),
+            *lo as f64 / 1000.0,
+            *hi as f64 / 1000.0
+        );
+    }
+    if let (Some(first), Some(last)) = (m.memory_mb.first(), m.memory_mb.last()) {
+        let peak = m.memory_mb.iter().cloned().fold(f64::MIN, f64::max);
+        let _ = writeln!(s, "Memory: {first:.0} MB at start, {peak:.0} MB at most, {last:.0} MB at the end.");
+    }
+    let mut by: HashMap<String, Vec<&compare::ApiCall>> = HashMap::new();
+    for c in api {
+        // Grouped again: runs from before an id rule was added kept those ids in their endpoints.
+        by.entry(format!("{} {}", c.method, compare::endpoint(&c.endpoint))).or_default().push(c);
+    }
+    if !by.is_empty() {
+        let pct = |v: &[u64], p: f64| v[((p * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1];
+        let mut rows: Vec<(String, usize, u64, u64, u64, usize)> = by
+            .into_iter()
+            .map(|(k, calls)| {
+                let mut ms: Vec<u64> = calls.iter().map(|c| c.duration_ms).collect();
+                ms.sort_unstable();
+                let failed = calls.iter().filter(|c| c.status == 0 || c.status >= 400).count();
+                (k, ms.len(), pct(&ms, 0.5), pct(&ms, 0.95), ms[ms.len() - 1], failed)
+            })
+            .collect();
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+        let _ = writeln!(
+            s,
+            "{}| API endpoint | Calls | p50 | p95 | Max | Failed |\n|---|---|---|---|---|---|",
+            if s.is_empty() { "" } else { "\n" }
+        );
+        for (k, n, p50, p95, max, failed) in rows.iter().take(15) {
+            let _ = writeln!(s, "| {} | {n} | {p50} ms | {p95} ms | {max} ms | {failed} |", util::short(k, 70));
+        }
+        if rows.len() > 15 {
+            let _ = writeln!(s, "\n{} more endpoints in api.json.", rows.len() - 15);
+        }
+    }
+    if s.is_empty() { s } else { format!("\n## Timings\n\n{s}") }
 }
 
 /// The result file of each test case (flowreport.rs): what to read to evaluate the run one test case at a time.
@@ -422,6 +493,43 @@ mod tests {
     use super::*;
     use crate::findings::{BackendEvidence, Severity};
     use crate::session::{RunMeta, StepRecord, StuckStep};
+
+    #[test]
+    fn timings_list_test_cases_launches_and_slowest_endpoints_first() {
+        let call = |ep: &str, ms: u64, status: u16| compare::ApiCall {
+            method: "GET".into(),
+            endpoint: ep.into(),
+            status,
+            duration_ms: ms,
+            shape: vec![],
+            started_ms: 0,
+            device: String::new(),
+        };
+        let meta = RunMeta {
+            metrics: crate::session::Metrics { launch_ms: vec![900, 3700], memory_mb: vec![70.0, 415.0, 300.0] },
+            flow_runs: vec![crate::session::FlowRun {
+                name: "Check balance".into(),
+                passed: true,
+                duration_ms: 14200,
+                first_step: 1,
+                last_step: 13,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let data = RunData { meta, steps: vec![], findings: vec![] };
+        let mut api: Vec<_> = (1..=20).map(|i| call("h/v1/list", i * 10, 200)).collect();
+        api.push(call("h/v1/pay/Qx7rT2kLm9PzW4vB8nYc3HdJ5sFa", 3000, 500));
+        api.push(call("h/v1/pay/{id}", 1000, 200));
+        let t = timings(&data, &api);
+        assert!(t.contains("| Check balance | pass | 13 | 14.2 s |"), "{t}");
+        assert!(t.contains("2 launch(es), 0.9 s to 3.7 s") && t.contains("70 MB at start, 415 MB at most, 300 MB at the end"), "{t}");
+        // The pay endpoint (its ids grouped) is slower at p95, so it comes first.
+        let pay = t.find("| GET h/v1/pay/{id} | 2 | 1000 ms | 3000 ms | 3000 ms | 1 |").expect(&t);
+        let list = t.find("| GET h/v1/list | 20 | 100 ms | 190 ms | 200 ms | 0 |").expect(&t);
+        assert!(pay < list);
+        assert!(timings(&RunData { meta: RunMeta::default(), steps: vec![], findings: vec![] }, &[]).is_empty());
+    }
 
     fn finding(id: &str, title: &str, sev: Severity, cat: Category, owner: Owner) -> Finding {
         let mut f = Finding::new(title, sev, cat, owner, format!("{title} because of a reason.\n\nMore detail."));

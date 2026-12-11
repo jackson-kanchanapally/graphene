@@ -136,9 +136,13 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
             }
             map(vec![("input", map(pairs))])
         }
-        Action::Keypad(_) => {
+        Action::Keypad { submit, .. } => {
             let keys = raw_text.filter(|r| r.contains("${")).unwrap_or(PIN_PLACEHOLDER);
-            map(vec![("keypad", s(keys))])
+            if *submit {
+                map(vec![("keypad", map(vec![("keys", s(keys)), ("submit", Value::Bool(true))]))])
+            } else {
+                map(vec![("keypad", s(keys))])
+            }
         }
         Action::Swipe(d) => map(vec![("swipe", s(dir_name(*d)))]),
         Action::SwipePoints { from, to, ms: dur } => map(vec![(
@@ -459,9 +463,9 @@ mod tests {
 
     #[test]
     fn secrets_are_recorded_as_variables() {
-        let pin = step_value(&Action::Keypad("246810".into()), Some("${APP_PIN}")).unwrap();
+        let pin = step_value(&Action::Keypad { keys: "246810".into(), submit: false }, Some("${APP_PIN}")).unwrap();
         assert_eq!(step_line(&pin), "keypad: \"${APP_PIN}\"");
-        let pin = step_value(&Action::Keypad("246810".into()), None).unwrap();
+        let pin = step_value(&Action::Keypad { keys: "246810".into(), submit: false }, None).unwrap();
         assert!(!step_line(&pin).contains("246810"));
         let pw = Action::Input { target: Some(Selector::any("Password")), text: "hunter2".into(), clear: true, enter: false, secret: true };
         let line = step_line(&step_value(&pw, None).unwrap());

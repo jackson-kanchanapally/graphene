@@ -561,7 +561,10 @@ impl Device for Ios {
     fn clear_text(&mut self, chars: usize) -> Result<()> {
         let n = chars.clamp(1, 250);
         let mut args = vec!["ui", "key-sequence"];
+        // The tap that focused the field put the cursor where it landed, often mid-text ("0.|00"): delete
+        // backwards, then forwards, so text on both sides of the cursor goes.
         args.extend(std::iter::repeat_n("42", n));
+        args.extend(std::iter::repeat_n("76", n));
         self.idb(&args).map(|_| ())
     }
 

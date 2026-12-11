@@ -56,7 +56,13 @@ pub fn id_like(seg: &str) -> bool {
     !seg.is_empty()
         && (seg.chars().all(|c| c.is_ascii_digit())
             || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-            || (seg.len() >= 12 && digits >= 4))
+            || (seg.len() >= 12 && digits >= 4)
+            // A random token (base62/base64url): long, mixed case, with a digit somewhere.
+            || (seg.len() >= 24
+                && digits >= 1
+                && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && seg.chars().any(|c| c.is_ascii_uppercase())
+                && seg.chars().any(|c| c.is_ascii_lowercase())))
 }
 
 /// `https://api.x.com/v1/users/42/orders?page=2` → `api.x.com/v1/users/{id}/orders`
@@ -570,6 +576,8 @@ mod tests {
         assert_eq!(endpoint("https://api.x.com/v1/users/42/orders?page=2"), "api.x.com/v1/users/{id}/orders");
         assert_eq!(endpoint("https://api.x.com/o/3f2a9c1e-77aa-4d1b-9a0e-1234567890ab"), "api.x.com/o/{id}");
         assert_eq!(endpoint("http://h/v2/login"), "h/v2/login");
+        assert_eq!(endpoint("https://h/v1/pay/Qx7rT2kLm9PzW4vB8nYc3HdJ5sFa"), "h/v1/pay/{id}");
+        assert_eq!(endpoint("https://h/v1/getTransactionHistoryV2"), "h/v1/getTransactionHistoryV2");
         let s = shape(&serde_json::json!({"data": {"items": [{"id": 1, "name": "a"}]}, "ok": true}));
         assert_eq!(s, ["data", "data.items", "data.items[].id", "data.items[].name", "ok"]);
     }

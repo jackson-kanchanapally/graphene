@@ -267,7 +267,7 @@ pub struct FindingStore {
 impl FindingStore {
     /// Findings loaded back from a run (verification updates them in place).
     pub fn from_items(items: Vec<Finding>) -> Self {
-        let keys = items.iter().map(|f| f.key.clone()).filter(|k| !k.is_empty()).collect();
+        let keys = items.iter().flat_map(|f| f.key.split('\n').map(str::to_string)).filter(|k| !k.is_empty()).collect();
         FindingStore { items, keys }
     }
 
@@ -276,9 +276,11 @@ impl FindingStore {
         if f.key.is_empty() {
             f.key = format!("{}|{}|{}", f.category.as_str(), f.title, f.element.clone().unwrap_or_default());
         }
-        if !self.keys.insert(f.key.clone()) {
+        // A finding about several elements has one key per element, one per line.
+        if f.key.split('\n').all(|k| self.keys.contains(k)) {
             return None;
         }
+        self.keys.extend(f.key.split('\n').map(str::to_string));
         // After the highest id, so ids stay unique when findings were removed.
         let next = self.items.iter().filter_map(|x| x.id.strip_prefix("GF-")?.parse::<usize>().ok()).max().unwrap_or(0) + 1;
         f.id = format!("GF-{next:03}");
@@ -294,10 +296,17 @@ impl FindingStore {
         self.items.retain(|f| {
             let gone = drop(f);
             if gone {
-                keys.remove(&f.key);
+                for k in f.key.split('\n') {
+                    keys.remove(k);
+                }
             }
             !gone
         });
+    }
+
+    /// Was an issue with this key already recorded?
+    pub fn seen(&self, key: &str) -> bool {
+        self.keys.contains(key)
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Finding> {
@@ -599,6 +608,22 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finding_about_several_elements_keeps_each_from_being_reported_again() {
+        use super::*;
+        let mk = |key: &str| Finding {
+            key: key.into(),
+            ..Finding::new("Small touch targets", Severity::Low, Category::Accessibility, Owner::Client, "x")
+        };
+        let mut st = FindingStore::default();
+        assert!(st.add(mk("small-target||Back\nsmall-target||Add")).is_some());
+        assert!(st.seen("small-target||Add"));
+        assert!(st.add(mk("small-target||Add")).is_none());
+        assert!(FindingStore::from_items(st.items.clone()).seen("small-target||Back"));
+        st.remove(|_| true);
+        assert!(!st.seen("small-target||Back"));
+    }
+
     #[test]
     fn removed_findings_free_their_key_and_never_reuse_an_id() {
         let mk = |t: &str| Finding::new(t, Severity::High, Category::Functional, Owner::Client, "x");

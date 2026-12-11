@@ -40,10 +40,10 @@ impl Checker {
             return vec![];
         }
         let mut out = vec![];
-        // The system keyboard is not the app's UI: its keys are not checked.
+        // The system keyboard and a sheet's grabber are not the app's UI: they are not checked.
         let vis: Vec<&Element> = els
             .iter()
-            .filter(|e| e.class != "Key")
+            .filter(|e| e.class != "Key" && !sheet_grabber(e))
             .filter(|e| e.bounds.w() > 0 && e.bounds.h() > 0 && e.bounds.y1 < screen.1 && e.bounds.y2 > 0)
             .collect();
 
@@ -111,24 +111,43 @@ impl Checker {
 
         // Off-screen content (cut off horizontally), ignoring scroll containers.
         if self.cfg.offscreen {
-            for e in vis.iter().filter(|e| !e.in_scroll && !e.scrollable && (!e.text.trim().is_empty() || e.clickable)) {
-                let over = (-e.bounds.x1).max(e.bounds.x2 - screen.0);
-                if over > 8 && e.bounds.w() < screen.0 * 2 {
-                    out.push(issue(
-                        Category::Ui,
-                        Severity::Medium,
-                        &format!("Content cut off at screen edge: \"{}\"", crate::util::short(&e.label(), 40)),
-                        &format!("Element extends {over} units beyond the screen width ({}).", screen.0),
-                        e,
-                        "offscreen",
-                    ));
+            // Past both edges: an edge-to-edge image or background, drawn a little wider than the screen.
+            let cut: Vec<&Element> = vis
+                .iter()
+                .copied()
+                .filter(|e| !e.in_scroll && !e.scrollable && (!e.text.trim().is_empty() || e.clickable))
+                .filter(|e| (-e.bounds.x1).max(e.bounds.x2 - screen.0) > 8 && e.bounds.w() < screen.0 * 2)
+                .filter(|e| !(e.bounds.x1 < 0 && e.bounds.x2 > screen.0))
+                .collect();
+            let right = |e: &Element| e.bounds.x2 > screen.0;
+            let rows_overlap = |a: &Element, b: &Element| a.bounds.y1 < b.bounds.y2 && b.bounds.y1 < a.bounds.y2;
+            for (i, &e) in cut.iter().enumerate() {
+                // Several cut off on one side: a screen still sliding in or out, or a page of a pager. Two or more
+                // side by side in one row: a carousel that scrolls sideways (exposed without a scroll view).
+                let same_side: Vec<(usize, &Element)> = cut.iter().copied().enumerate().filter(|(_, o)| right(o) == right(e)).collect();
+                if same_side.len() >= 3 || same_side.iter().any(|&(j, o)| j != i && rows_overlap(o, e)) {
+                    continue;
                 }
+                let over = (-e.bounds.x1).max(e.bounds.x2 - screen.0);
+                out.push(issue(
+                    Category::Ui,
+                    Severity::Medium,
+                    &format!("Content cut off at screen edge: \"{}\"", crate::util::short(&e.label(), 40)),
+                    &format!("Element extends {over} units beyond the screen width ({}).", screen.0),
+                    e,
+                    "offscreen",
+                ));
             }
         }
 
         // Overlapping tap targets / overlapping text.
         if self.cfg.overlap {
-            let clickable: Vec<&&Element> = vis.iter().filter(|e| e.clickable && e.enabled).collect();
+            // A popup's backdrop ("Dismiss context menu", "dismiss popup") and full-screen containers cover
+            // everything by design.
+            let whole = |e: &Element| e.bounds.area() * 10 >= (screen.0 as i64 * screen.1 as i64) * 9;
+            let backdrop = |e: &Element| e.label().trim().to_lowercase().starts_with("dismiss");
+            let clickable: Vec<&&Element> = vis.iter().filter(|e| e.clickable && e.enabled && !whole(e) && !backdrop(e)).collect();
+            let mut pairs = vec![];
             for (i, a) in clickable.iter().enumerate() {
                 for b in clickable.iter().skip(i + 1) {
                     if a.bounds.contains(&b.bounds) || b.bounds.contains(&a.bounds) {
@@ -137,18 +156,41 @@ impl Checker {
                     let inter = a.bounds.intersection(&b.bounds);
                     let smaller = a.bounds.area().min(b.bounds.area()).max(1);
                     if inter * 100 / smaller > 30 {
-                        out.push(issue(
-                            Category::Ui,
-                            Severity::Medium,
-                            &format!("Overlapping tap targets: \"{}\" and \"{}\"", a.label(), b.label()),
-                            "Two interactive elements overlap; taps may hit the wrong one.",
-                            a,
-                            &format!("overlap-{}", b.label()),
-                        ));
+                        pairs.push((a, b));
                     }
                 }
             }
-            let texts: Vec<&&Element> = vis.iter().filter(|e| !e.text.trim().is_empty() && !e.clickable && !e.editable).collect();
+            if pairs.len() >= 3 {
+                // Many at once: a popup or card drawn over the screen, whose controls stay reachable behind it.
+                let names: Vec<String> =
+                    pairs.iter().take(4).map(|(a, b)| format!("\"{}\" / \"{}\"", short(&a.label()), short(&b.label()))).collect();
+                out.push(issue(
+                    Category::Ui,
+                    Severity::Medium,
+                    &format!("Overlapping tap targets: {} pairs on this screen", pairs.len()),
+                    &format!(
+                        "Interactive elements overlap: {}{}. Usually a popup or card drawn over the screen while the \
+                         controls behind it can still be tapped and reached by screen readers (make the popup modal).",
+                        names.join(", "),
+                        if pairs.len() > 4 { format!(" and {} more", pairs.len() - 4) } else { String::new() }
+                    ),
+                    pairs[0].0,
+                    &format!("overlap-many-{}", pairs[0].1.label()),
+                ));
+            } else {
+                for (a, b) in pairs {
+                    out.push(issue(
+                        Category::Ui,
+                        Severity::Medium,
+                        &format!("Overlapping tap targets: \"{}\" and \"{}\"", a.label(), b.label()),
+                        "Two interactive elements overlap; taps may hit the wrong one.",
+                        a,
+                        &format!("overlap-{}", b.label()),
+                    ));
+                }
+            }
+            let texts: Vec<&&Element> =
+                vis.iter().filter(|e| !e.text.trim().is_empty() && !e.clickable && !e.editable && !whole(e)).collect();
             for (i, a) in texts.iter().enumerate() {
                 for b in texts.iter().skip(i + 1) {
                     if a.bounds.contains(&b.bounds) || b.bounds.contains(&a.bounds) || a.text == b.text {
@@ -179,7 +221,8 @@ impl Checker {
             let unit = if platform == Platform::Ios { "pt" } else { "dp" };
             for e in vis.iter().filter(|e| e.clickable && e.enabled) {
                 let (w, h) = (e.bounds.w() as f32 / density, e.bounds.h() as f32 / density);
-                if (w < self.cfg.min_touch_target || h < self.cfg.min_touch_target) && w > 1.0 && h > 1.0 {
+                // A text field is measured by its text, not by the box around it that takes the tap.
+                if (w < self.cfg.min_touch_target || h < self.cfg.min_touch_target) && w > 1.0 && h > 1.0 && !e.editable {
                     out.push(issue(
                         Category::Accessibility,
                         Severity::Low,
@@ -233,8 +276,18 @@ fn issue(category: Category, severity: Severity, title: &str, detail: &str, e: &
         title: title.to_string(),
         detail: detail.to_string(),
         element: Some(e.clone()),
-        key: format!("{kind}|{}|{}", e.id, e.label()),
+        // Digits left out: a countdown or a clock in a label is still the same element.
+        key: format!("{kind}|{}|{}", e.id, e.label()).chars().filter(|c| !c.is_ascii_digit()).collect(),
     }
+}
+
+fn short(s: &str) -> String {
+    crate::util::short(s, 30)
+}
+
+/// The grabber of a system sheet, which iOS labels with the sheet's size.
+fn sheet_grabber(e: &Element) -> bool {
+    e.class == "Button" && matches!(e.label().trim(), "Half screen" | "Expanded" | "Collapsed" | "Sheet Grabber")
 }
 
 #[cfg(test)]
@@ -262,6 +315,44 @@ mod tests {
         assert!(titles.iter().any(|t| t.starts_with("Small touch target")), "{titles:?}");
         assert!(titles.iter().any(|t| t.starts_with("Unlabelled")), "{titles:?}");
         assert!(titles.iter().any(|t| t.starts_with("Content cut off")), "{titles:?}");
+    }
+
+    #[test]
+    fn layouts_that_look_wrong_but_are_not_are_not_reported() {
+        let c = Checker::new(&ChecksConfig::default());
+        let r = |x1, y1, x2, y2| Rect { x1, y1, x2, y2 };
+        let screen = (390, 844);
+        let titles =
+            |els: &[Element]| -> Vec<String> { c.analyze(els, screen, 1.0, Platform::Ios, "com.x").into_iter().map(|i| i.title).collect() };
+        // Cards of a sideways carousel, an edge-to-edge banner, a whole screen sliding in.
+        let carousel = [el("Card 2", r(300, 300, 570, 400), true), el("Card 3", r(586, 300, 856, 400), true)];
+        assert!(titles(&carousel).is_empty(), "{:?}", titles(&carousel));
+        let banner = [el("banner", r(-32, 0, 453, 270), false)];
+        assert!(titles(&banner).is_empty());
+        let sliding =
+            [el("Title", r(200, 60, 500, 90), false), el("Row", r(220, 200, 600, 240), true), el("Pay", r(240, 700, 560, 750), true)];
+        assert!(titles(&sliding).iter().all(|t| !t.starts_with("Content cut off")), "{:?}", titles(&sliding));
+        // One label really cut off is still reported.
+        assert!(titles(&[el("Account", r(300, 300, 420, 340), true)]).iter().any(|t| t.starts_with("Content cut off")));
+        // A sheet's grabber, a text field's inner box, a popup's backdrop and the app's root element.
+        let grabber = Element { class: "Button".into(), ..el("Half screen", r(158, 232, 231, 256), true) };
+        let field = Element { editable: true, ..el("0", r(196, 303, 223, 359), true) };
+        let backdrop = el("Dismiss context menu", r(0, 400, 390, 844), true);
+        let under = el("QR Code", r(85, 600, 335, 640), true);
+        let root = Element { class: "Application".into(), ..el("My App", r(0, 0, 390, 844), false) };
+        let text = el("Welcome", r(-10, 100, 300, 140), false);
+        let found = titles(&[grabber, field, backdrop, under, root, text]);
+        assert!(
+            found.iter().all(|t| !t.contains("Half screen") && !t.contains("\"0\"") && !t.contains("Dismiss") && !t.contains("My App")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_countdown_does_not_make_a_new_issue_every_second() {
+        let a = issue(Category::Ui, Severity::Medium, "t", "d", &el("Expires in 09:41", Rect::default(), false), "overlap");
+        let b = issue(Category::Ui, Severity::Medium, "t", "d", &el("Expires in 09:40", Rect::default(), false), "overlap");
+        assert_eq!(a.key, b.key);
     }
 
     #[test]

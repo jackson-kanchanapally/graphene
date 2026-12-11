@@ -138,6 +138,7 @@ fn tools() -> Value {
                 "secret": {"type": "boolean", "description": "type: mask the text in step names and reports (automatic for keypad and for variables named like PIN, PASSWORD, OTP, TOKEN)"},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "scroll: content direction to reveal (down = further down). swipe: finger direction."},
                 "clear": {"type": "boolean", "description": "type: clear the field first (default true when element/target given)"},
+                "submit": {"type": "boolean", "description": "keypad: then tap the pad's submit key, the labelled key right of 0 (DONE, CHECK, PAY…), also when it is hidden from accessibility"},
                 "screenshot": {"type": "boolean", "description": "Return a screenshot of the resulting screen (default: only when the step failed or found an issue)"}
             }),
             &["action"]
@@ -695,7 +696,7 @@ impl Server {
                         enter: false,
                         secret,
                     },
-                    "keypad" => Action::Keypad(txt),
+                    "keypad" => Action::Keypad { keys: txt, submit: args.get("submit").and_then(Value::as_bool).unwrap_or(false) },
                     "scroll" => Action::Swipe(match dir.as_str() {
                         "up" => Dir::Down,
                         "left" => Dir::Right,
@@ -1008,6 +1009,7 @@ impl Server {
                 if !data.findings.is_empty() || !data.meta.stuck.is_empty() {
                     msg.push_str(&format!("\n{}", crate::analysis::render(&data, crate::compare::load(&s.dir).as_ref())));
                 }
+                msg.push_str(&crate::analysis::timings(&data, &crate::compare::load_api(&s.dir)));
                 msg.push_str(&crate::analysis::files_section(&s.dir));
                 if args.get("pdf").and_then(Value::as_bool).unwrap_or(false) {
                     let p = crate::report::build(

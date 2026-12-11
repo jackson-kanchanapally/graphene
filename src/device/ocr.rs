@@ -107,6 +107,21 @@ pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
         .collect())
 }
 
+/// Where the submit key of a keypad is: the labelled key in the row of "0" (at `zero`), right of it. `row` is
+/// the distance between rows. Digits and delete keys do not count.
+pub fn submit_key(found: &[(String, Rect)], zero: (i32, i32), row: i32) -> Option<(i32, i32)> {
+    let delete = |t: &str| {
+        let t = t.trim().to_lowercase();
+        t.contains("delete") || t.contains("backspace") || t.contains("clear") || t.contains("erase") || t == "x" || t == "⌫"
+    };
+    found
+        .iter()
+        .filter(|(t, _)| !t.trim().is_empty() && !t.trim().chars().all(|c| c.is_ascii_digit()) && !delete(t))
+        .map(|(_, r)| r.center())
+        .filter(|&(x, y)| (y - zero.1).abs() <= row / 2 && x > zero.0 + row / 3)
+        .min_by_key(|&(x, _)| x - zero.0)
+}
+
 /// Centres of the digit keys of a phone-style keypad (1 2 3 / 4 5 6 / 7 8 9 / · 0 ·) from the digits that were
 /// recognised. Text recognition often misses lone digits, so missing keys are placed from their row and
 /// column. Only done when the recognised digits really sit on that grid: a shuffled keypad gets no guesses.
@@ -175,6 +190,25 @@ pub fn keypad_digits(found: &[(String, Rect)]) -> HashMap<char, (i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_key_is_the_labelled_key_right_of_zero() {
+        let r = |x1, y1| Rect { x1, y1, x2: x1 + 100, y2: y1 + 50 };
+        // ⌫ 0 CHECK, with the 7 8 9 row above.
+        let mut keys = vec![
+            ("8".to_string(), r(150, 600)),
+            ("⌫".to_string(), r(20, 670)),
+            ("0".to_string(), r(150, 670)),
+            ("CHECK".to_string(), r(280, 670)),
+            ("Never enter your PIN to receive money".to_string(), r(20, 540)),
+        ];
+        assert_eq!(submit_key(&keys, (200, 695), 70), Some((330, 695)));
+        // No label right of 0 (an icon only): nothing is guessed.
+        keys.retain(|(t, _)| t != "CHECK");
+        assert_eq!(submit_key(&keys, (200, 695), 70), None);
+        keys.push(("Delete".to_string(), r(280, 670)));
+        assert_eq!(submit_key(&keys, (200, 695), 70), None);
+    }
 
     fn at(t: &str, x: i32, y: i32) -> (String, Rect) {
         (t.into(), Rect { x1: x - 20, y1: y - 25, x2: x + 20, y2: y + 25 })

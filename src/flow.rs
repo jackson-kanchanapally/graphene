@@ -58,7 +58,12 @@ pub enum Action {
     },
     /// Tap each character on an on-screen keypad (PIN pads, calculators), found through accessibility or,
     /// when the keypad hides its keys from it, text recognition. Always masked: it is usually a PIN.
-    Keypad(String),
+    /// Keys to tap on an on-screen keypad (a PIN pad); with `submit`, then its submit key (the labelled key
+    /// right of "0": DONE, CHECK, PAY…).
+    Keypad {
+        keys: String,
+        submit: bool,
+    },
     /// Finger direction: `Up` scrolls content down.
     Swipe(Dir),
     SwipePoints {
@@ -131,7 +136,9 @@ impl Action {
                     None => format!("Type \"{shown}\""),
                 }
             }
-            Action::Keypad(keys) => format!("Enter {} keys on the keypad", keys.chars().count()),
+            Action::Keypad { keys, submit } => {
+                format!("Enter {} keys on the keypad{}", keys.chars().count(), if *submit { " and submit" } else { "" })
+            }
             Action::Swipe(d) => format!("Swipe {d:?}").to_lowercase().replacen("swipe", "Swipe", 1),
             Action::SwipePoints { from, to, .. } => format!("Swipe {} → {}", from.describe(), to.describe()),
             Action::ScrollTo { target, .. } => format!("Scroll to {}", target.describe()),
@@ -314,11 +321,16 @@ pub fn parse_step(step: &Value) -> Result<Action> {
                 }
             }
         },
-        "keypad" | "pin" | "enter_pin" | "tap_keys" => Action::Keypad(match &val {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => get_str(&val, "keys").or_else(|| get_str(&val, "text")).context("keypad needs the keys, e.g. `keypad: \"${APP_PIN}\"`")?,
-        }),
+        "keypad" | "pin" | "enter_pin" | "tap_keys" => Action::Keypad {
+            keys: match &val {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => get_str(&val, "keys")
+                    .or_else(|| get_str(&val, "text"))
+                    .context("keypad needs the keys, e.g. `keypad: \"${APP_PIN}\"`")?,
+            },
+            submit: get_bool(&val, "submit").unwrap_or(false),
+        },
         "swipe" => match &val {
             Value::String(s) => Action::Swipe(Dir::parse(s)?),
             _ => {
@@ -601,7 +613,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(&f.steps[0], Action::Keypad(k) if k == "246810"));
+        assert!(matches!(&f.steps[0], Action::Keypad { keys, submit: false } if keys == "246810"));
         let names: Vec<String> = f.steps.iter().map(Action::describe).collect();
         assert_eq!(names[0], "Enter 6 keys on the keypad");
         assert!(names[1].contains(MASK) && !names[1].contains("${"), "{}", names[1]);

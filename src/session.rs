@@ -229,6 +229,10 @@ pub struct Session {
     checker: Checker,
     evidence: Evidence,
     cache: Option<(Instant, Vec<Element>)>,
+    /// The layout (fingerprint) of the latest read and when it first looked like that, and the layout settle()
+    /// last returned: a tap waits until the screen has stayed still unless settle() already saw it stay still.
+    seen: Option<(u64, Instant)>,
+    settled: Option<u64>,
     /// The last screenshot and the layout it shows, until something changes the screen: reused instead of
     /// taking another while the screen still has that layout.
     shot: Option<(Instant, String, Vec<u8>)>,
@@ -377,6 +381,8 @@ impl Session {
             checker,
             evidence: Evidence::default(),
             cache: None,
+            seen: None,
+            settled: None,
             shot: None,
             step_mark: None,
             recorded: vec![],
@@ -446,7 +452,16 @@ impl Session {
         }
         let els = self.device.hierarchy()?;
         self.cache = Some((Instant::now(), els.clone()));
+        self.note_seen(&els, Instant::now());
         Ok(els)
+    }
+
+    /// Remember when the screen first looked like `els` (kept while it stays that way).
+    fn note_seen(&mut self, els: &[Element], at: Instant) {
+        let sig = still_sig(els);
+        if self.seen.is_none_or(|(s, _)| s != sig) {
+            self.seen = Some((sig, at));
+        }
     }
 
     fn invalidate(&mut self) {
@@ -492,10 +507,17 @@ impl Session {
             }
         }
         self.cache = Some((Instant::now(), last.clone()));
+        self.note_seen(&last, since);
+        self.settled = Some(still_sig(&last));
         Ok(last)
     }
 
-    fn resolve(&mut self, sel: &Selector, timeout_ms: u64) -> Result<(Option<Element>, (i32, i32))> {
+    /// Find `sel` on screen (waiting up to `timeout_ms`) and where to touch it.
+    ///
+    /// With `touch`, an element on a screen that has just changed is only touched once the screen has stayed the
+    /// same for `stable_ms`, unless settle() saw it settle: a sheet or popup that a check has just seen appear is
+    /// often still sliding in, and a tap during that animation is ignored by the app.
+    fn resolve(&mut self, sel: &Selector, timeout_ms: u64, touch: bool) -> Result<(Option<Element>, (i32, i32))> {
         let screen = self.screen_size()?;
         if let Some(n) = sel.element {
             let el =
@@ -530,15 +552,19 @@ impl Session {
         loop {
             let els = self.hierarchy()?;
             let sig = ui::fingerprint(&els);
-            if same.is_none_or(|(s, _)| s != sig) {
-                same = Some((sig, Instant::now()));
+            // Stillness ignores digits that tick (a countdown, a clock) but not positions.
+            let layout_sig = still_sig(&els);
+            if same.is_none_or(|(s, _)| s != layout_sig) {
+                same = Some((layout_sig, self.seen.filter(|(s, _)| *s == layout_sig).map_or_else(Instant::now, |(_, t)| t)));
             }
             let found = ui::find(&els, sel, screen);
             let steady = same.is_some_and(|(_, t)| t.elapsed() >= settled);
             if let Some(e) = found {
                 // "PAY" contained in "Payment from …" may only mean the screen is still loading:
-                // take a partial match once the screen has settled, and an exact one at once.
-                if ui::exact(e, sel) || steady || Instant::now() >= deadline {
+                // take a partial match once the screen has settled, and an exact one at once
+                // (to touch it, once the screen is still).
+                let still = !touch || steady || self.settled == Some(layout_sig);
+                if (ui::exact(e, sel) && still) || steady || Instant::now() >= deadline {
                     self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
                     return Ok((Some(e.clone()), e.bounds.center()));
                 }
@@ -784,6 +810,78 @@ impl Session {
         Ok(map)
     }
 
+    /// Hide the keyboard (its top at `top`) that covers `sel`, with the keyboard's Done (on its toolbar or its
+    /// return key). Without one, say so rather than tap a key or submit the form with another return key.
+    fn hide_keyboard(&mut self, top: i32, sel: &Selector) -> Result<()> {
+        let els = self.hierarchy()?;
+        let done = els.iter().find(|e| {
+            let label = if e.text.trim().is_empty() { &e.desc } else { &e.text };
+            label.trim().eq_ignore_ascii_case("done")
+                && e.enabled
+                && (e.class == "Key" || (e.bounds.y2 <= top + 4 && e.bounds.y1 >= top - 80))
+        });
+        let Some(done) = done else {
+            bail!(
+                "{} is under the keyboard and the keyboard has no Done key: hide it first (a step tapping a blank area \
+                 above it, or `enter` where return does not submit)",
+                sel.describe()
+            );
+        };
+        let (x, y) = done.bounds.center();
+        self.log("       (hiding the keyboard, which covers the element)");
+        self.device.tap(x, y)?;
+        self.settle(None)?;
+        Ok(())
+    }
+
+    /// After typing `text` into the field at `r`: the keyboard of another language turns typed digits and letters
+    /// into its own script (१० for 10). Fail with the reason instead of going on with a wrong value.
+    fn check_typed_script(&mut self, text: &str, r: Rect) -> Result<()> {
+        if !text.chars().any(|c| c.is_ascii_alphanumeric()) || !text.is_ascii() {
+            return Ok(());
+        }
+        self.invalidate();
+        let (cx, cy) = r.center();
+        let els = self.hierarchy()?;
+        let field = els.iter().filter(|e| e.editable && !e.password).find(|e| {
+            let b = e.bounds;
+            b.x1 <= cx && cx <= b.x2 && b.y1 <= cy && cy <= b.y2
+        });
+        if let Some(f) = field {
+            if let Some(other) = foreign_script(&f.text) {
+                bail!(
+                    "typed \"{}\" but the field shows \"{}\": the device keyboard is set to another language ({other}). \
+                     Switch it to English (the globe key, or Settings > General > Keyboard) and run the step again",
+                    util::short(text, 40),
+                    util::short(&f.text, 40)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Tap the keypad's submit key: the labelled key right of "0" (DONE, CHECK, PAY…), read from accessibility
+    /// or, on pads hidden from it, from a screenshot. An unlabelled key there is not guessed: it is often delete.
+    fn submit_keypad(&mut self, pos: &std::collections::HashMap<char, (i32, i32)>) -> Result<()> {
+        let zero = *pos.get(&'0').context("graphene could not find the keypad's 0 key, next to which its submit key is")?;
+        let row = pos.get(&'8').map(|p| (zero.1 - p.1).abs()).filter(|g| *g > 0).unwrap_or(60);
+        self.invalidate();
+        let labels = |els: Vec<Element>| -> Vec<(String, Rect)> {
+            els.into_iter().filter(|e| e.enabled).map(|e| (if e.text.trim().is_empty() { e.desc } else { e.text }, e.bounds)).collect()
+        };
+        let mut at = device::ocr::submit_key(&labels(self.hierarchy()?), zero, row);
+        if at.is_none() {
+            if let Ok(r) = self.recognized_elements() {
+                at = device::ocr::submit_key(&labels(r), zero, row);
+            }
+        }
+        let (x, y) = at.context(
+            "no labelled key right of 0 on the keypad to submit with (an unlabelled one is not guessed: it is often delete). \
+             Tap the submit key with a step of its own",
+        )?;
+        self.device.tap(x, y)
+    }
+
     fn swipe_dir(&mut self, d: Dir) -> Result<()> {
         let (w, h) = self.screen_size()?;
         let (from, to) = match d {
@@ -841,7 +939,17 @@ impl Session {
                 self.device.install(&p).map(|_| None)
             }
             Action::Tap(sel) => {
-                let (el, (x, y)) = self.resolve(sel, el_timeout)?;
+                let (mut el, (mut x, mut y)) = self.resolve(sel, el_timeout, true)?;
+                // A button the keyboard covers: the tap would type a key instead.
+                if el.as_ref().is_some_and(|e| e.class != "Key") {
+                    if let Some(top) = keyboard_top(&self.hierarchy()?).filter(|top| y >= *top) {
+                        self.hide_keyboard(top, sel)?;
+                        (el, (x, y)) = self.resolve(sel, el_timeout, true)?;
+                        if keyboard_top(&self.hierarchy()?).is_some_and(|top| y >= top) {
+                            bail!("{} is still under the keyboard after hiding it", sel.describe());
+                        }
+                    }
+                }
                 if let Some(e) = &el {
                     if !e.enabled {
                         bail!("{} is disabled", sel.describe());
@@ -851,11 +959,11 @@ impl Session {
                 Ok(Some(el.map(|e| e.bounds).unwrap_or(Rect { x1: x - 20, y1: y - 20, x2: x + 20, y2: y + 20 })))
             }
             Action::LongPress(sel) => {
-                let (el, (x, y)) = self.resolve(sel, el_timeout)?;
+                let (el, (x, y)) = self.resolve(sel, el_timeout, true)?;
                 self.device.long_press(x, y, 1000)?;
                 Ok(el.map(|e| e.bounds))
             }
-            Action::Keypad(keys) => {
+            Action::Keypad { keys, submit } => {
                 if keys.is_empty() {
                     bail!(
                         "no keys to enter: the variable is empty or not set for graphene. Set it in graphene's environment, or \
@@ -886,6 +994,9 @@ impl Session {
                     self.device.tap(x, y)?;
                     std::thread::sleep(Duration::from_millis(120));
                 }
+                if *submit {
+                    self.submit_keypad(&pos)?;
+                }
                 Ok(None)
             }
             Action::Input { target, text, clear, enter, secret } => {
@@ -894,7 +1005,7 @@ impl Session {
                 }
                 let mut rect = None;
                 if let Some(t) = target {
-                    let (el, (x, y)) = self.resolve(t, el_timeout)?;
+                    let (el, (x, y)) = self.resolve(t, el_timeout, true)?;
                     self.device.tap(x, y)?;
                     std::thread::sleep(Duration::from_millis(200));
                     if *clear {
@@ -906,6 +1017,11 @@ impl Session {
                     rect = el.map(|e| e.bounds);
                 }
                 self.device.input_text(text)?;
+                if !*secret {
+                    if let Some(r) = rect {
+                        self.check_typed_script(text, r)?;
+                    }
+                }
                 if *enter {
                     self.device.press(Key::Enter)?;
                 }
@@ -952,7 +1068,7 @@ impl Session {
                 Ok(None)
             }
             Action::WaitFor { target, timeout } | Action::AssertVisible { target, timeout } => {
-                let (el, _) = self.resolve(target, timeout.unwrap_or(el_timeout))?;
+                let (el, _) = self.resolve(target, timeout.unwrap_or(el_timeout), false)?;
                 Ok(el.map(|e| e.bounds))
             }
             Action::AssertNotVisible { target, timeout } => {
@@ -1414,7 +1530,22 @@ impl Session {
             Err(_) => return vec![],
         };
         let density = self.device.density();
-        let issues = self.checker.analyze(els, screen, density, self.device.platform(), &self.app);
+        let mut issues = self.checker.analyze(els, screen, density, self.device.platform(), &self.app);
+        // Small touch targets not reported yet: one finding for the screen, listing them all.
+        let (small, rest): (Vec<_>, Vec<_>) = issues.into_iter().partition(|i| i.key.starts_with("small-target|"));
+        issues = rest;
+        let small: Vec<_> = small.into_iter().filter(|i| !self.findings.seen(&i.key)).collect();
+        if small.len() > 1 {
+            let sizes: Vec<String> = small.iter().map(|i| i.title.trim_start_matches("Small touch target: ").to_string()).collect();
+            issues.push(crate::checks::UiIssue {
+                title: format!("Small touch targets: {} on this screen", small.len()),
+                detail: format!("{}\n\n{}", sizes.join(", "), small[0].detail),
+                key: small.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join("\n"),
+                ..small[0].clone()
+            });
+        } else {
+            issues.extend(small);
+        }
         // An error message shown while a backend call failed is the backend's problem.
         let backend_now: Option<Finding> = self
             .findings
@@ -1498,7 +1629,7 @@ impl Session {
     /// Is `sel` on screen within `ms`? Records no step and no finding.
     pub fn visible_within(&mut self, sel: &Selector, ms: u64) -> bool {
         let was = std::mem::replace(&mut self.healable, false);
-        let found = self.resolve(sel, ms).is_ok_and(|(e, _)| e.is_some());
+        let found = self.resolve(sel, ms, false).is_ok_and(|(e, _)| e.is_some());
         self.healable = was;
         found
     }
@@ -1547,7 +1678,7 @@ impl Session {
             f.key = format!("slow-screen|{}", target.describe());
             ids.extend(self.record_finding(f, Some(step), None));
         }
-        let sensitive = matches!(action, Action::Keypad(_) | Action::Input { secret: true, .. }) || els.iter().any(|e| e.password);
+        let sensitive = matches!(action, Action::Keypad { .. } | Action::Input { secret: true, .. }) || els.iter().any(|e| e.password);
         if self.cfg.checks.security && sensitive && !self.secure_checked {
             self.secure_checked = true;
             let app = self.app.clone();
@@ -1833,6 +1964,39 @@ const ERROR_SHOWN: Duration = Duration::from_millis(2000);
 /// Everything that changes while a screen is still moving: which elements, their text and where they are.
 /// A ticking timer or clock ("Offer ends in 28:24") must not keep the screen "unsettled": digits are left out, and
 /// for text with digits only the position counts, since its width changes with every tick.
+/// The top of the on-screen keyboard, when one is shown.
+fn keyboard_top(els: &[Element]) -> Option<i32> {
+    let keys: Vec<&Element> = els.iter().filter(|e| e.class == "Key" && e.bounds.h() > 0).collect();
+    (keys.len() >= 10).then(|| keys.iter().map(|e| e.bounds.y1).min().unwrap_or(0))
+}
+
+/// A script other than Latin in what a field shows, when ASCII was typed into it: its name.
+fn foreign_script(shown: &str) -> Option<&'static str> {
+    shown
+        .chars()
+        .find(|c| c.is_alphanumeric() && *c as u32 >= 0x0370)
+        .map(|c| match c as u32 {
+            0x0900..=0x097F => "Devanagari",
+            0x0980..=0x09FF => "Bengali",
+            0x0B80..=0x0BFF => "Tamil",
+            0x0C00..=0x0C7F => "Telugu",
+            0x0600..=0x06FF => "Arabic",
+            0x0400..=0x04FF => "Cyrillic",
+            0x3040..=0x30FF | 0x4E00..=0x9FFF => "Japanese or Chinese",
+            0xAC00..=0xD7AF => "Korean",
+            _ => "non-Latin",
+        })
+        .filter(|_| shown.chars().filter(|c| c.is_alphanumeric()).all(|c| c as u32 >= 0x0370))
+}
+
+/// What a screen looks like for telling whether it is still: its layout, as a number.
+fn still_sig(els: &[Element]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    layout(els).hash(&mut h);
+    h.finish()
+}
+
 fn layout(els: &[Element]) -> String {
     let mut out = ui::signature(els);
     for e in els {
@@ -1863,6 +2027,15 @@ fn texts(els: &[Element]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tells_text_typed_in_another_script() {
+        assert_eq!(super::foreign_script("१०"), Some("Devanagari"));
+        assert_eq!(super::foreign_script("10"), None);
+        assert_eq!(super::foreign_script("Café 10"), None);
+        // An app showing a mix (a label with a local name) is not the keyboard's doing.
+        assert_eq!(super::foreign_script("₹ 10 राशि"), None);
+    }
+
     #[test]
     fn crash_titles() {
         let d = "FATAL EXCEPTION: main\nProcess: com.x, PID: 1\njava.lang.NullPointerException: boom\n\tat com.x.home.HomeViewModel.onClick(HomeViewModel.kt:42)";

@@ -47,7 +47,7 @@ Anywhere a step targets an element:
 | tap | `- tap: "Sign in"` |
 | long_press | `- long_press: { id: message }` |
 | input / type | `- type: "hello"` (focused field) · `- input: { into: "Email", text: "a@b.c", clear: true, enter: false }` · `secret: true` masks the text |
-| keypad | `- keypad: "${APP_PIN}"` taps each key on an on-screen keypad (PIN pads, calculators) |
+| keypad | `- keypad: "${APP_PIN}"` taps each key on an on-screen keypad (PIN pads, calculators). `- keypad: { keys: "${APP_PIN}", submit: true }` then taps the pad's submit key, the labelled key right of "0" (DONE, CHECK, PAY…) |
 | swipe | `- swipe: up` (finger direction) · `- swipe: { from: "50%,80%", to: "50%,20%", duration: 300 }` |
 | scroll | `- scroll: down` (content direction) |
 | scroll_to | `- scroll_to: "Privacy policy"` · `{ target: …, direction: down, max: 10 }` |
