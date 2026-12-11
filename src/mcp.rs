@@ -29,7 +29,7 @@ use crate::ui::Selector;
 
 const INSTRUCTIONS: &str = "graphene tests Android/iOS apps on a real device or emulator/simulator. \
 Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (returns the analysis of the run, adds it to the results workbook graphene-results.xlsx, optional PDF). graphene_results gives a past run's analysis or one finding's details and fix prompt. \
-While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds an issue; ask for one (screenshot: true) when you need to see the layout. \
+While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds a serious issue (layout findings such as small touch targets come as text); ask for one (screenshot: true) when you need to see the layout. \
 Elements are referenced by the numbers shown in the latest screen listing. \
 graphene_finish says what changed since the last run of the same test (new and fixed issues, steps that broke, screens and API responses that changed, slower launches and calls): lead with regressions when you report. \
 Beyond the UI it checks for PINs, passwords, tokens and card numbers in the app's logs and URLs, plain-HTTP calls, unprotected PIN screens (Android) and memory growth. \
@@ -731,8 +731,17 @@ impl Server {
                 } else {
                     None
                 };
-                // A picture only when something went wrong, or when asked for.
-                let shot = args.get("screenshot").and_then(Value::as_bool).unwrap_or(!out.ok || !out.new_findings.is_empty());
+                // A picture only when something went wrong, or when asked for. The layout checks (small targets,
+                // cut-off text) flag most new screens: sending a picture each time would make every turn slower,
+                // so those come back as text, and the agent asks for a screenshot when it wants to judge one.
+                let serious = out.new_findings.iter().any(|id| {
+                    s.findings.items.iter().any(|f| {
+                        &f.id == id
+                            && (f.severity <= crate::findings::Severity::High
+                                || !matches!(f.category, crate::findings::Category::Ui | crate::findings::Category::Accessibility))
+                    })
+                });
+                let shot = args.get("screenshot").and_then(Value::as_bool).unwrap_or(!out.ok || serious);
                 let mut c = vec![
                     json!({"type": "text", "text": format!("Step {}: {} → {}{}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default(), healed.map(|h| format!("\n{h}. Continue the flow with graphene_run_flow and from_step set to the next step.")).unwrap_or_default())}),
                 ];

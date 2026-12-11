@@ -506,12 +506,24 @@ impl Session {
         }
         let started = Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
-        let mut read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some();
+        let read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some();
+        // Screens (fingerprints) already looked for the text in a screenshot.
+        let mut read: Vec<u64> = vec![];
         // A replayed step whose element is gone: after a short wait, try healing before waiting it out.
         let mut may_heal = self.healable && self.replaying.is_some() && self.cfg.flows.heal;
         // (fingerprint, since): how long the screen has looked the same.
         let mut same: Option<(u64, Instant)> = None;
         let settled = Duration::from_millis(self.cfg.timeouts.stable_ms);
+        // (message, since): an error message the app has been showing instead of the element.
+        let mut error: Option<(String, Instant)> = None;
+        let visible = |els: &[Element]| -> String {
+            ui::interesting(els, screen)
+                .iter()
+                .take(20)
+                .map(|e| format!("\"{}\"", util::short(&e.label(), 30)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         loop {
             let els = self.hierarchy()?;
             let sig = ui::fingerprint(&els);
@@ -519,17 +531,22 @@ impl Session {
                 same = Some((sig, Instant::now()));
             }
             let found = ui::find(&els, sel, screen);
+            let steady = same.is_some_and(|(_, t)| t.elapsed() >= settled);
             if let Some(e) = found {
                 // "PAY" contained in "Payment from …" may only mean the screen is still loading:
                 // take a partial match once the screen has settled, and an exact one at once.
-                let steady = same.is_some_and(|(_, t)| t.elapsed() >= settled);
                 if ui::exact(e, sel) || steady || Instant::now() >= deadline {
                     self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
                     return Ok((Some(e.clone()), e.bounds.center()));
                 }
             }
-            // Not in the accessibility tree: look for the text in a screenshot, once, before waiting it out.
-            if found.is_none() && std::mem::take(&mut read_text) {
+            // Not in the accessibility tree: look for the text in a screenshot. Only on a screen that has settled
+            // (one still loading has not drawn it either, and a read costs a screenshot and text recognition,
+            // which is slow when Vision is cold or busy with parallel runs), once per screen. A screen that never
+            // settles is read once, halfway through the wait.
+            let halfway = started.elapsed() * 2 >= Duration::from_millis(timeout_ms);
+            if found.is_none() && read_text && !read.contains(&sig) && (steady || (halfway && read.is_empty())) {
+                read.push(sig);
                 if let Ok(r) = self.recognized_elements() {
                     if let Some(e) = ui::find(&r, sel, screen) {
                         self.last_target = Some((e.clone(), record::stable_selector(e, &r, screen)));
@@ -546,10 +563,25 @@ impl Session {
                     return Ok((Some(e.clone()), e.bounds.center()));
                 }
             }
+            // An error the app keeps showing will not turn into the element: stop waiting instead of waiting it out.
+            if found.is_none() {
+                error = self.checker.error_message(&els).map(|m| match error.take() {
+                    Some((prev, since)) if prev == m => (prev, since),
+                    _ => (m.to_string(), Instant::now()),
+                });
+                if let Some((m, since)) = &error {
+                    if since.elapsed() >= ERROR_SHOWN {
+                        bail!(
+                            "{} not found: the app shows \"{}\" instead (graphene stops waiting once an error stays on screen). Visible: {}",
+                            sel.describe(),
+                            util::short(m, 80),
+                            visible(&els)
+                        );
+                    }
+                }
+            }
             if Instant::now() >= deadline {
-                let visible: Vec<String> =
-                    ui::interesting(&els, screen).iter().take(20).map(|e| format!("\"{}\"", util::short(&e.label(), 30))).collect();
-                bail!("{} not found within {} ms. Visible: {}", sel.describe(), timeout_ms, visible.join(", "));
+                bail!("{} not found within {} ms. Visible: {}", sel.describe(), timeout_ms, visible(&els));
             }
             self.invalidate();
             std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
@@ -1786,6 +1818,10 @@ fn crash_title(summary: &str, details: &str, app: &str) -> String {
         _ => format!("Crash: {}", util::short(summary, 90)),
     }
 }
+
+/// How long an error message (checks.error_patterns) must stay on screen before a wait for an element gives up
+/// early. Long enough for a toast that the app replaces with a retry, short next to a 15-45 s timeout.
+const ERROR_SHOWN: Duration = Duration::from_millis(2000);
 
 /// Everything that changes while a screen is still moving: which elements, their text and where they are.
 /// A ticking timer or clock ("Offer ends in 28:24") must not keep the screen "unsettled": digits are left out, and

@@ -18,6 +18,11 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Headers named like credentials (`X-Auth-Token`, `X-Session-Id`, `X-Signature`…) are masked in saved API logs, not only the ones in `redact_headers`.
 - `--config ../graphene.yaml` from inside `.graphene/` resolves the project to the folder around `.graphene/`.
 - Text recognition (PIN pads, text not in the accessibility tree) retries when Vision fails, as it can with several runs reading text at once.
+- Faster runs when something goes wrong or text has to be read from the screen:
+  - A step waiting for an element stops once the app has shown an error message (`checks.error_patterns`: "Something went wrong", "Unable to process your request", "We couldn't process…") for 2 s, instead of waiting out a 15-45 s timeout.
+  - Text recognition (for text missing from the accessibility tree) runs only once a screen has settled, once per screen, not straight after a tap while the next screen loads. That read was what made "wait for the home screen" steps take 20-40 s when Vision was cold or busy with another run; they now take about as long as the screen does.
+  - When Vision fails on the Neural Engine (two runs reading text at once), the retry runs on the CPU.
+  - `graphene_act` returns a screenshot for a failed step or a serious finding, not for every small-touch-target or cut-off-text finding, so AI turns stay small. Those findings still come back as text.
 - An API failure whose URL carries a per-call id (`/pay/Qx7rT2kL…`) is recognised as the same issue from run to run.
 
 ### Added

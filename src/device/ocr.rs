@@ -76,13 +76,18 @@ pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
     let path = std::env::temp_dir()
         .join(format!("graphene-ocr-{}-{:?}.png", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
     std::fs::write(&path, png)?;
-    // Vision sometimes fails outright when several processes read text at once (parallel runs): try again.
+    // Vision sometimes fails outright when several processes read text at once (parallel runs), on the Neural
+    // Engine ("e5rt … compute operation"): try again on the CPU, which has no such limit.
     let mut tries = 0;
     let out = loop {
         tries += 1;
-        let out = std::process::Command::new(&bin).arg(&path).output();
-        match out {
-            Ok(o) if !o.status.success() && tries < 3 => std::thread::sleep(std::time::Duration::from_millis(400 * tries)),
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg(&path);
+        if tries > 1 {
+            cmd.arg("--cpu");
+        }
+        match cmd.output() {
+            Ok(o) if !o.status.success() && tries < 3 => std::thread::sleep(std::time::Duration::from_millis(200 * tries)),
             o => break o,
         }
     };

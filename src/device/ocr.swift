@@ -1,6 +1,7 @@
 // graphene text recognition: prints every text line Vision finds in a PNG as
 // "text<TAB>x1<TAB>y1<TAB>x2<TAB>y2" in pixels (origin top-left).
 // Used for UI the accessibility tree does not expose (secure PIN pads, games, canvases).
+// `--cpu` after the path keeps Vision off the Neural Engine, which fails when several processes use it at once.
 import AppKit
 import Foundation
 import Vision
@@ -16,6 +17,7 @@ let (w, h) = (Double(cg.width), Double(cg.height))
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
 request.usesLanguageCorrection = false
+if CommandLine.arguments.dropFirst(2).contains("--cpu") { request.usesCPUOnly = true }
 try VNImageRequestHandler(cgImage: cg).perform([request])
 for o in request.results ?? [] {
   guard let c = o.topCandidates(1).first else { continue }

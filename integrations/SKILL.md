@@ -113,7 +113,7 @@ Never ask the user to paste a PIN, password or OTP into the chat, and never writ
 ## Driving the app yourself
 
 1. `graphene_screen`: read the numbered element list. Add `screenshot: true` only when you need to see the screen (layout, images, something the list does not explain).
-2. `graphene_act {action, element}`: every action is recorded with automatic crash, UI and API checks. It returns the new element list, plus a screenshot when the step failed or graphene found an issue.
+2. `graphene_act {action, element}`: every action is recorded with automatic crash, UI and API checks. It returns the new element list, plus a screenshot when the step failed or graphene found a serious issue (layout findings such as small touch targets come as text: ask for `screenshot: true` to judge one).
 3. `graphene_assert` for each expected result; failures become findings.
 4. Check each result critically, and report anything wrong that graphene did not flag with `graphene_report_issue`:
    - `owner: backend` only when the evidence points at the server: a failing call in `graphene_network`, a 5xx, or wrong data from the API. graphene attaches the request and response logs.

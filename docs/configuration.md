@@ -39,7 +39,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `checks.enabled` | true | |
 | `checks.accessibility` | true | |
 | `checks.min_touch_target` | 40 | dp / pt |
-| `checks.error_patterns` | common phrases | Regexes for visible error messages |
+| `checks.error_patterns` | common phrases | Regexes for visible error messages. Each is reported, and a step waiting for an element stops once one has stayed on screen for 2 s instead of waiting out its timeout |
 | `checks.placeholder_patterns` | null, undefined, NaN… | Unbound-data markers |
 | `checks.overlap` / `offscreen` / `blank_screen` | true | |
 | `checks.security` | true | Secrets in app logs, plain HTTP, secrets in URLs, sensitive screens not hidden in the app switcher (see [network](network.md#security-checks)) |

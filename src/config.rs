@@ -272,7 +272,8 @@ impl Default for ChecksConfig {
                 r"(network|server|internal|unknown) error".into(),
                 r"please try again( later)?".into(),
                 r"\bexception\b".into(),
-                r"unable to (load|connect)".into(),
+                r"unable to (load|connect|process)".into(),
+                r"could(n['’]t| not) (process|complete|load|connect)".into(),
             ],
             placeholder_patterns: vec![
                 "null".into(),

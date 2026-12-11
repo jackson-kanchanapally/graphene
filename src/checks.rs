@@ -27,6 +27,14 @@ impl Checker {
         Checker { error_res, cfg: cfg.clone() }
     }
 
+    /// The first error message on screen ("Something went wrong", "Unable to process your request"), if any.
+    pub fn error_message<'a>(&self, els: &'a [Element]) -> Option<&'a str> {
+        els.iter()
+            .filter(|e| !e.editable && e.class != "Key")
+            .map(|e| e.text.trim())
+            .find(|t| !t.is_empty() && self.error_res.iter().any(|r| r.is_match(t)))
+    }
+
     pub fn analyze(&self, els: &[Element], screen: (i32, i32), density: f32, platform: Platform, app_id: &str) -> Vec<UiIssue> {
         if !self.cfg.enabled {
             return vec![];
@@ -263,6 +271,21 @@ mod tests {
         let title = el("Enter amount", Rect { x1: 20, y1: 100, x2: 370, y2: 160 }, false);
         let found = c.analyze(&[title, key], (390, 844), 1.0, Platform::Ios, "com.x");
         assert!(found.is_empty(), "{:?}", found.iter().map(|i| &i.title).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn finds_the_error_message_a_wait_gives_up_on() {
+        let c = Checker::new(&ChecksConfig::default());
+        let r = Rect { x1: 0, y1: 0, x2: 300, y2: 40 };
+        for msg in ["Unable to process your request", "We couldn’t process your request. Please try again", "Could not complete payment"]
+        {
+            assert_eq!(c.error_message(&[el("UPI Lite", r, false), el(msg, r, false)]), Some(msg));
+        }
+        // Ordinary screens, a field holding typed text and failed rows in a history list are not errors.
+        let field = Element { editable: true, ..el("something went wrong", r, false) };
+        for els in [vec![el("Payment History", r, false), el("Failed", r, false)], vec![field]] {
+            assert_eq!(c.error_message(&els), None);
+        }
     }
 
     #[test]
