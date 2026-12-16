@@ -40,7 +40,7 @@ pub struct Faults {
 
 pub struct ProxyHandle {
     stop: Arc<AtomicBool>,
-    port: u16,
+    pub port: u16,
     pub faults: Arc<Mutex<Faults>>,
     /// Only decrypt, record and slow down connections from iOS simulator processes (used while the proxy is the
     /// Mac's system proxy: the Mac's own apps don't trust graphene's CA and must pass through untouched).

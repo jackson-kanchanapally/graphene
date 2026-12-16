@@ -143,7 +143,8 @@ impl HierarchyServer {
         use std::io::Write;
         let stdin = self.stdin.as_mut().ok_or(None)?;
         stdin.write_all(b"dump\n").and_then(|_| stdin.flush()).map_err(|_| None)?;
-        let line = self.lines.recv_timeout(std::time::Duration::from_secs(15)).map_err(|_| None)?;
+        // A frozen app keeps the read waiting until it answers again: as long as the server runs, that is no failure.
+        let line = self.lines.recv_timeout(std::time::Duration::from_secs(60)).map_err(|_| None)?;
         match line.strip_prefix("ERR ") {
             Some(msg) => Err(Some(msg.to_string())),
             None if line.starts_with("<?xml") => Ok(line),
@@ -174,6 +175,8 @@ pub struct Android {
     anr_seen: usize,
     /// `None` until first used; `Some(None)` when it is unavailable and `uiautomator dump` is used instead.
     hierarchy_server: Option<Option<HierarchyServer>>,
+    /// How often the hierarchy server stopped answering in this run.
+    server_lost: u8,
     /// Every process id the app had during the test, to pick its lines out of logcat.
     pids: std::collections::BTreeSet<String>,
 }
@@ -188,6 +191,7 @@ impl Android {
             proxy_port: None,
             anr_seen: 0,
             hierarchy_server: None,
+            server_lost: 0,
             pids: Default::default(),
         })
     }
@@ -206,9 +210,15 @@ impl Android {
             Ok(xml) => Some(Ok(xml)),
             Err(Some(msg)) => Some(Err(anyhow::anyhow!("reading the screen failed: {msg}"))),
             Err(None) => {
-                // Gone (device restarted, another UiAutomation client took over, …): stop it for good.
-                self.hierarchy_server = Some(None);
-                None
+                // Gone (device restarted, another UiAutomation client took over, …): start it again, a few times, as
+                // `uiautomator dump` is many times slower.
+                self.hierarchy_server = None;
+                self.server_lost += 1;
+                if self.server_lost > 3 {
+                    self.hierarchy_server = Some(None);
+                    return None;
+                }
+                self.server_xml()
             }
         }
     }
@@ -372,6 +382,16 @@ fn escape_input(text: &str) -> String {
     text.replace('\'', "'\\''").replace(' ', "%s")
 }
 
+/// The top of the visible keyboard in `dumpsys window`'s lines about insets
+/// (`InsetsSource id=3 type=ime frame=[0,1541][1080,2424] … visible=true`; `type=ITYPE_IME` before Android 14).
+fn ime_top(dump: &str) -> Option<i32> {
+    dump.lines()
+        .filter(|l| (l.contains("type=ime") || l.contains("ITYPE_IME")) && l.contains("visible=true"))
+        .map(|l| parse_bounds(l.split_once(" frame=").map_or("", |(_, r)| r.split_whitespace().next().unwrap_or(""))))
+        .find(|b| b.h() > 0)
+        .map(|b| b.y1)
+}
+
 pub fn parse_crashes(log: &str, app: &str) -> Vec<CrashReport> {
     let mut reports = vec![];
     let mut cur: Vec<String> = vec![];
@@ -386,7 +406,7 @@ pub fn parse_crashes(log: &str, app: &str) -> Vec<CrashReport> {
                 .find(|l| !l.starts_with("FATAL") && !l.starts_with("Process:") && !l.trim().is_empty())
                 .cloned()
                 .unwrap_or_else(|| "App crashed".into());
-            reports.push(CrashReport { kind: "crash".into(), summary: summary.trim().to_string(), details: body });
+            reports.push(CrashReport { kind: "crash".into(), summary: summary.trim().to_string(), details: body, at_ms: None });
         }
         cur.clear();
     };
@@ -453,6 +473,15 @@ impl Device for Android {
         Ok(png)
     }
 
+    fn keyboard_top(&mut self) -> Option<i32> {
+        ime_top(&self.shell("dumpsys window | grep InsetsSource").ok()?)
+    }
+
+    fn reads_wait_for_app(&self) -> bool {
+        // (`uiautomator dump` also waits for animations to end.)
+        matches!(self.hierarchy_server, Some(Some(_)))
+    }
+
     fn tap(&mut self, x: i32, y: i32) -> Result<()> {
         self.shell(&format!("input tap {x} {y}")).map(|_| ())
     }
@@ -506,7 +535,13 @@ impl Device for Android {
     }
 
     fn stop(&mut self, app: &str) -> Result<()> {
-        self.shell(&format!("am force-stop {app}")).map(|_| ())
+        let focus = self.shell(&format!("am force-stop {app}; dumpsys window | grep mCurrentFocus || true"))?;
+        // A permission question the app had open outlives it, and would cover the next launch.
+        if let Some(dialog) = focus.split_whitespace().find(|w| w.contains("GrantPermissionsActivity")) {
+            let package = dialog.split('/').next().unwrap_or_default();
+            self.shell(&format!("am force-stop {package}"))?;
+        }
+        Ok(())
     }
 
     fn save_app_data(&mut self, app: &str, to: &std::path::Path) -> Result<bool> {
@@ -638,7 +673,8 @@ impl Device for Android {
         if out.trim().is_empty() {
             return Ok(None);
         }
-        Ok(Some(out.contains(app)))
+        // Android's question about a permission the app asked for is part of the app.
+        Ok(Some(out.contains(app) || out.contains("GrantPermissionsActivity")))
     }
 
     fn begin_crash_watch(&mut self, _app: &str) -> Result<()> {
@@ -657,7 +693,7 @@ impl Device for Android {
         let anrs: Vec<&str> = anr.lines().filter(|l| l.contains(&format!("ANR in {app}"))).collect();
         for l in anrs.iter().skip(self.anr_seen) {
             let details: Vec<&str> = anr.lines().skip_while(|x| x != l).take(12).collect();
-            v.push(CrashReport { kind: "anr".into(), summary: l.trim().to_string(), details: details.join("\n") });
+            v.push(CrashReport { kind: "anr".into(), summary: l.trim().to_string(), details: details.join("\n"), at_ms: None });
         }
         self.anr_seen = anrs.len();
         Ok(v)
@@ -711,6 +747,15 @@ mod tests {
   <node index="0" text="Login" resource-id="com.x:id/login" class="android.widget.Button" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,200][980,320]" />
   <node index="1" text="" resource-id="com.x:id/email" class="android.widget.EditText" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,400][980,520]" />
 </node></hierarchy>"#;
+
+    #[test]
+    fn finds_the_keyboard() {
+        let shown = "  mSource=InsetsSource id=3 type=ime frame=[0,1541][1080,2424] visibleFrame=[0,1541][1080,2424] visible=true flags=";
+        assert_eq!(super::ime_top(shown), Some(1541));
+        assert_eq!(super::ime_top("InsetsSource type=ITYPE_IME frame=[0,1400][1080,2400] visible=true"), Some(1400));
+        assert_eq!(super::ime_top(&shown.replace("visible=true", "visible=false")), None);
+        assert_eq!(super::ime_top("InsetsSource id=1 type=statusBars frame=[0,0][1080,142] visible=true"), None);
+    }
 
     #[test]
     fn parses_hierarchy() {

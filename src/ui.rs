@@ -205,7 +205,7 @@ pub fn listing(els: &[&Element]) -> String {
         if e.focused {
             flags.push("focused")
         }
-        let (cx, cy) = e.bounds.center();
+        let (cx, cy) = e.touch_point();
         let mut line = format!("[{i}] {} \"{}\"", e.short_class(), crate::util::short(&e.label(), 80));
         if !e.id.is_empty() {
             line.push_str(&format!(" id={}", e.short_id()));

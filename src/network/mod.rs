@@ -347,6 +347,7 @@ pub fn save_evidence(
     cfg: &NetworkConfig,
     excerpt_chars: usize,
 ) -> Result<BackendEvidence> {
+    let ex = &Exchange { url: crate::security::mask_params(&ex.url), ..ex.clone() };
     let rel = format!("api/{finding_id}");
     let dir = run_dir.join(&rel);
     std::fs::create_dir_all(&dir)?;
@@ -613,6 +614,15 @@ impl NetworkCapture {
         }
         let _ = c;
         false
+    }
+
+    /// The port calls are captured on, when capture runs through the proxy.
+    pub fn proxy_port(&self) -> Option<u16> {
+        #[cfg(feature = "proxy")]
+        if let Source::Proxy(h) = &self.source {
+            return Some(h.port);
+        }
+        None
     }
 
     pub fn all(&self) -> Vec<Exchange> {

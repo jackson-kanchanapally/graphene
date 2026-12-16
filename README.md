@@ -148,7 +148,7 @@ Everything graphene writes stays in the hidden `.graphene/` folder: the workbook
 |---|---|
 | **Crashes** | Crashes and ANRs with stack traces, and the app quietly dying |
 | **API** | 5xx, 4xx, timeouts, bad JSON, slow calls, plus *why* each one failed, read from the response |
-| **UI** | `null` and placeholder text, visible errors, overlapping or cut-off views, blank screens |
+| **UI** | `null` and placeholder text, visible errors, overlapping or cut-off views, blank screens, endless spinners, buttons that do nothing |
 | **Accessibility** | Unlabelled controls and small touch targets |
 | **Conditions** | Offline, slow 3G, injected server errors, dark mode, largest text, landscape |
 | **Security** | Secrets and card numbers in logs, plain HTTP, tokens in URLs |

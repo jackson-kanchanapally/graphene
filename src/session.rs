@@ -229,10 +229,19 @@ pub struct Session {
     checker: Checker,
     evidence: Evidence,
     cache: Option<(Instant, Vec<Element>)>,
-    /// The layout (fingerprint) of the latest read and when it first looked like that, and the layout settle()
-    /// last returned: a tap waits until the screen has stayed still unless settle() already saw it stay still.
+    /// The layout (fingerprint) of the latest read and when the screen first looked like that.
     seen: Option<(u64, Instant)>,
-    settled: Option<u64>,
+    /// Since when each element on screen has been where it is (see `place`): one that has only just arrived there
+    /// may still be moving on screen, as iOS reports where an animation will end.
+    placed: std::collections::HashMap<u64, Instant>,
+    /// How long the app kept a read of its screen waiting, when that was suspiciously long.
+    hung: Option<Duration>,
+    /// A button tapped with no effect so far (see `check_quiet_tap`).
+    quiet_tap: Option<QuietTap>,
+    /// The screen (fingerprint) a tap was made on.
+    before_tap: Option<u64>,
+    /// Servers the app reached without the capture proxy.
+    uncaptured: std::collections::BTreeMap<String, bool>,
     /// The last screenshot and the layout it shows, until something changes the screen: reused instead of
     /// taking another while the screen still has that layout.
     shot: Option<(Instant, String, Vec<u8>)>,
@@ -382,7 +391,11 @@ impl Session {
             evidence: Evidence::default(),
             cache: None,
             seen: None,
-            settled: None,
+            placed: Default::default(),
+            hung: None,
+            quiet_tap: None,
+            before_tap: None,
+            uncaptured: Default::default(),
             shot: None,
             step_mark: None,
             recorded: vec![],
@@ -442,6 +455,42 @@ impl Session {
         Ok(s)
     }
 
+    /// Read the screen's elements, noticing when the app kept the read waiting (see `check_frozen`).
+    fn read_tree(&mut self) -> Result<Vec<Element>> {
+        let t0 = Instant::now();
+        let els = self.device.hierarchy();
+        let took = t0.elapsed();
+        if took >= FROZEN && self.device.reads_wait_for_app() {
+            self.hung = Some(self.hung.map_or(took, |h| h.max(took)));
+        }
+        els
+    }
+
+    /// The app answered a read of its screen only after 5 s or more, while the device answers quickly: its main
+    /// thread was blocked. (When the next read is slow too, the device is.)
+    fn check_frozen(&mut self, step: usize) -> Option<String> {
+        let hung = self.hung.take()?;
+        let t0 = Instant::now();
+        let els = self.device.hierarchy().ok()?;
+        if t0.elapsed() > Duration::from_millis(1000) {
+            return None;
+        }
+        let mut f = Finding::new(
+            format!("The app froze for {:.0} s", hung.as_secs_f64()),
+            Severity::High,
+            Category::Anr,
+            Owner::Client,
+            format!(
+                "During this step the app did not respond for {:.1} s: its main (UI) thread was blocked, so taps and scrolling did nothing. \
+                 Android offers the user to close an app that ignores a tap for 5 s. Move the work (network, database, files, locks, \
+                 heavy computing) off the main thread.",
+                hung.as_secs_f64()
+            ),
+        );
+        f.key = format!("froze|{}|{}", ui::screen_name(&els), self.steps.get(step - 1).map(|s| s.action.clone()).unwrap_or_default());
+        self.record_finding(f, Some(step), None)
+    }
+
     /// Current hierarchy. Reads are cached until an action changes the screen (or for 2 s), so a step does not
     /// re-read what the previous step just settled on; lookups that miss re-read before giving up.
     pub fn hierarchy(&mut self) -> Result<Vec<Element>> {
@@ -450,7 +499,7 @@ impl Session {
                 return Ok(els.clone());
             }
         }
-        let els = self.device.hierarchy()?;
+        let els = self.read_tree()?;
         self.cache = Some((Instant::now(), els.clone()));
         self.note_seen(&els, Instant::now());
         Ok(els)
@@ -462,6 +511,8 @@ impl Session {
         if self.seen.is_none_or(|(s, _)| s != sig) {
             self.seen = Some((sig, at));
         }
+        let was = std::mem::take(&mut self.placed);
+        self.placed = els.iter().map(place).map(|p| (p, was.get(&p).copied().unwrap_or(at))).collect();
     }
 
     fn invalidate(&mut self) {
@@ -485,7 +536,8 @@ impl Session {
         let deadline = Instant::now() + Duration::from_millis(t.settle_ms);
         std::thread::sleep(poll.min(Duration::from_millis(300)));
         let mut read_at = Instant::now();
-        let mut last = self.device.hierarchy()?;
+        let mut last = self.read_tree()?;
+        self.note_seen(&last, read_at);
         let mut state = layout(&last);
         let mut changed = before.is_some_and(|b| b != state);
         let mut since = read_at;
@@ -493,7 +545,8 @@ impl Session {
             // Reads start at most every poll_ms; a slow read (idb CLI ~250 ms) already counts as the wait.
             std::thread::sleep(poll.saturating_sub(read_at.elapsed()));
             read_at = Instant::now();
-            let Ok(next) = self.device.hierarchy() else { continue };
+            let Ok(next) = self.read_tree() else { continue };
+            self.note_seen(&next, read_at);
             let next_state = layout(&next);
             if next_state != state {
                 since = read_at;
@@ -507,16 +560,14 @@ impl Session {
             }
         }
         self.cache = Some((Instant::now(), last.clone()));
-        self.note_seen(&last, since);
-        self.settled = Some(still_sig(&last));
         Ok(last)
     }
 
     /// Find `sel` on screen (waiting up to `timeout_ms`) and where to touch it.
     ///
-    /// With `touch`, an element on a screen that has just changed is only touched once the screen has stayed the
-    /// same for `stable_ms`, unless settle() saw it settle: a sheet or popup that a check has just seen appear is
-    /// often still sliding in, and a tap during that animation is ignored by the app.
+    /// With `touch`, an element that has just arrived where it is (in an alert or sheet that is opening, a list that
+    /// is still gliding) is only touched once it has been there for `stable_ms`: a tap during the animation is
+    /// ignored by the app, or only stops the list. The rest of the screen may keep moving (a banner).
     fn resolve(&mut self, sel: &Selector, timeout_ms: u64, touch: bool) -> Result<(Option<Element>, (i32, i32))> {
         let screen = self.screen_size()?;
         if let Some(n) = sel.element {
@@ -524,7 +575,7 @@ impl Session {
                 self.listing.get(n).cloned().with_context(|| format!("no element #{n} in the last screen listing (call screen first)"))?;
             let listing = self.listing.clone();
             self.last_target = Some((el.clone(), record::stable_selector(&el, &listing, screen)));
-            return Ok((Some(el.clone()), el.bounds.center()));
+            return Ok((Some(el.clone()), el.touch_point()));
         }
         if let Some(p) = sel.resolve_point(screen) {
             return Ok((None, p));
@@ -563,10 +614,10 @@ impl Session {
                 // "PAY" contained in "Payment from …" may only mean the screen is still loading:
                 // take a partial match once the screen has settled, and an exact one at once
                 // (to touch it, once the screen is still).
-                let still = !touch || steady || self.settled == Some(layout_sig);
-                if (ui::exact(e, sel) && still) || steady || Instant::now() >= deadline {
+                let still = !touch || self.placed.get(&place(e)).is_some_and(|t| t.elapsed() >= settled);
+                if (still && (steady || ui::exact(e, sel))) || Instant::now() >= deadline {
                     self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
-                    return Ok((Some(e.clone()), e.bounds.center()));
+                    return Ok((Some(e.clone()), e.touch_point()));
                 }
             }
             // Not in the accessibility tree: look for the text in a screenshot. Only on a screen that has settled
@@ -579,7 +630,7 @@ impl Session {
                 if let Ok(r) = self.recognized_elements() {
                     if let Some(e) = ui::find(&r, sel, screen) {
                         self.last_target = Some((e.clone(), record::stable_selector(e, &r, screen)));
-                        return Ok((Some(e.clone()), e.bounds.center()));
+                        return Ok((Some(e.clone()), e.touch_point()));
                     }
                 }
             }
@@ -589,7 +640,7 @@ impl Session {
                     let new_sel = record::stable_selector(&e, &els, screen);
                     self.note_heal(sel, &new_sel, "graphene");
                     self.last_target = Some((e.clone(), new_sel));
-                    return Ok((Some(e.clone()), e.bounds.center()));
+                    return Ok((Some(e.clone()), e.touch_point()));
                 }
             }
             // An error the app keeps showing will not turn into the element: stop waiting instead of waiting it out.
@@ -810,9 +861,41 @@ impl Session {
         Ok(map)
     }
 
+    /// Find the element to touch, hiding the keyboard when that covers it: the tap would type a key instead.
+    fn resolve_uncovered(&mut self, sel: &Selector, timeout_ms: u64) -> Result<(Option<Element>, (i32, i32))> {
+        let (el, at) = self.resolve(sel, timeout_ms, true)?;
+        if el.as_ref().is_none_or(|e| e.class == "Key") {
+            return Ok((el, at));
+        }
+        let Some(top) = self.keyboard_over(at.1)? else { return Ok((el, at)) };
+        self.hide_keyboard(top, sel)?;
+        let (el, at) = self.resolve(sel, timeout_ms, true)?;
+        if self.keyboard_over(at.1)?.is_some() {
+            bail!("{} is still under the keyboard after hiding it", sel.describe());
+        }
+        Ok((el, at))
+    }
+
+    /// The top of the on-screen keyboard, when it covers the height `y`.
+    fn keyboard_over(&mut self, y: i32) -> Result<Option<i32>> {
+        let els = self.hierarchy()?;
+        let mut top = keyboard_top(&els);
+        // Where its keys are not among the elements (Android), ask the device, if there can be a keyboard there.
+        if top.is_none() && y > self.screen_size()?.1 / 3 && els.iter().any(|e| e.focused) {
+            top = self.device.keyboard_top();
+        }
+        Ok(top.filter(|top| y >= *top))
+    }
+
     /// Hide the keyboard (its top at `top`) that covers `sel`, with the keyboard's Done (on its toolbar or its
     /// return key). Without one, say so rather than tap a key or submit the form with another return key.
     fn hide_keyboard(&mut self, top: i32, sel: &Selector) -> Result<()> {
+        if self.device.platform() == Platform::Android {
+            self.log("       (hiding the keyboard, which covers the element)");
+            self.device.press(Key::Back)?;
+            self.settle(None)?;
+            return Ok(());
+        }
         let els = self.hierarchy()?;
         let done = els.iter().find(|e| {
             let label = if e.text.trim().is_empty() { &e.desc } else { &e.text };
@@ -820,6 +903,10 @@ impl Session {
                 && e.enabled
                 && (e.class == "Key" || (e.bounds.y2 <= top + 4 && e.bounds.y1 >= top - 80))
         });
+        // A plain "return" closes the keyboard of a one-line field. (In a text view it types a new line, and keys named
+        // Go, Search or Send do something.)
+        let one_line = !els.iter().any(|e| e.class == "TextView" && e.editable);
+        let done = done.or_else(|| els.iter().find(|e| one_line && e.class == "Key" && e.label().trim().eq_ignore_ascii_case("return")));
         let Some(done) = done else {
             bail!(
                 "{} is under the keyboard and the keyboard has no Done key: hide it first (a step tapping a blank area \
@@ -882,6 +969,14 @@ impl Session {
         self.device.tap(x, y)
     }
 
+    /// Scroll a vertical list by `by` (positive: further down), slowly enough that it does not glide on.
+    fn drag_list(&mut self, by: i32) -> Result<()> {
+        let (w, h) = self.screen_size()?;
+        let from = h / 2 + by / 2;
+        self.invalidate();
+        self.device.swipe((w / 2, from), (w / 2, from - by), 900)
+    }
+
     fn swipe_dir(&mut self, d: Dir) -> Result<()> {
         let (w, h) = self.screen_size()?;
         let (from, to) = match d {
@@ -906,7 +1001,7 @@ impl Session {
                 let deadline = t0 + Duration::from_millis(self.cfg.timeouts.launch_ms);
                 loop {
                     std::thread::sleep(Duration::from_millis(100));
-                    let els = self.device.hierarchy().unwrap_or_default();
+                    let els = self.read_tree().unwrap_or_default();
                     if els.iter().filter(|e| e.clickable || !e.text.is_empty()).count() >= 2 || Instant::now() > deadline {
                         break;
                     }
@@ -939,27 +1034,23 @@ impl Session {
                 self.device.install(&p).map(|_| None)
             }
             Action::Tap(sel) => {
-                let (mut el, (mut x, mut y)) = self.resolve(sel, el_timeout, true)?;
-                // A button the keyboard covers: the tap would type a key instead.
-                if el.as_ref().is_some_and(|e| e.class != "Key") {
-                    if let Some(top) = keyboard_top(&self.hierarchy()?).filter(|top| y >= *top) {
-                        self.hide_keyboard(top, sel)?;
-                        (el, (x, y)) = self.resolve(sel, el_timeout, true)?;
-                        if keyboard_top(&self.hierarchy()?).is_some_and(|top| y >= top) {
-                            bail!("{} is still under the keyboard after hiding it", sel.describe());
-                        }
-                    }
-                }
+                let (el, (x, y)) = self.resolve_uncovered(sel, el_timeout)?;
                 if let Some(e) = &el {
                     if !e.enabled {
                         bail!("{} is disabled", sel.describe());
                     }
                 }
-                self.device.tap(x, y)?;
+                self.before_tap = self.cache.as_ref().map(|(_, els)| ui::fingerprint(els));
+                if el.as_ref().is_some_and(Element::is_ios_switch) {
+                    // A switch can miss a touch that lasts no time at all.
+                    self.device.long_press(x, y, 100)?;
+                } else {
+                    self.device.tap(x, y)?;
+                }
                 Ok(Some(el.map(|e| e.bounds).unwrap_or(Rect { x1: x - 20, y1: y - 20, x2: x + 20, y2: y + 20 })))
             }
             Action::LongPress(sel) => {
-                let (el, (x, y)) = self.resolve(sel, el_timeout, true)?;
+                let (el, (x, y)) = self.resolve_uncovered(sel, el_timeout)?;
                 self.device.long_press(x, y, 1000)?;
                 Ok(el.map(|e| e.bounds))
             }
@@ -1005,7 +1096,7 @@ impl Session {
                 }
                 let mut rect = None;
                 if let Some(t) = target {
-                    let (el, (x, y)) = self.resolve(t, el_timeout, true)?;
+                    let (el, (x, y)) = self.resolve_uncovered(t, el_timeout)?;
                     self.device.tap(x, y)?;
                     std::thread::sleep(Duration::from_millis(200));
                     if *clear {
@@ -1036,22 +1127,44 @@ impl Session {
             }
             Action::ScrollTo { target, dir, max } => {
                 let screen = self.screen_size()?;
-                let mut unchanged = 0;
-                for _ in 0..=*max {
+                let vertical = matches!(dir, Dir::Up | Dir::Down);
+                let (top, bottom) = (screen.1 * 12 / 100, screen.1 * 9 / 10);
+                let (mut unchanged, mut swipes, mut nudges) = (0, 0, 0);
+                // A swipe can carry the list further than one screen, past the target: then look back, in short drags.
+                let (mut overshot, mut back) = (false, false);
+                while swipes <= *max {
                     let els = self.hierarchy()?;
                     if let Some(e) = ui::find(&els, target, screen) {
-                        // Bring it fully on screen if it is clipped at the bottom.
-                        if e.bounds.y2 <= screen.1 * 9 / 10 {
+                        // Bring it fully on screen if it is cut off at the bottom, or under the header after a swipe.
+                        let off = e.bounds.y2 > bottom || (swipes > 0 && e.bounds.y1 < top);
+                        if !off || !vertical || nudges >= 3 {
                             return Ok(Some(e.bounds));
                         }
+                        let (found, before, y) = (e.bounds, still_sig(&els), screen.1 / 2);
+                        let by = (found.center().1 - y).clamp(-screen.1 * 35 / 100, screen.1 * 35 / 100);
+                        self.drag_list(by)?;
+                        nudges += 1;
+                        if still_sig(&self.settle(None)?) == before {
+                            return Ok(Some(found));
+                        }
+                        continue;
                     }
                     let before = ui::signature(&els) + &texts(&els);
-                    self.swipe_dir(*dir)?;
+                    if back {
+                        self.drag_list(if matches!(dir, Dir::Up) { -screen.1 * 3 / 10 } else { screen.1 * 3 / 10 })?;
+                    } else {
+                        self.swipe_dir(*dir)?;
+                    }
                     let after = self.settle(Some(layout(&els)))?;
+                    swipes += 1;
+                    overshot |= !back && vertical && !rows_in_common(&els, &after, (top, bottom));
                     if ui::signature(&after) + &texts(&after) == before {
                         unchanged += 1;
                         if unchanged >= 2 {
-                            break;
+                            if back || !overshot {
+                                break;
+                            }
+                            (back, unchanged, swipes) = (true, 0, 0);
                         }
                     }
                 }
@@ -1124,7 +1237,7 @@ impl Session {
                     if let Some(e) = hit {
                         if let Some(s) = status {
                             if e.status != *s {
-                                bail!("{} {} returned {} (expected {s})", e.method, e.url, e.status);
+                                bail!("{} {} returned {} (expected {s})", e.method, crate::security::mask_params(&e.url), e.status);
                             }
                         }
                         return Ok(None);
@@ -1155,13 +1268,19 @@ impl Session {
         // What the screen looked like before, if it was read recently: tells settle() whether the action did anything.
         let before = self.cache.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_millis(2000)).map(|(_, els)| layout(els));
         if action.mutates() {
+            self.check_quiet_tap(false);
             self.invalidate();
         }
+        if matches!(action, Action::Stop) {
+            self.note_uncaptured();
+        }
+        let calls_before = self.net.all().len();
+        self.before_tap = None;
         self.last_target = None;
         self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
         let profile = std::env::var_os("GRAPHENE_PROFILE").is_some();
         let mut marks: Vec<(&str, Instant)> = vec![("start", t0)];
-        let res = self.exec(action);
+        let mut res = self.exec(action);
         marks.push(("action", Instant::now()));
         self.healable = false;
         self.record_step(action, res.is_ok());
@@ -1179,7 +1298,7 @@ impl Session {
         };
         marks.push(("settle", Instant::now()));
         let screen_name = ui::screen_name(&els);
-        let failed = res.is_err();
+        let mut failed = res.is_err();
         let mark = res.as_ref().ok().cloned().flatten();
         let want_shot = match self.cfg.evidence.screenshots {
             ScreenshotMode::EveryStep => true,
@@ -1213,19 +1332,47 @@ impl Session {
         marks.push(("evidence", Instant::now()));
         // Network triage for calls made during this step.
         new_findings.extend(self.poll_network(Some(index)));
+        if let (Action::Tap(_), false, Some(sig), Some((e, _))) = (action, failed, self.before_tap, &self.last_target) {
+            if (e.class.ends_with("Button") || e.is_ios_switch())
+                && !in_a_row(e, &els)
+                && ui::fingerprint(&els) == sig
+                && self.net.all().len() == calls_before
+            {
+                self.quiet_tap = Some(QuietTap { step: index, label: e.label(), screen: sig, calls: calls_before, at: Instant::now() });
+            }
+        }
         marks.push(("network", Instant::now()));
         // Crashes / ANRs.
-        if action.mutates() && !matches!(action, Action::Stop) {
+        let mut gone = false;
+        if (action.mutates() || failed) && !matches!(action, Action::Stop) {
             // Back/Home/links may legitimately leave the app: only real crash reports count then.
             let may_leave = matches!(
                 action,
                 Action::Press(Key::Back) | Action::Press(Key::Home) | Action::OpenLink(_) | Action::Device(_) | Action::Network(_)
             );
-            new_findings.extend(self.check_crashes(index, may_leave));
+            let (ids, state) = self.check_crashes(index, may_leave);
+            new_findings.extend(ids);
+            gone = state != AppState::Open;
+            // The action itself went through, but the app did not survive it: that is no pass.
+            if state == AppState::Dead && res.is_ok() {
+                let why = "the app crashed or closed during this step";
+                if let Some(s) = self.steps.last_mut() {
+                    s.status = StepStatus::Failed;
+                    s.error = Some(why.into());
+                }
+                res = Err(anyhow::anyhow!(why));
+                failed = true;
+            }
         }
+        // (A cold start may well take that long on a slow device: `launch` has a check of its own.)
+        if gone || matches!(action, Action::Launch { .. } | Action::Stop | Action::Install(_)) {
+            self.hung = None;
+        }
+        new_findings.extend(self.check_frozen(index));
         marks.push(("crashes", Instant::now()));
         // UI heuristics once per distinct screen (or when asked).
-        if !els.is_empty() {
+        // (and not of the home screen or another app, when this one is gone).
+        if !els.is_empty() && !gone {
             let sig = ui::signature(&els) + &texts(&els);
             if matches!(action, Action::CheckUi) || self.checked_screens.insert(sig) {
                 new_findings.extend(self.run_ui_checks(&els, index, matches!(action, Action::CheckUi)));
@@ -1237,7 +1384,8 @@ impl Session {
             new_findings.extend(self.step_checks(action, &els, index, t0.elapsed().as_millis() as u64));
         }
         // Functional failure, attributed to the backend when an API failure explains it.
-        if let Err(e) = &res {
+        // A crash has its own finding.
+        if let (Err(e), false) = (&res, gone && new_findings.iter().any(|id| self.is_crash(id))) {
             new_findings.extend(self.functional_failure(index, &desc, &format!("{e:#}")));
         }
         marks.push(("checks", Instant::now()));
@@ -1328,6 +1476,7 @@ impl Session {
     /// Evidence that a flow passed: a screenshot of the screen it ended on, on its last step (unless that step has
     /// one, or `evidence.pass_screenshot` / `evidence.screenshots: off` say not to).
     pub fn flow_evidence(&mut self) {
+        self.check_quiet_tap(true);
         if !self.cfg.evidence.pass_screenshot || self.cfg.evidence.screenshots == crate::config::ScreenshotMode::Off {
             return;
         }
@@ -1452,7 +1601,7 @@ impl Session {
                         "{}\n\n{} {} → {} in {} ms.{}",
                         v.reason,
                         ex.method,
-                        ex.url,
+                        crate::security::mask_params(&ex.url),
                         if ex.status == 0 { "no response".to_string() } else { ex.status.to_string() },
                         ex.duration_ms,
                         match v.diagnosis.explain() {
@@ -1471,11 +1620,19 @@ impl Session {
         ids
     }
 
-    fn check_crashes(&mut self, step: usize, may_leave: bool) -> Vec<String> {
+    fn is_crash(&self, id: &str) -> bool {
+        self.findings.items.iter().any(|f| f.id == id && f.category == Category::Crash)
+    }
+
+    /// Record the crash reports that have appeared. One can come long after the crash (iOS writes it up to a minute
+    /// later): it goes to the step that was running when it happened, and completes the "App closed unexpectedly"
+    /// recorded there. Returns the new findings, and whether one of them is about `step`.
+    fn record_crashes(&mut self, step: usize) -> (Vec<String>, bool) {
         let app = self.app.clone();
-        let mut ids = vec![];
-        let crashes = self.device.collect_crashes(&app).unwrap_or_default();
-        for c in &crashes {
+        let (mut ids, mut now) = (vec![], false);
+        for c in self.device.collect_crashes(&app).unwrap_or_default() {
+            let at = c.at_ms.and_then(|t| self.step_at(t)).unwrap_or(step);
+            now |= at == step;
             let (cat, sev, title) = if c.kind == "anr" {
                 (Category::Anr, Severity::High, format!("ANR: {}", util::short(&c.summary, 90)))
             } else {
@@ -1490,16 +1647,77 @@ impl Session {
             );
             f.stack_trace = Some(c.details.clone());
             f.key = format!("crash|{}", c.summary);
-            if let Some(id) = self.record_finding(f, Some(step), None) {
-                ids.push(id);
+            let closed = self.findings.items.iter_mut().find(|x| x.step == Some(at) && x.title == CLOSED);
+            if let Some(x) = closed {
+                (x.title, x.description, x.stack_trace) = (f.title, f.description, f.stack_trace);
+                let id = x.id.clone();
+                self.attach_fix_prompt(&id);
+                continue;
+            }
+            if let Some(s) = self.steps.get(at.saturating_sub(1)) {
+                (f.flow, f.feature) = (s.flow.clone(), s.feature.clone());
+            }
+            if let Some(id) = self.record_finding(f, Some(at), None) {
+                if at == step {
+                    ids.push(id);
+                } else if let Some(s) = self.steps.get_mut(at - 1) {
+                    s.findings.push(id);
+                }
             }
         }
-        if crashes.is_empty() && may_leave {
-            return ids;
+        (ids, now)
+    }
+
+    /// The step that was running at a time.
+    fn step_at(&self, ms: u64) -> Option<usize> {
+        self.steps.iter().rev().find(|s| s.started_ms <= ms).map(|s| s.index)
+    }
+
+    /// Record something found about an API call after the test, with the step and test case that made the call.
+    fn record_for_call(&mut self, mut f: Finding, ex: &Exchange) {
+        let at = self.step_at(ex.started_ms);
+        if let Some(s) = at.and_then(|i| self.steps.get(i - 1)) {
+            (f.flow, f.feature) = (s.flow.clone(), s.feature.clone());
         }
-        if crashes.is_empty() && !self.device.is_running(&app).unwrap_or(true) {
+        let Some(id) = self.record_finding(f, at, None) else { return };
+        if let Some(s) = at.and_then(|i| self.steps.get_mut(i - 1)) {
+            s.findings.push(id);
+        }
+    }
+
+    /// At the end of a run in which the app closed: wait for iOS to write the crash report, which says why.
+    fn await_crash_report(&mut self) {
+        let closed = |s: &Self| s.findings.items.iter().filter(|f| f.title == CLOSED).filter_map(|f| f.step).max();
+        if self.device.platform() != Platform::Ios {
+            return;
+        }
+        let Some(at) = closed(self).and_then(|step| self.steps.get(step - 1)).map(|s| s.started_ms) else { return };
+        let mut said = false;
+        while closed(self).is_some() && util::now_ms() < at + CRASH_REPORT_MS {
+            if !std::mem::replace(&mut said, true) {
+                self.log("  waiting for the crash report (iOS writes it up to a minute after a crash)");
+            }
+            std::thread::sleep(Duration::from_millis(1000));
+            let last = self.steps.len();
+            self.record_crashes(last);
+        }
+    }
+
+    fn check_crashes(&mut self, step: usize, may_leave: bool) -> (Vec<String>, AppState) {
+        let app = self.app.clone();
+        let (mut ids, crashed) = self.record_crashes(step);
+        let running = self.device.is_running(&app).unwrap_or(true);
+        if crashed {
+            // The app may have been started again by the system (Android): the step still crashed it.
+            return (ids, AppState::Dead);
+        }
+        if may_leave {
+            let away = !running || self.device.in_foreground(&app).ok().flatten() == Some(false);
+            return (ids, if away { AppState::Away } else { AppState::Open });
+        }
+        if !running {
             let mut f = Finding::new(
-                "App closed unexpectedly",
+                CLOSED,
                 Severity::Critical,
                 Category::Crash,
                 Owner::Client,
@@ -1509,7 +1727,8 @@ impl Session {
             if let Some(id) = self.record_finding(f, Some(step), None) {
                 ids.push(id);
             }
-        } else if crashes.is_empty() && self.device.in_foreground(&app).ok().flatten() == Some(false) {
+            return (ids, AppState::Dead);
+        } else if self.device.in_foreground(&app).ok().flatten() == Some(false) {
             let f = Finding::new(
                 "App left the foreground",
                 Severity::Medium,
@@ -1520,8 +1739,26 @@ impl Session {
             if let Some(id) = self.record_finding(f, Some(step), None) {
                 ids.push(id);
             }
+            return (ids, AppState::Away);
         }
-        ids
+        (ids, AppState::Open)
+    }
+
+    /// Does the page stay blank for 2 s, also in a screenshot (a map, game or web page may have no elements)?
+    fn looks_blank(&mut self, screen: (i32, i32)) -> bool {
+        let until = Instant::now() + Duration::from_millis(2000);
+        loop {
+            self.invalidate();
+            match self.hierarchy() {
+                Ok(els) if self.checker.blank(&els, screen) => {}
+                _ => return false,
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        self.screenshot_png().is_ok_and(|png| plain_picture(&png))
     }
 
     fn run_ui_checks(&mut self, els: &[Element], step: usize, force: bool) -> Vec<String> {
@@ -1531,6 +1768,16 @@ impl Session {
         };
         let density = self.device.density();
         let mut issues = self.checker.analyze(els, screen, density, self.device.platform(), &self.app);
+        // Two screens can be listed at once while one gives way to the other: report a layout problem only when it is
+        // still there a moment later.
+        let layout_issue = |i: &crate::checks::UiIssue| ["overlap", "offscreen"].iter().any(|k| i.key.contains(k));
+        if issues.iter().any(|i| layout_issue(i) && !self.findings.seen(&i.key)) {
+            std::thread::sleep(Duration::from_millis(400));
+            if let Ok(now) = self.read_tree() {
+                let still = self.checker.analyze(&now, screen, density, self.device.platform(), &self.app);
+                issues.retain(|i| !layout_issue(i) || still.iter().any(|s| s.key == i.key));
+            }
+        }
         // Small touch targets not reported yet: one finding for the screen, listing them all.
         let (small, rest): (Vec<_>, Vec<_>) = issues.into_iter().partition(|i| i.key.starts_with("small-target|"));
         issues = rest;
@@ -1545,6 +1792,10 @@ impl Session {
             });
         } else {
             issues.extend(small);
+        }
+        // Nothing on the page, going by its elements: give it time to load, then look at it.
+        if issues.iter().any(|i| i.key == "blank") && !self.looks_blank(screen) {
+            issues.retain(|i| i.key != "blank");
         }
         // An error message shown while a backend call failed is the backend's problem.
         let backend_now: Option<Finding> = self
@@ -1678,6 +1929,24 @@ impl Session {
             f.key = format!("slow-screen|{}", target.describe());
             ids.extend(self.record_finding(f, Some(step), None));
         }
+        // A spinner that has been turning in the same place for longer than a screen may take.
+        let stuck = els.iter().filter(|e| e.is_spinner()).filter_map(|e| self.placed.get(&place(e))).map(|t| t.elapsed()).max();
+        if let Some(t) = stuck.filter(|t| slow > 0 && t.as_millis() as u64 >= slow) {
+            let screen = ui::screen_name(els);
+            let mut f = Finding::new(
+                format!("Still loading after {:.0} s", t.as_secs_f64()),
+                Severity::Medium,
+                Category::Performance,
+                Owner::Unknown,
+                format!(
+                    "The loading indicator on this screen had been turning for {:.1} s when graphene looked (checks.slow_screen_ms: {slow}). \
+                     Check for a request that never finishes or whose failure is not handled, and give the user a way out (a timeout, a retry).",
+                    t.as_secs_f64()
+                ),
+            );
+            f.key = format!("still-loading|{screen}|{}", self.flow.clone().unwrap_or_default());
+            ids.extend(self.record_finding(f, Some(step), None));
+        }
         let sensitive = matches!(action, Action::Keypad { .. } | Action::Input { secret: true, .. }) || els.iter().any(|e| e.password);
         if self.cfg.checks.security && sensitive && !self.secure_checked {
             self.secure_checked = true;
@@ -1698,6 +1967,75 @@ impl Session {
             }
         }
         ids
+    }
+
+    /// A button that was tapped without any effect since: no element changed, no API call. The app gets 1.5 s to
+    /// react; at the end of a flow (`wait`) graphene waits for that, before another action it does not.
+    fn check_quiet_tap(&mut self, wait: bool) {
+        const REACT: Duration = Duration::from_millis(1500);
+        let Some(q) = self.quiet_tap.take() else { return };
+        if q.at.elapsed() < REACT {
+            if !wait {
+                return;
+            }
+            std::thread::sleep(REACT - q.at.elapsed());
+        }
+        self.invalidate();
+        let Ok(els) = self.hierarchy() else { return };
+        self.poll_network(Some(q.step));
+        if ui::fingerprint(&els) != q.screen || self.net.all().len() != q.calls {
+            return;
+        }
+        let mut f = Finding::new(
+            format!("Nothing happened after tapping \"{}\"", util::short(&q.label, 40)),
+            Severity::Low,
+            Category::Functional,
+            Owner::Client,
+            "The button was tapped, but no text or control on the screen changed and no API call was made. Either it does nothing, \
+             or it gives no sign that it worked (a message, a changed label, a loading indicator). If only its look changed (a \
+             colour, an icon), tell accessibility about that state too: selected, checked or a value.",
+        );
+        f.key = format!("quiet-tap|{}", q.label);
+        if let Some(id) = self.record_finding(f, Some(q.step), None) {
+            if let Some(s) = self.steps.get_mut(q.step - 1) {
+                s.findings.push(id);
+            }
+        }
+    }
+
+    /// Remember servers the app talks to directly, so that a run says which calls it could not see.
+    fn note_uncaptured(&mut self) {
+        if let Some(port) = self.net.proxy_port() {
+            let app = self.app.clone();
+            self.uncaptured.extend(self.device.uncaptured_peers(&app, port));
+        }
+    }
+
+    /// Say at the end of the run which API traffic was not captured: without it, no API finding means nothing.
+    fn report_uncaptured(&mut self) {
+        self.note_uncaptured();
+        let list =
+            |own: bool| self.uncaptured.iter().filter(|(_, o)| **o == own).map(|(p, _)| p.as_str()).take(5).collect::<Vec<_>>().join(", ");
+        let (own, others) = (list(true), list(false));
+        let mut notes = vec![];
+        if !own.is_empty() {
+            notes.push(format!(
+                "API calls to {own} were NOT captured or checked: that is this computer, and macOS does not send connections to its own \
+                 addresses through a proxy. Give the app a hostname instead of the address (one that resolves to it, not localhost or *.local)."
+            ));
+        }
+        if !others.is_empty() {
+            notes.push(format!(
+                "API calls to {others} were NOT captured or checked: the app connects there without using the system's proxy settings."
+            ));
+        }
+        if notes.is_empty() && self.net.proxy_port().is_some() && self.net.all().is_empty() && self.steps.len() > 1 {
+            notes.push("No API calls were captured in this run, so none were checked. If the app makes some, see docs/network.md.".into());
+        }
+        for n in notes {
+            self.log(&format!("  note: {n}"));
+            self.meta.notes.push(n);
+        }
     }
 
     /// End-of-run checks: secrets in the app's logs and URLs, plain HTTP, memory growth.
@@ -1733,10 +2071,15 @@ impl Session {
                 self.record_finding(f, None, None);
             }
             let exs: Vec<Exchange> = self.net.all();
-            let mut hosts: Vec<String> = crate::security::plain_http(&exs).iter().map(|e| e.host().to_string()).collect();
-            hosts.sort();
-            hosts.dedup();
-            for h in hosts {
+            // Without the calls of other companies' SDKs and of the system (network.ignore_hosts).
+            let own: Vec<Exchange> = exs.iter().filter(|e| network::is_relevant(e, &self.cfg.network)).cloned().collect();
+            let mut hosts: Vec<(&str, &Exchange)> = vec![];
+            for e in crate::security::plain_http(&own) {
+                if !hosts.iter().any(|(h, _)| *h == e.host()) {
+                    hosts.push((e.host(), e));
+                }
+            }
+            for (h, e) in hosts {
                 let mut f = Finding::new(
                     format!("API calls over plain HTTP to {h}"),
                     Severity::High,
@@ -1748,7 +2091,7 @@ impl Session {
                     ),
                 );
                 f.key = format!("plain-http|{h}");
-                self.record_finding(f, None, None);
+                self.record_for_call(f, e);
             }
             for e in crate::security::secrets_in_urls(&exs, &self.secrets).into_iter().take(3) {
                 let url = crate::security::masked_url(&e.url, &self.secrets);
@@ -1764,7 +2107,31 @@ impl Session {
                     ),
                 );
                 f.key = format!("secret-url|{}", compare::endpoint(&e.url));
-                self.record_finding(f, None, None);
+                self.record_for_call(f, e);
+            }
+            let typed: Vec<String> =
+                crate::security::secrets_in_urls(&exs, &self.secrets).iter().map(|e| compare::endpoint(&e.url)).collect();
+            let mut named: Vec<String> = vec![];
+            for (e, param) in crate::security::secret_params(&own) {
+                let endpoint = compare::endpoint(&e.url);
+                if typed.contains(&endpoint) || named.contains(&endpoint) || named.len() >= 3 {
+                    continue;
+                }
+                let mut f = Finding::new(
+                    format!("Secret in a URL: \"{param}\" in {} {}", e.method, e.path().split('?').next().unwrap_or_default()),
+                    Severity::High,
+                    Category::Security,
+                    Owner::Client,
+                    format!(
+                        "The parameter `{param}` of {} {} carries a secret. Values in URLs end up in server, proxy and analytics logs. \
+                         Send it in a header (for an access token: `Authorization`) or in the request body instead.",
+                        e.method,
+                        e.url.split('?').next().unwrap_or_default()
+                    ),
+                );
+                f.key = format!("secret-url|{endpoint}");
+                self.record_for_call(f, e);
+                named.push(endpoint);
             }
         }
         let growth = self.cfg.checks.memory_growth_mb;
@@ -1868,6 +2235,8 @@ impl Session {
             return self.data();
         }
         self.poll_network(None);
+        self.await_crash_report();
+        self.report_uncaptured();
         let app = self.app.clone();
         if let Ok(Some(mb)) = self.device.memory_mb(&app) {
             self.meta.metrics.memory_mb.push(mb);
@@ -1957,6 +2326,59 @@ fn crash_title(summary: &str, details: &str, app: &str) -> String {
     }
 }
 
+/// Is this one of three or more controls side by side (tabs, segments, a keypad)? Tapping the selected one again
+/// rightly does nothing.
+fn in_a_row(e: &Element, els: &[Element]) -> bool {
+    let same_row = |o: &&Element| o.clickable && (o.bounds.center().1 - e.bounds.center().1).abs() * 4 < e.bounds.h().max(1);
+    els.iter().filter(same_row).count() >= 3
+}
+
+/// How long an app may keep a read of its screen waiting before it counts as frozen (Android's limit for a tap).
+const FROZEN: Duration = Duration::from_secs(5);
+
+/// A tap on a button that has had no effect yet.
+struct QuietTap {
+    step: usize,
+    label: String,
+    /// The screen it was tapped on, as a fingerprint.
+    screen: u64,
+    /// How many API calls had been captured.
+    calls: usize,
+    at: Instant,
+}
+
+/// Is there nothing drawn between the title bar and the tab bar of this screenshot? Counts neighbouring points that
+/// differ, so a colour or a gradient is plain, and a line of text is not.
+fn plain_picture(png: &[u8]) -> bool {
+    let Ok(img) = image::load_from_memory(png).map(|i| i.to_rgb8()) else { return false };
+    let (w, h) = img.dimensions();
+    let (mut points, mut edges) = (0u32, 0u32);
+    for y in (h * 14 / 100..h * 92 / 100).step_by(4) {
+        for x in (4..w).step_by(4) {
+            let (a, b) = (img.get_pixel(x - 4, y), img.get_pixel(x, y));
+            points += 1;
+            edges += u32::from((0..3).any(|i| a[i].abs_diff(b[i]) > 24));
+        }
+    }
+    points > 0 && edges * 2000 < points
+}
+
+/// Whether the app is still there after a step.
+#[derive(PartialEq, Clone, Copy)]
+enum AppState {
+    Open,
+    /// Another app or the home screen is in front, as a step may intend.
+    Away,
+    /// It crashed or closed.
+    Dead,
+}
+
+/// The finding for an app that closed, until its crash report is found.
+const CLOSED: &str = "App closed unexpectedly";
+
+/// How long after a crash iOS may take to write its report.
+const CRASH_REPORT_MS: u64 = 60_000;
+
 /// How long an error message (checks.error_patterns) must stay on screen before a wait for an element gives up
 /// early. Long enough for a toast that the app replaces with a retry, short next to a 15-45 s timeout.
 const ERROR_SHOWN: Duration = Duration::from_millis(2000);
@@ -1964,6 +2386,23 @@ const ERROR_SHOWN: Duration = Duration::from_millis(2000);
 /// Everything that changes while a screen is still moving: which elements, their text and where they are.
 /// A ticking timer or clock ("Offer ends in 28:24") must not keep the screen "unsettled": digits are left out, and
 /// for text with digits only the position counts, since its width changes with every tick.
+/// What an element is and where, as a number: digits that tick (a countdown on a button) left out.
+fn place(e: &Element) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let label: String = e.label().chars().filter(|c| !c.is_ascii_digit()).collect();
+    (&e.class, &e.id, label, e.bounds.x1, e.bounds.y1, e.bounds.x2, e.bounds.y2).hash(&mut h);
+    h.finish()
+}
+
+/// Is some text between `area` (top, bottom) before a swipe still there after it, so that no row was skipped?
+fn rows_in_common(before: &[Element], after: &[Element], area: (i32, i32)) -> bool {
+    let rows = |els: &[Element]| -> std::collections::HashSet<String> {
+        els.iter().filter(|e| e.bounds.y1 >= area.0 && e.bounds.y2 <= area.1).map(|e| e.label()).filter(|l| !l.is_empty()).collect()
+    };
+    !rows(before).is_disjoint(&rows(after))
+}
+
 /// The top of the on-screen keyboard, when one is shown.
 fn keyboard_top(els: &[Element]) -> Option<i32> {
     let keys: Vec<&Element> = els.iter().filter(|e| e.class == "Key" && e.bounds.h() > 0).collect();
@@ -2034,6 +2473,34 @@ mod tests {
         assert_eq!(super::foreign_script("Café 10"), None);
         // An app showing a mix (a label with a local name) is not the keyboard's doing.
         assert_eq!(super::foreign_script("₹ 10 राशि"), None);
+    }
+
+    #[test]
+    fn a_plain_picture_has_nothing_drawn_on_it() {
+        let png = |draw: &dyn Fn(u32, u32) -> u8| {
+            let img = image::GrayImage::from_fn(200, 400, |x, y| image::Luma([draw(x, y)]));
+            let mut out = std::io::Cursor::new(vec![]);
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        assert!(super::plain_picture(&png(&|_, _| 255)));
+        assert!(super::plain_picture(&png(&|_, y| (y / 2) as u8)), "a gradient");
+        assert!(super::plain_picture(&png(&|x, y| if y < 40 && x % 8 < 4 { 0 } else { 255 })), "only a title");
+        assert!(!super::plain_picture(&png(&|x, y| if (200..216).contains(&y) && x % 8 < 4 { 0 } else { 255 })), "a line of text");
+    }
+
+    #[test]
+    fn a_tab_is_one_of_a_row() {
+        use crate::device::{Element, Rect};
+        let b = |x1: i32, y1: i32| Element {
+            class: "Button".into(),
+            clickable: true,
+            bounds: Rect { x1, y1, x2: x1 + 80, y2: y1 + 44 },
+            ..Default::default()
+        };
+        let els = [b(0, 800), b(100, 800), b(200, 800), b(0, 400)];
+        assert!(super::in_a_row(&els[0], &els));
+        assert!(!super::in_a_row(&els[3], &els));
     }
 
     #[test]

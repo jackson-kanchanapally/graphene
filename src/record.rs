@@ -60,7 +60,7 @@ pub fn stable_selector(el: &Element, els: &[Element], screen: (i32, i32)) -> Sel
         };
         return with_index(exact, el, els, screen);
     }
-    let (x, y) = el.bounds.center();
+    let (x, y) = el.touch_point();
     let pct = |v: i32, total: i32| format!("{:.0}%", v as f32 * 100.0 / total.max(1) as f32);
     Selector { point: Some(format!("{},{}", pct(x, screen.0), pct(y, screen.1))), ..Default::default() }
 }

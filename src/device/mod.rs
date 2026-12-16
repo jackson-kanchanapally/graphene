@@ -110,6 +110,27 @@ pub struct Element {
 }
 
 impl Element {
+    /// An iOS switch. Its element often spans the whole row, of which only the switch at the end takes the tap.
+    pub fn is_ios_switch(&self) -> bool {
+        matches!(self.class.as_str(), "CheckBox" | "Switch" | "Toggle")
+    }
+
+    /// Where to touch this element.
+    pub fn touch_point(&self) -> (i32, i32) {
+        let (x, y) = self.bounds.center();
+        // The middle of a switch at the end of the row, with or without the row's padding after it.
+        if self.is_ios_switch() && self.bounds.w() > 100 {
+            return (self.bounds.x2 - 35, y);
+        }
+        (x, y)
+    }
+
+    /// A spinner: work in progress with no end shown.
+    pub fn is_spinner(&self) -> bool {
+        let (w, h) = (self.bounds.w(), self.bounds.h());
+        self.class == "Spinner" || (self.class.ends_with("ProgressBar") && w > 0 && (w - h).abs() * 10 <= w)
+    }
+
     /// Human-friendly label: text, else description, else short id, else class.
     pub fn label(&self) -> String {
         if !self.text.trim().is_empty() {
@@ -216,6 +237,8 @@ pub struct CrashReport {
     pub kind: String,
     pub summary: String,
     pub details: String,
+    /// When it happened (ms since the epoch), when the report says so: iOS writes reports up to a minute later.
+    pub at_ms: Option<u64>,
 }
 
 /// Everything graphene needs from a device. Coordinates are in the same unit
@@ -272,7 +295,20 @@ pub trait Device: Send {
     fn set_offline(&mut self, _offline: bool) -> Result<()> {
         bail!("going offline needs API capture through graphene's proxy on {} (network.capture: proxy)", self.platform())
     }
+    /// The top of the on-screen keyboard while one is shown, on platforms where its keys are not among the elements.
+    fn keyboard_top(&mut self) -> Option<i32> {
+        None
+    }
+    /// Does reading the elements wait for the app's main thread, and for nothing else?
+    fn reads_wait_for_app(&self) -> bool {
+        false
+    }
     /// Is the app's window hidden from screenshots and the app switcher? `None` when the platform can't tell.
+    /// Servers the app is connected to without going through the capture proxy at `port` (`host:port`), with whether
+    /// that is this computer itself.
+    fn uncaptured_peers(&mut self, _app: &str, _port: u16) -> Vec<(String, bool)> {
+        vec![]
+    }
     fn window_secure(&mut self, _app: &str) -> Result<Option<bool>> {
         Ok(None)
     }

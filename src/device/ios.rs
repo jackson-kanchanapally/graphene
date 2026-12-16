@@ -307,6 +307,15 @@ impl Ios {
             return;
         }
         let id = self.info.id.clone();
+        // A new simulator's keyboard first shows a tutorial about sliding to type, which covers the keys: mark it as
+        // seen, in the background.
+        let udid = id.clone();
+        std::thread::spawn(move || {
+            let _ = Command::new("xcrun")
+                .args(["simctl", "spawn", &udid, "defaults", "write", "com.apple.keyboard.preferences"])
+                .args(["DidShowContinuousPathIntroduction", "-bool", "true"])
+                .output();
+        });
         let Ok(container) = self.simctl(&["get_app_container", &id, app]) else { return };
         let plist = format!("{}/Info.plist", container.trim());
         let Ok(exe) = util::run_str("plutil", &["-extract", "CFBundleExecutable", "raw", "-o", "-", &plist]) else { return };
@@ -435,11 +444,20 @@ pub fn parse_describe_all(json: &str) -> Result<Vec<Element>> {
         // A key of the system keyboard reports as a Button: name it Key, as XCUITest does.
         let key = n["traits"].as_array().is_some_and(|t| t.iter().any(|x| x == "KeyboardKey"));
         let s = |k: &str| n[k].as_str().unwrap_or("").to_string();
-        let label = s("AXLabel");
-        let value = s("AXValue");
+        // An activity indicator has no type or name of its own, only a value of "1".
+        let updates = n["traits"].as_array().is_some_and(|t| t.iter().any(|x| x == "UpdatesFrequently"));
+        let spinner = updates
+            && matches!(ty.as_str(), "GenericElement" | "ActivityIndicator" | "ProgressIndicator" | "Other")
+            && (10.0..=100.0).contains(&w)
+            && (w - h).abs() < 4.0;
+        let label = if spinner && s("AXLabel").is_empty() { "Loading".into() } else { s("AXLabel") };
+        let value = if spinner { String::new() } else { s("AXValue") };
         let editable = matches!(ty.as_str(), "TextField" | "SecureTextField" | "SearchField" | "TextView");
+        // The halves of a stepper and a compact date picker report as plain buttons.
+        let stepper = ty == "Button" && [", Increment", ", Decrement"].iter().any(|x| label.ends_with(x));
+        let date = ty == "Button" && label == "Date Picker";
         // StaticText exposes its content as the label; inputs expose it as the value.
-        let (text, desc) = if ty == "StaticText" || ty == "Button" && value.is_empty() {
+        let (text, desc) = if ty == "StaticText" || ty == "Button" && value.is_empty() || stepper {
             (label.clone(), String::new())
         } else if editable {
             (value, label)
@@ -455,7 +473,17 @@ pub fn parse_describe_all(json: &str) -> Result<Vec<Element>> {
             password: ty == "SecureTextField",
             enabled: n["enabled"].as_bool().unwrap_or(true),
             scrollable: matches!(ty.as_str(), "ScrollView" | "Table" | "CollectionView"),
-            class: if key { "Key".into() } else { ty },
+            class: if key {
+                "Key".into()
+            } else if spinner {
+                "Spinner".into()
+            } else if stepper {
+                "Stepper".into()
+            } else if date {
+                "DatePicker".into()
+            } else {
+                ty
+            },
             bounds: Rect { x1: x as i32, y1: y as i32, x2: (x + w) as i32, y2: (y + h) as i32 },
             focused: false,
             in_scroll: false,
@@ -691,6 +719,12 @@ impl Device for Ios {
         }
     }
 
+    fn uncaptured_peers(&mut self, app: &str, port: u16) -> Vec<(String, bool)> {
+        let Some((_, pid)) = self.app_pid.as_ref().filter(|(a, _)| self.sim() && a == app) else { return vec![] };
+        let out = Command::new("lsof").args(["-a", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fn", "-p", &pid.to_string()]).output();
+        out.map(|o| direct_peers(&String::from_utf8_lossy(&o.stdout), port)).unwrap_or_default()
+    }
+
     fn in_foreground(&mut self, _app: &str) -> Result<Option<bool>> {
         Ok(None)
     }
@@ -698,7 +732,8 @@ impl Device for Ios {
     fn memory_mb(&mut self, app: &str) -> Result<Option<f64>> {
         let Some((_, pid)) = self.app_pid.as_ref().filter(|(a, _)| a == app) else { return Ok(None) };
         let out = util::run_str("ps", &["-o", "rss=", "-p", &pid.to_string()]).unwrap_or_default();
-        Ok(out.trim().parse::<f64>().ok().map(|kb| kb / 1024.0))
+        // (A process that has only just been started has next to nothing in memory yet: no measure of the app.)
+        Ok(out.trim().parse::<f64>().ok().map(|kb| kb / 1024.0).filter(|mb| *mb >= 20.0))
     }
 
     fn app_logs(&mut self, _app: &str, _since_ms: u64) -> Result<String> {
@@ -768,12 +803,16 @@ impl Device for Ios {
                 continue;
             }
             self.reported.insert(name.clone());
+            if let Some(report) = parse_ips(&body) {
+                v.push(report);
+                continue;
+            }
             let summary = body
                 .lines()
                 .find(|l| l.contains("\"type\"") && l.contains("EXC_") || l.starts_with("Exception Type:"))
                 .map(|l| l.trim().to_string())
                 .unwrap_or_else(|| format!("App crashed (report {name})"));
-            v.push(CrashReport { kind: "crash".into(), summary, details: util::truncate(&body, 6000) });
+            v.push(CrashReport { kind: "crash".into(), summary, details: util::truncate(&body, 6000), at_ms: None });
         }
         Ok(v)
     }
@@ -811,9 +850,116 @@ impl Device for Ios {
     }
 }
 
+/// The far ends in `lsof -Fn` lines (`n10.0.0.2:5123->93.184.216.34:443`), without the proxy's, each with whether it
+/// is an address of this computer.
+fn direct_peers(lsof: &str, proxy_port: u16) -> Vec<(String, bool)> {
+    let mut peers: Vec<(String, bool)> = lsof
+        .lines()
+        .filter_map(|l| l.strip_prefix('n')?.split_once("->"))
+        .filter(|(_, to)| *to != format!("127.0.0.1:{proxy_port}"))
+        .map(|(from, to)| {
+            let host = |a: &str| a.rsplit_once(':').map_or(a, |(h, _)| h).to_string();
+            (to.to_string(), host(from) == host(to))
+        })
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
+/// An iOS crash report (`.ips`: a line of JSON, then a JSON document) as a person would want it: what happened and
+/// where in the app, then the crashed thread's stack.
+fn parse_ips(text: &str) -> Option<CrashReport> {
+    let (_, body) = text.split_once('\n')?;
+    let b: serde_json::Value = serde_json::from_str(body).ok()?;
+    let exc = &b["exception"];
+    let kind = exc["type"].as_str()?;
+    let signal = exc["signal"].as_str().map(|s| format!(" ({s})")).unwrap_or_default();
+    // What the app said as it stopped: an NSException's reason, or a Swift runtime message.
+    let reason = b["exceptionReason"]["composed_message"].as_str().map(str::to_string).or_else(|| {
+        let msgs = b["asi"].as_object()?.values().filter_map(|v| v.as_array()).flatten();
+        msgs.filter_map(|m| m.as_str()).map(str::trim).find(|m| !m.is_empty()).map(str::to_string)
+    });
+    let images = b["usedImages"].as_array();
+    let app = b["procName"].as_str().unwrap_or("");
+    let frames: Vec<(String, String)> = b["threads"][b["faultingThread"].as_u64().unwrap_or(0) as usize]["frames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let image = f["imageIndex"].as_u64().and_then(|i| images?.get(i as usize)?["name"].as_str()).unwrap_or("?").to_string();
+            // "closure #1 in closure #8 in Home.body.getter" → "Home.body.getter"
+            let symbol = f["symbol"].as_str().unwrap_or("?").rsplit(" in ").next().unwrap_or("?");
+            let place = match (f["sourceFile"].as_str(), f["sourceLine"].as_u64()) {
+                (Some(file), Some(line)) => format!("{symbol} ({file}:{line})"),
+                _ => symbol.to_string(),
+            };
+            (image, place)
+        })
+        .collect();
+    let mut summary = format!("{kind}{signal}");
+    if let Some((_, place)) = frames.iter().find(|(image, _)| image == app) {
+        summary.push_str(&format!(" in {place}"));
+    }
+    if let Some(r) = &reason {
+        summary.push_str(&format!(": {}", util::short(r, 200)));
+    }
+    let stack: Vec<String> = frames.iter().take(30).enumerate().map(|(i, (image, place))| format!("{i:>2}  {image}  {place}")).collect();
+    let at_ms = b["captureTime"]
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok())
+        .and_then(|t| u64::try_from(t.timestamp_millis()).ok());
+    Some(CrashReport { kind: "crash".into(), details: format!("{summary}\n\nCrashed thread:\n{}", stack.join("\n")), summary, at_ms })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_connections_that_bypass_the_proxy() {
+        let out = "p1\nn127.0.0.1:5001->127.0.0.1:8899\nn10.0.0.2:5002->10.0.0.2:8080\nn10.0.0.2:5003->203.0.113.9:443\n";
+        assert_eq!(super::direct_peers(out, 8899), [("10.0.0.2:8080".to_string(), true), ("203.0.113.9:443".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_switch_is_touched_at_its_end() {
+        let json = r#"[{"type":"CheckBox","AXLabel":"Alerts","AXValue":"0","frame":{"x":16,"y":150,"width":370,"height":52}},
+            {"type":"CheckBox","AXLabel":"Sound","AXValue":"1","frame":{"x":300,"y":150,"width":60,"height":30}},
+            {"type":"Button","AXLabel":"Save","frame":{"x":16,"y":300,"width":370,"height":52}}]"#;
+        let at: Vec<(i32, i32)> = super::parse_describe_all(json).unwrap().iter().map(|e| e.touch_point()).collect();
+        assert_eq!(at, [(351, 176), (330, 165), (201, 326)]);
+    }
+
+    #[test]
+    fn names_the_spinner_ios_leaves_nameless() {
+        let json = r#"[{"type":"GenericElement","AXLabel":null,"AXValue":"1","enabled":true,"traits":["UpdatesFrequently"],
+            "frame":{"x":191,"y":468,"width":20,"height":20}}]"#;
+        let els = super::parse_describe_all(json).unwrap();
+        assert!(els[0].is_spinner());
+        assert_eq!(els[0].label(), "Loading");
+    }
+
+    #[test]
+    fn reads_an_ios_crash_report() {
+        let text = concat!(
+            "{\"app_name\":\"Shop\",\"bug_type\":\"309\"}\n",
+            r#"{"captureTime":"2026-01-02 10:00:05.5000 +0530","procName":"Shop","faultingThread":0,
+              "exception":{"type":"EXC_BREAKPOINT","signal":"SIGTRAP"},
+              "asi":{"libswiftCore.dylib":["Shop/Cart.swift:12: Fatal error: Index out of range\n"]},
+              "threads":[{"frames":[{"imageIndex":1,"symbol":"_assertionFailure"},
+                {"imageIndex":0,"symbol":"closure #1 in closure #2 in CartView.body.getter","sourceFile":"Cart.swift","sourceLine":12}]}],
+              "usedImages":[{"name":"Shop"},{"name":"libswiftCore.dylib"}]}"#
+        );
+        let r = super::parse_ips(text).unwrap();
+        assert_eq!(
+            r.summary,
+            "EXC_BREAKPOINT (SIGTRAP) in CartView.body.getter (Cart.swift:12): Shop/Cart.swift:12: Fatal error: Index out of range"
+        );
+        assert!(r.details.contains(" 1  Shop  CartView.body.getter (Cart.swift:12)"), "{}", r.details);
+        assert_eq!(r.at_ms, Some(1_767_328_205_500));
+        assert!(super::parse_ips("Exception Type: EXC_CRASH").is_none());
+    }
 
     #[test]
     fn recognises_a_companion_that_lost_its_simulator() {

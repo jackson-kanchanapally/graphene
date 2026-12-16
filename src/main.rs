@@ -724,7 +724,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                         println!(
                             "{} {} → {} ({} ms){verdict}",
                             e.method,
-                            e.url,
+                            security::mask_params(&e.url),
                             if e.status == 0 { e.error.clone().unwrap_or_default() } else { e.status.to_string() },
                             e.duration_ms
                         );

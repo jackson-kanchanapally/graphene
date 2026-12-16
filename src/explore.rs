@@ -141,7 +141,7 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
         match next {
             Some(e) if depth < o.max_depth => {
                 tried.get_mut(&sig).unwrap().insert(key_of(&e));
-                let (cx, cy) = e.bounds.center();
+                let (cx, cy) = e.touch_point();
                 let point = Selector { point: Some(format!("{cx},{cy}")), ..Default::default() };
                 let label = e.label();
                 if e.editable {
@@ -189,7 +189,7 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                 pending.insert(sig.clone(), 0);
                 let route = edges.get(&sig).and_then(|v| v.iter().find(|(_, dest)| pending.get(dest).copied().unwrap_or(1) > 0)).cloned();
                 if let Some((e, _)) = route {
-                    let (cx, cy) = e.bounds.center();
+                    let (cx, cy) = e.touch_point();
                     s.perform_labeled(
                         &Action::Tap(Selector { point: Some(format!("{cx},{cy}")), ..Default::default() }),
                         Some(format!("Tap \"{}\" (navigate)", crate::util::short(&e.label(), 50))),

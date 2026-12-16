@@ -27,12 +27,34 @@ impl Checker {
         Checker { error_res, cfg: cfg.clone() }
     }
 
+    /// Does this element tell the user that something went wrong? Not a button's short name ("Server error" in a
+    /// menu), nor advice for when something does ("If a payment fails, please try again later").
+    fn is_error(&self, e: &Element) -> bool {
+        let text = e.text.trim();
+        if e.clickable && text.split_whitespace().count() < 3 {
+            return false;
+        }
+        let advice = |before: &str| before.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "if" || w == "when");
+        self.error_res.iter().any(|r| r.find(text).is_some_and(|m| !advice(&text[..m.start()])))
+    }
+
     /// The first error message on screen ("Something went wrong", "Unable to process your request"), if any.
     pub fn error_message<'a>(&self, els: &'a [Element]) -> Option<&'a str> {
         els.iter()
-            .filter(|e| !e.editable && e.class != "Key")
+            .filter(|e| !e.editable && e.class != "Key" && !e.text.trim().is_empty())
+            .find(|e| self.is_error(e))
             .map(|e| e.text.trim())
-            .find(|t| !t.is_empty() && self.error_res.iter().any(|r| r.is_match(t)))
+    }
+
+    /// Is there nothing between the title bar and the tab bar? (Going by the elements: what is drawn without any, like
+    /// a game or a map, has to be looked for in a screenshot.)
+    pub fn blank(&self, els: &[Element], screen: (i32, i32)) -> bool {
+        self.cfg.blank_screen
+            && !els
+                .iter()
+                .filter(|e| !matches!(e.class.as_str(), "Application" | "Window" | "Key"))
+                .filter(|e| e.bounds.w() > 0 && e.bounds.y2 > screen.1 * 14 / 100 && e.bounds.y1 < screen.1 * 92 / 100)
+                .any(|e| !e.text.trim().is_empty() || !e.desc.trim().is_empty() || e.clickable || e.is_spinner() || drawn(e))
     }
 
     pub fn analyze(&self, els: &[Element], screen: (i32, i32), density: f32, platform: Platform, app_id: &str) -> Vec<UiIssue> {
@@ -77,7 +99,7 @@ impl Checker {
                 continue;
             }
             // Visible error messages.
-            if self.error_res.iter().any(|r| r.is_match(text)) {
+            if self.is_error(e) {
                 out.push(issue(
                     Category::Functional,
                     Severity::Medium,
@@ -97,7 +119,8 @@ impl Checker {
                     text.to_lowercase().contains(&p.to_lowercase())
                 }
             });
-            if let Some(p) = leaked {
+            let object = object_name(text);
+            if let Some(p) = leaked.or(object.as_ref()) {
                 out.push(issue(
                     Category::Ui,
                     Severity::High,
@@ -132,7 +155,7 @@ impl Checker {
                 out.push(issue(
                     Category::Ui,
                     Severity::Medium,
-                    &format!("Content cut off at screen edge: \"{}\"", crate::util::short(&e.label(), 40)),
+                    &format!("Content cut off at screen edge: \"{}\"", crate::util::short(&name(e), 40)),
                     &format!("Element extends {over} units beyond the screen width ({}).", screen.0),
                     e,
                     "offscreen",
@@ -145,7 +168,7 @@ impl Checker {
             // A popup's backdrop ("Dismiss context menu", "dismiss popup") and full-screen containers cover
             // everything by design.
             let whole = |e: &Element| e.bounds.area() * 10 >= (screen.0 as i64 * screen.1 as i64) * 9;
-            let backdrop = |e: &Element| e.label().trim().to_lowercase().starts_with("dismiss");
+            let backdrop = |e: &Element| name(e).trim().to_lowercase().starts_with("dismiss");
             let clickable: Vec<&&Element> = vis.iter().filter(|e| e.clickable && e.enabled && !whole(e) && !backdrop(e)).collect();
             let mut pairs = vec![];
             for (i, a) in clickable.iter().enumerate() {
@@ -163,7 +186,7 @@ impl Checker {
             if pairs.len() >= 3 {
                 // Many at once: a popup or card drawn over the screen, whose controls stay reachable behind it.
                 let names: Vec<String> =
-                    pairs.iter().take(4).map(|(a, b)| format!("\"{}\" / \"{}\"", short(&a.label()), short(&b.label()))).collect();
+                    pairs.iter().take(4).map(|(a, b)| format!("\"{}\" / \"{}\"", short(&name(a)), short(&name(b)))).collect();
                 out.push(issue(
                     Category::Ui,
                     Severity::Medium,
@@ -175,17 +198,17 @@ impl Checker {
                         if pairs.len() > 4 { format!(" and {} more", pairs.len() - 4) } else { String::new() }
                     ),
                     pairs[0].0,
-                    &format!("overlap-many-{}", pairs[0].1.label()),
+                    &format!("overlap-many-{}", name(pairs[0].1)),
                 ));
             } else {
                 for (a, b) in pairs {
                     out.push(issue(
                         Category::Ui,
                         Severity::Medium,
-                        &format!("Overlapping tap targets: \"{}\" and \"{}\"", a.label(), b.label()),
+                        &format!("Overlapping tap targets: \"{}\" and \"{}\"", name(a), name(b)),
                         "Two interactive elements overlap; taps may hit the wrong one.",
                         a,
-                        &format!("overlap-{}", b.label()),
+                        &format!("overlap-{}", name(b)),
                     ));
                 }
             }
@@ -194,6 +217,11 @@ impl Checker {
             for (i, a) in texts.iter().enumerate() {
                 for b in texts.iter().skip(i + 1) {
                     if a.bounds.contains(&b.bounds) || b.bounds.contains(&a.bounds) || a.text == b.text {
+                        continue;
+                    }
+                    // A row of a list that has scrolled under the (translucent) title bar.
+                    let title = |e: &Element| e.class == "Heading" && e.bounds.y2 < screen.1 * 14 / 100;
+                    if title(a) != title(b) {
                         continue;
                     }
                     let inter = a.bounds.intersection(&b.bounds);
@@ -222,11 +250,23 @@ impl Checker {
             for e in vis.iter().filter(|e| e.clickable && e.enabled) {
                 let (w, h) = (e.bounds.w() as f32 / density, e.bounds.h() as f32 / density);
                 // A text field is measured by its text, not by the box around it that takes the tap.
-                if (w < self.cfg.min_touch_target || h < self.cfg.min_touch_target) && w > 1.0 && h > 1.0 && !e.editable {
+                let small = w < self.cfg.min_touch_target || h < self.cfg.min_touch_target;
+                // A row of a scrolling list that is only partly in view has the size of the part that is.
+                let cut = e.in_scroll
+                    && vis.iter().any(|s| {
+                        let (s, b) = (if s.scrollable { s.bounds } else { return false }, e.bounds);
+                        s.contains(&b) && (b.y1 <= s.y1 + 1 || b.y2 >= s.y2 - 1 || b.x1 <= s.x1 + 1 && w < h || b.x2 >= s.x2 - 1 && w < h)
+                    });
+                // iOS makes the buttons of its navigation bar (36-38 pt) and those in its search field easier to hit
+                // than they look.
+                let bar = e.bounds.y2 < screen.1 * 14 / 100 && w.min(h) >= 30.0;
+                let in_field = vis.iter().any(|f| f.editable && f.bounds.contains(&e.bounds));
+                let eased = platform == Platform::Ios && e.class == "Button" && (bar || in_field);
+                if small && !cut && !eased && w > 1.0 && h > 1.0 && !e.editable && !system_sized(e) {
                     out.push(issue(
                         Category::Accessibility,
                         Severity::Low,
-                        &format!("Small touch target: \"{}\" ({:.0}x{:.0}{unit})", e.label(), w, h),
+                        &format!("Small touch target: \"{}\" ({:.0}x{:.0}{unit})", name(e), w, h),
                         &format!("Minimum recommended size is {}{unit} (Android 48dp, iOS 44pt).", self.cfg.min_touch_target),
                         e,
                         "small-target",
@@ -252,18 +292,15 @@ impl Checker {
         }
 
         // Blank screen.
-        if self.cfg.blank_screen {
-            let meaningful = vis.iter().filter(|e| !e.text.trim().is_empty() || !e.desc.trim().is_empty() || e.clickable).count();
-            if meaningful == 0 && !app_id.is_empty() {
-                out.push(UiIssue {
+        if !app_id.is_empty() && self.blank(els, screen) {
+            out.push(UiIssue {
                     category: Category::Ui,
                     severity: Severity::Medium,
                     title: "Blank screen".into(),
-                    detail: "No text or interactive elements are visible after the screen settled (stuck loading, empty state without content, or a rendering failure).".into(),
+                    detail: "The screen shows nothing below its title after it settled: no text, image, control or loading indicator (an empty state without a message, content that failed to load silently, or a rendering failure).".into(),
                     element: None,
                     key: "blank".into(),
                 });
-            }
         }
         out
     }
@@ -277,12 +314,41 @@ fn issue(category: Category, severity: Severity, title: &str, detail: &str, e: &
         detail: detail.to_string(),
         element: Some(e.clone()),
         // Digits left out: a countdown or a clock in a label is still the same element.
-        key: format!("{kind}|{}|{}", e.id, e.label()).chars().filter(|c| !c.is_ascii_digit()).collect(),
+        key: format!("{kind}|{}|{}", e.id, name(e)).chars().filter(|c| !c.is_ascii_digit()).collect(),
     }
 }
 
 fn short(s: &str) -> String {
     crate::util::short(s, 30)
+}
+
+/// What to call an element in a finding: the name of a switch, not its value ("1").
+fn name(e: &Element) -> String {
+    let value = !e.text.is_empty() && e.text.chars().all(|c| c.is_ascii_digit());
+    if value && !e.desc.trim().is_empty() { e.desc.trim().to_string() } else { e.label() }
+}
+
+/// Does this class draw something itself, which need not have a text?
+fn drawn(e: &Element) -> bool {
+    ["Image", "WebView", "SurfaceView", "TextureView", "VideoView", "MapView", "Chart"].iter().any(|c| e.short_class().contains(c))
+}
+
+/// A Java or Kotlin object shown instead of its text: `com.example.User@1f2e3d4c`.
+fn object_name(text: &str) -> Option<String> {
+    text.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).find_map(|w| {
+        let (class, hash) = w.split_once('@')?;
+        let hex = (5..=8).contains(&hash.len()) && hash.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+        let name = class.rsplit_once('.')?.1;
+        (hex && name.starts_with(|c: char| c.is_ascii_uppercase())).then(|| w.to_string())
+    })
+}
+
+/// A control whose size the system sets: the app's developers can't make it a bigger target.
+fn system_sized(e: &Element) -> bool {
+    if e.is_ios_switch() {
+        return true;
+    }
+    matches!(e.short_class(), "Slider" | "Stepper" | "DateTimeArea" | "DatePicker" | "DateTimePicker" | "SeekBar" | "PageIndicator")
 }
 
 /// The grabber of a system sheet, which iOS labels with the sheet's size.
@@ -356,6 +422,63 @@ mod tests {
     }
 
     #[test]
+    fn object_names_are_no_addresses() {
+        assert_eq!(super::object_name("Hello, com.example.User@1f2e3d4c!").as_deref(), Some("com.example.User@1f2e3d4c"));
+        for ok in ["Mail asha.rao@example.com", "asha.rao@123456", "User@example"] {
+            assert_eq!(super::object_name(ok), None, "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_row_partly_in_view_is_no_small_target() {
+        let c = Checker::new(&ChecksConfig::default());
+        let list = Element { scrollable: true, ..el("", Rect { x1: 0, y1: 300, x2: 1080, y2: 2300 }, false) };
+        let row = |y1, y2| Element { in_scroll: true, ..el("Order 7", Rect { x1: 0, y1, x2: 1080, y2 }, true) };
+        let small = |r: Element| {
+            let found = c.analyze(&[list.clone(), r], (1080, 2400), 2.625, Platform::Android, "com.x");
+            found.iter().any(|i| i.title.starts_with("Small touch target"))
+        };
+        assert!(!small(row(2287, 2300)), "cut off by the list's edge");
+        assert!(small(row(1000, 1013)));
+    }
+
+    #[test]
+    fn a_page_with_only_a_title_is_blank() {
+        let c = Checker::new(&ChecksConfig::default());
+        let r = |y1, y2| Rect { x1: 16, y1, x2: 300, y2 };
+        let app = Element { class: "Application".into(), ..el("My App", Rect { x1: 0, y1: 0, x2: 402, y2: 874 }, false) };
+        let mut page = vec![app, el("Back", r(62, 106), true), el("Orders", r(73, 93), false)];
+        assert!(c.blank(&page, (402, 874)));
+        page.push(Element { class: "Spinner".into(), ..el("", r(460, 480), false) });
+        assert!(!c.blank(&page, (402, 874)), "still loading");
+        page.pop();
+        page.push(el("No orders yet", r(460, 480), false));
+        assert!(!c.blank(&page, (402, 874)));
+    }
+
+    #[test]
+    fn error_words_that_are_no_error_message() {
+        let c = Checker::new(&ChecksConfig::default());
+        let r = Rect { x1: 20, y1: 100, x2: 370, y2: 160 };
+        let is = |text: &str, button: bool| c.error_message(&[el(text, r, button)]).is_some();
+        for t in ["Annual plans are an exception to this rule.", "If a payment fails, please try again later or call us."] {
+            assert!(!is(t, false), "{t}");
+        }
+        assert!(!is("Server error", true), "a menu entry");
+        for t in [
+            "Server error",
+            "Unable to fetch balance",
+            "Please try again later",
+            "java.lang.IllegalStateException: x",
+            "Couldn’t save your card",
+        ] {
+            assert!(is(t, false), "{t}");
+        }
+        assert!(is("Something went wrong. Tap to retry", true), "a tappable banner");
+        assert!(is("Something went wrong. Check if you are online.", false));
+    }
+
+    #[test]
     fn system_keyboard_is_not_checked() {
         let c = Checker::new(&ChecksConfig::default());
         let key = Element { class: "Key".into(), ..el("q", Rect { x1: 0, y1: 600, x2: 30, y2: 640 }, true) };
@@ -382,7 +505,7 @@ mod tests {
     #[test]
     fn no_false_positive_on_words_containing_null() {
         let c = Checker::new(&ChecksConfig::default());
-        let els = vec![el("Annulled orders", Rect { x1: 0, y1: 0, x2: 500, y2: 100 }, false)];
+        let els = vec![el("Annulled orders", Rect { x1: 0, y1: 900, x2: 500, y2: 1000 }, false)];
         assert!(c.analyze(&els, (1080, 2400), 2.625, Platform::Android, "com.x").is_empty());
     }
 }

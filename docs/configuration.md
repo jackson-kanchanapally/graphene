@@ -43,7 +43,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `checks.placeholder_patterns` | null, undefined, NaN… | Unbound-data markers |
 | `checks.overlap` / `offscreen` / `blank_screen` | true | |
 | `checks.security` | true | Secrets in app logs, plain HTTP, secrets in URLs, sensitive screens not hidden in the app switcher (see [network](network.md#security-checks)) |
-| `checks.slow_screen_ms` | 5000 | A `wait_for` or `assert_visible` whose element takes longer than this to appear is reported as a slow screen (0 turns it off). A launch slower than 5 s is always reported |
+| `checks.slow_screen_ms` | 5000 | A `wait_for` or `assert_visible` whose element takes longer than this to appear is reported as a slow screen, and so is a spinner that keeps turning that long (0 turns both off). A launch slower than 5 s is always reported |
 | `checks.memory_growth_mb` | 150 | Memory growth over a run above this is reported |
 | `flows.dir` | `.graphene/flows` | Where recorded flows are saved |
 | `flows.record` | true | Save AI-driven and plain-English sessions as replayable flows |

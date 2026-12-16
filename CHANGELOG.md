@@ -9,6 +9,17 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `graphene init` lists the harness files it creates in the clone's `.git/info/exclude` (local, never committed) instead of leaving them untracked, and prints a short summary (`-v` lists every file).
 
 ### Fixed
+- Crashes are reported for what they are. A step during which the app crashes or closes fails, where it used to pass when the tap itself had worked; the crash is attached to the step it happened in, though iOS writes its report half a minute later; its title and stack are read from the iOS report (`EXC_BREAKPOINT (SIGTRAP) in CartView.total`) instead of showing raw JSON; and the home screen behind a crashed app is no longer checked as if it were the app.
+- Taps that came too early or went to the wrong place: an element in an alert, sheet or list that is still gliding is tapped only once it has stayed in its place (`timeouts.stable_ms`), and Android's keyboard is now noticed and closed when it covers the element (iOS already did), for `input` and long presses too.
+- iOS switches are really switched. Their element spans the whole row, and graphene tapped its middle, which does nothing, yet the step passed. It now presses the switch itself, and reports one that does not change.
+- Android: one frozen screen no longer makes the rest of the run several times slower. graphene gave up its fast screen reader when a read took longer than 15 s; it now waits for the app, and starts the reader again if it died.
+- Android: a permission question left open by a stopped app no longer covers its next launch, and one that the app asks for is no longer reported as "App left the foreground".
+- Overlapping and cut-off elements are reported only when they are still there a moment later, not from a read in the middle of a page transition. iOS switches and navigation bar buttons are no small touch targets, and memory is not measured before the app has started up.
+- `scroll_to` brings a row that is only partly in view fully on screen, and looks back when a swipe carried the list past the row.
+- Fewer findings that are not problems: a menu item or a sentence that only mentions an error ("Server error" as a button, "If a payment fails, please try again later", "an exception to this rule"), rows of a list that are partly scrolled out of view or under the title bar, steppers, sliders and date pickers whose size the system sets, and calls that Android and Google Play services make themselves while the device's proxy is set.
+- Plain HTTP and secrets in URLs are reported with the test case and step that made the call, not with the last one of the run.
+- Passwords, codes and tokens in a URL's parameters are masked in saved API logs, findings and reports, as they already were in headers and bodies.
+- A new iOS simulator's keyboard tutorial no longer covers the keys.
 - Android on Windows and Linux without `adb` on PATH: graphene finds `adb.exe` and the Android SDK where Android Studio puts it on each OS (`%LOCALAPPDATA%\Android\Sdk`, `~/Android/Sdk`, `~/Library/Android/sdk`), and tools on PATH with their Windows extensions.
 - Windows: graphene's own folder is under the user profile (HOME is usually not set there), so device claims and the CA are shared by every run instead of landing in the folder graphene was started from; and a device claimed by another running graphene is recognised (`tasklist`, as Windows has no `ps`), so parallel runs no longer take the same emulator.
 - Text recognition is warmed up at the start of every run, not once per computer: macOS unloads its model after a while (a few idle days, a restart), and the first PIN pad of a run then took 25-50 s.
@@ -38,6 +49,14 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - An API failure whose URL carries a per-call id (`/pay/Qx7rT2kL…`) is recognised as the same issue from run to run.
 
 ### Added
+- New checks, for problems that nothing on screen spells out:
+  - **Blank screen** also when the title bar is still there. The page gets 2 s to load, and a screenshot confirms that nothing is drawn on it.
+  - **Still loading after N s**: a spinner that keeps turning for `checks.slow_screen_ms` or longer.
+  - **Nothing happened after tapping "…"**: a button after which no text or control changed and no API call was made.
+  - **The app froze for N s** (Android): its main thread was blocked for 5 s or more.
+  - **Secret in a URL**, going by the parameter's name (`access_token=…`, `password=…`), not only for values typed in the test.
+  - Unformatted values: `Optional("…")`, `Instance of '…'` and `com.example.User@1f2e3d4c`.
+- A run says when it could not see the app's API calls, instead of leaving the impression that they were fine: which servers the app reached without the proxy (iOS simulators), or that no call was captured at all. macOS never sends connections to its own address through a proxy, so a backend on the same Mac needs a hostname.
 - `graphene_run_flow` takes `paths`, several flow files or folders run in one call, and `graphene_start` lists the saved test cases that may cover the test with that call ready to run. The agent instructions say how to test fastest: prepare the test cases, run them all in one call without stepping in, then evaluate each test case's result file, and drive by hand only what no flow covers yet. Every file is read and parsed before the first one runs, so a wrong path or a typo is reported by name and costs no results; paths are relative to the project wherever graphene was started.
 - `keypad: { keys: "${APP_PIN}", submit: true }` (MCP: `graphene_act {action: "keypad", submit: true}`) also taps the pad's submit key: the labelled key right of "0" (DONE, CHECK, PAY…), read from the screen when the pad hides it from accessibility. An unlabelled key there is not guessed, since it is often delete. Flows no longer need a coordinate tap after the PIN.
 - `## Timings` in a run's analysis (`graphene results`, `graphene_finish`): each test case's result, steps and time (and device, in a split run), the app's launch times and memory, and the API endpoints with their calls, p50, p95, max and failures, slowest first.

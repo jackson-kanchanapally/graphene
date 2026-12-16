@@ -217,6 +217,13 @@ impl Default for NetworkConfig {
                 "appsflyer",
                 "branch.io",
                 "clients4.google",
+                // Android itself and Google Play services, whose calls also go through the device's proxy.
+                "update.googleapis",
+                "android.clients.google",
+                "android.googleapis",
+                "gvt1.com",
+                "connectivitycheck",
+                "google.com/gen_204",
                 "play.googleapis",
                 "gstatic",
                 "apple.com",
@@ -268,12 +275,13 @@ impl Default for ChecksConfig {
                 r"something went wrong".into(),
                 r"unexpected error".into(),
                 r"an error (has )?occurred".into(),
-                r"failed to (load|fetch|connect)".into(),
+                r"failed to (load|fetch|connect|get|retrieve|save|send|update|complete|process)".into(),
                 r"(network|server|internal|unknown) error".into(),
                 r"please try again( later)?".into(),
-                r"\bexception\b".into(),
-                r"unable to (load|connect|process)".into(),
-                r"could(n['’]t| not) (process|complete|load|connect)".into(),
+                // Not the plain word: "an exception to this rule".
+                r"\w+exception\b|(unhandled|fatal|uncaught) exception|exception( occurred| thrown|:)".into(),
+                r"unable to (load|fetch|connect|get|retrieve|save|send|update|complete|process)".into(),
+                r"could(n['’]t| not) (load|fetch|connect|get|retrieve|save|send|update|complete|process)".into(),
             ],
             placeholder_patterns: vec![
                 "null".into(),
@@ -284,6 +292,8 @@ impl Default for ChecksConfig {
                 "%s".into(),
                 "%d".into(),
                 "lorem ipsum".into(),
+                "Optional(".into(),     // Swift
+                "Instance of '".into(), // Dart
                 "TODO".into(),
             ],
             overlap: true,

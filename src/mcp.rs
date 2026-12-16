@@ -838,7 +838,7 @@ impl Server {
                         format!(
                             "{} {} → {} ({} ms){}{}",
                             e.method,
-                            e.url,
+                            crate::security::mask_params(&e.url),
                             if e.status == 0 { "no response".to_string() } else { e.status.to_string() },
                             e.duration_ms,
                             e.error.as_ref().map(|x| format!(" {x}")).unwrap_or_default(),
