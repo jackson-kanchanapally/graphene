@@ -94,11 +94,17 @@ The PDF is built from the newest run that tested the feature; graphene finds it 
   3. `graphene_report {feature, doc: <markdown>}`. After the document, graphene adds the run's test status and known issues; pass `sections` to change that (e.g. `["cover", "custom"]` for the document alone, or add `"screenshots"`).
 - Give the user the PDF path.
 
-## Be quick
+## Be quick: prepare, run once, evaluate
 
-Each tool call costs model time, which is slower than graphene itself.
+Each tool call costs model time, which is slower than graphene itself: driving step by step spends most of a test waiting for the model, while graphene runs a whole flow in seconds. So keep yourself out of the loop while the app is tested:
 
-- `graphene_start` lists saved test cases that may cover what you are testing. Run those first, all in one `graphene_run_flow` call, and drive by hand only what they do not cover.
+1. **Prepare.** Decide the test cases before touching the device: the saved ones `graphene_start` lists, flows you write from the map, the code or an earlier run, and the steps of the scenario the user described.
+2. **Run once.** Run them all in one call: `graphene_run_flow {paths: [...]}` (or a folder), or `graphene_run_suite` to split them across every booted device. Do not look at screens or step in while they run: a step that fails does not stop the others.
+3. **Evaluate at the end.** `graphene_finish`, then read the result file of each test case (`graphene_results {flow: <number>}`): status, the failed step with the elements on screen, issues with evidence, the API calls it made, steps to repair. Judge each one, and report what graphene missed with `graphene_report_issue`.
+
+Drive by hand (below) only what no flow covers yet: a new feature, or a path the user wants explored. That session is saved as a flow, so the next run is a replay. A replay checks only what its flow checks, so add `assert_visible` steps for what matters (a balance shown, no error text) when you write one.
+
+- `graphene_start` lists saved test cases that may cover what you are testing, with the call that runs them.
 - Write flows and run them in one call instead of driving step by step. Known steps (from the map, the code, the current screen or an earlier run) go in **one** call: `graphene_run_flow` with a path or inline `yaml`, or `graphene_test_scenario` with clear steps. A wait is built in.
 - Many flows: `graphene_run_suite` splits them between every booted device and runs them in parallel.
 - `graphene_act` already returns the new screen, so do not call `graphene_screen` after it.
@@ -107,7 +113,7 @@ Each tool call costs model time, which is slower than graphene itself.
 
 ## PINs, passwords and OTPs
 
-Never ask the user to paste a PIN, password or OTP into the chat, and never write one into a file (including MCP config `env` blocks). Use a variable name such as `APP_PIN` and pass the name: `graphene_act {action: "keypad", text: "${APP_PIN}"}` for an on-screen PIN pad, or `{action: "type", text: "${APP_PASSWORD}"}` for a field. graphene fills it in and masks it everywhere. If graphene says the variable is not set, ask the user to store it once in the macOS Keychain, which graphene reads on every use with no restart: `security add-generic-password -U -s graphene -a APP_PIN -w` (it prompts for the value without showing it). Then retry the same step. An `export` in a terminal does not reach a graphene that is already running. `keypad` also works on secure keypads whose keys are hidden from accessibility (it reads the screen). When the pad has its own submit key (DONE, CHECK, PAY right of 0), add `submit: true` instead of tapping it by coordinates. Only enter a PIN where the user asked for that step, and use test accounts and test environments.
+Never ask the user to paste a PIN, password or OTP into the chat, and never write one into a file (including MCP config `env` blocks). Use a variable name such as `APP_PIN` and pass the name: `graphene_act {action: "keypad", text: "${APP_PIN}"}` for an on-screen PIN pad, or `{action: "type", text: "${APP_PASSWORD}"}` for a field. graphene fills it in and masks it everywhere. If graphene says the variable is not set: on macOS, ask the user to store it once in the Keychain, which graphene reads on every use with no restart: `security add-generic-password -U -s graphene -a APP_PIN -w` (it prompts for the value without showing it), then retry the same step. On Linux and Windows, ask them to set it as an environment variable where the AI harness is started, and restart the harness. An `export` in a terminal does not reach a graphene that is already running. `keypad` also works on secure keypads whose keys are hidden from accessibility (it reads the screen). When the pad has its own submit key (DONE, CHECK, PAY right of 0), add `submit: true` instead of tapping it by coordinates. Only enter a PIN where the user asked for that step, and use test accounts and test environments.
 - When a test case for the feature exists in `.graphene/flows/`, run it instead of re-discovering the path. graphene saves every session you drive as `.graphene/flows/<feature>.yaml` when it finishes, so tell the user the next run is a single `graphene_run_flow` (or `graphene run <file>` with no AI).
 - If a step's element is gone and could not be healed, that flow stops and the others still run. Repair the flows afterwards from the analysis (*Flows to repair* lists the elements that were on screen) by editing the step, then re-run just those files. For the last such step you can instead redo it on the device with `graphene_act` (graphene updates the flow file) and continue with `graphene_run_flow {path, from_step}`. If the control is really missing, report it as a bug.
 

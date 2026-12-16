@@ -8,25 +8,31 @@ use std::process::Command;
 use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect, Setting};
 use crate::util;
 
+/// adb: on PATH, else in the Android SDK (ANDROID_HOME, ANDROID_SDK_ROOT, or where Android Studio puts it on
+/// macOS, Linux and Windows).
 fn adb_bin() -> String {
     if util::which("adb").is_some() {
         return "adb".into();
     }
-    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Ok(home) = std::env::var(var) {
-            let p = std::path::Path::new(&home).join("platform-tools").join("adb");
-            if p.is_file() {
-                return p.to_string_lossy().into();
-            }
-        }
+    sdk_dirs()
+        .into_iter()
+        .flat_map(|sdk| util::exe_names("adb").into_iter().map(move |n| sdk.join("platform-tools").join(n)))
+        .find(|p| p.is_file())
+        .map_or_else(|| "adb".into(), |p| p.to_string_lossy().into())
+}
+
+/// Where the Android SDK may be, most specific first.
+fn sdk_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> =
+        ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().filter_map(std::env::var_os).map(std::path::PathBuf::from).collect();
+    if let Some(home) = util::home_dir() {
+        dirs.push(home.join("Library/Android/sdk")); // macOS
+        dirs.push(home.join("Android/Sdk")); // Linux
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let p = std::path::Path::new(&home).join("Library/Android/sdk/platform-tools/adb");
-        if p.is_file() {
-            return p.to_string_lossy().into();
-        }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(std::path::PathBuf::from(local).join("Android").join("Sdk")); // Windows
     }
-    "adb".into()
+    dirs
 }
 
 pub fn available() -> bool {

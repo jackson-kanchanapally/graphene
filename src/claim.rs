@@ -41,7 +41,7 @@ impl Drop for Claim {
 }
 
 fn dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".graphene").join("claims")
+    crate::util::graphene_home().join("claims")
 }
 
 fn file_in(dir: &Path, device_id: &str) -> PathBuf {
@@ -51,11 +51,13 @@ fn file_in(dir: &Path, device_id: &str) -> PathBuf {
 
 /// Whether `pid` is a running graphene (a pid of a process that ended can be reused by another program).
 fn graphene_alive(pid: u32) -> bool {
-    Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("graphene"))
+    // Windows has no `ps`: `tasklist` names the program of a pid (and prints "INFO: No tasks…" for none).
+    let out = if cfg!(windows) {
+        Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).stderr(Stdio::null()).output()
+    } else {
+        Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).stderr(Stdio::null()).output()
+    };
+    out.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).to_lowercase().contains("graphene"))
 }
 
 /// Who holds a device, if a running graphene process does. With `alive` to tell (tests use their own).

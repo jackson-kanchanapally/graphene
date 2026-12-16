@@ -17,26 +17,23 @@ fn helper() -> Result<PathBuf> {
     HELPER.get_or_init(|| build().map_err(|e| format!("{e:#}"))).clone().map_err(anyhow::Error::msg)
 }
 
-/// Build the helper in the background and run it once, so the first real read is fast. Vision loads its model
-/// the first time a new executable recognises text (~30-50 s); after that a read takes ~0.25 s. Done once per
-/// machine: a marker file records that this build has been warmed up.
+/// Build the helper in the background and have it read a blank image, so the first real read is fast. Vision
+/// loads its model the first time an executable recognises text (~25-50 s), and again after the system unloaded
+/// it (a few idle days, a restart): so every run warms it, at most once per process, while the app launches.
 pub fn warm_up() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
     if !cfg!(target_os = "macos") {
         return;
     }
-    std::thread::spawn(|| {
-        let Ok(bin) = helper() else { return };
-        let marker = bin.with_extension("warm");
-        if marker.exists() {
-            return;
-        }
-        let png = std::env::temp_dir().join(format!("graphene-ocr-warm-{}.png", std::process::id()));
-        if image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255])).save(&png).is_ok()
-            && std::process::Command::new(&bin).arg(&png).output().is_ok_and(|o| o.status.success())
-        {
-            let _ = std::fs::write(&marker, "");
-        }
-        let _ = std::fs::remove_file(&png);
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            let Ok(bin) = helper() else { return };
+            let png = std::env::temp_dir().join(format!("graphene-ocr-warm-{}.png", std::process::id()));
+            if image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255])).save(&png).is_ok() {
+                let _ = std::process::Command::new(&bin).arg(&png).output();
+            }
+            let _ = std::fs::remove_file(&png);
+        });
     });
 }
 
@@ -46,8 +43,7 @@ fn build() -> Result<PathBuf> {
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(SOURCE, &mut h);
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    let dir = PathBuf::from(home).join("Library/Caches/graphene");
+    let dir = crate::util::home_dir().context("no home folder")?.join("Library/Caches/graphene");
     let bin = dir.join(format!("ocr-{:016x}", std::hash::Hasher::finish(&h)));
     if bin.is_file() {
         return Ok(bin);

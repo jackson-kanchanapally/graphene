@@ -534,6 +534,27 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Check that every file can be read and parsed before any of them runs: a typo in the last path must not cost the
+/// results of the ones before it. The error names every file with a problem.
+pub fn check_files(files: &[PathBuf]) -> Result<()> {
+    let problem = |p: &PathBuf| -> Option<String> {
+        let text = match std::fs::read_to_string(p) {
+            Ok(t) => t,
+            Err(e) => return Some(format!("{}: {e}", p.display())),
+        };
+        let yaml = matches!(p.extension().and_then(|x| x.to_str()), Some("yaml" | "yml"));
+        yaml.then(|| parse_flow(&text, Some(p)).err()).flatten().map(|e| format!("{}: {e:#}", p.display()))
+    };
+    let bad: Vec<String> = files.iter().filter_map(problem).collect();
+    if files.is_empty() {
+        bail!("no flow files found there");
+    }
+    if !bad.is_empty() {
+        bail!("nothing was run, because of {} file(s):\n{}", bad.len(), bad.join("\n"));
+    }
+    Ok(())
+}
+
 /// Saved YAML flows in `dir` that look like they test `what` (a run's name and feature): one of its words appears in
 /// a flow's file name, `name` or `feature`. Each with a one-line title. Used to point an agent at test cases it can
 /// replay instead of driving the app step by step.
@@ -574,6 +595,20 @@ pub fn matching(dir: &Path, what: &str) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_checked_before_any_of_them_runs() {
+        let dir = std::env::temp_dir().join(format!("graphene-check-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, bad, gone) = (dir.join("good.yaml"), dir.join("bad.yaml"), dir.join("gone.yaml"));
+        std::fs::write(&good, "name: A\nsteps:\n  - launch\n").unwrap();
+        std::fs::write(&bad, "name: B\nsteps:\n  - no_such_step: 1\n").unwrap();
+        assert!(check_files(std::slice::from_ref(&good)).is_ok());
+        let e = check_files(&[good, bad, gone]).unwrap_err().to_string();
+        assert!(e.contains("bad.yaml") && e.contains("gone.yaml") && !e.contains("good.yaml"), "{e}");
+        assert!(check_files(&[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn finds_saved_flows_for_a_test() {

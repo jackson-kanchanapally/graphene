@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const HARNESSES: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini", "agents", "antigravity"];
 
@@ -217,7 +217,7 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
         upsert_marked(&root.join("AGENTS.md"), AGENTS_SECTION, &mut log)?;
     }
     if harnesses.iter().any(|h| h == "antigravity") {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = crate::util::home_dir().unwrap_or_default();
         // Antigravity app/IDE.
         merge_json(&home.join(".gemini/antigravity/mcp_config.json"), "mcpServers", server.clone(), &mut log)?;
         // Antigravity CLI: its own MCP config, plus a global skill so `/graphene` works in any folder.

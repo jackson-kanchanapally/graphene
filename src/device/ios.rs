@@ -749,7 +749,7 @@ impl Device for Ios {
     }
 
     fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>> {
-        let Some(home) = std::env::var_os("HOME") else { return Ok(vec![]) };
+        let Some(home) = util::home_dir() else { return Ok(vec![]) };
         let dir = std::path::Path::new(&home).join("Library/Logs/DiagnosticReports");
         let mut v = vec![];
         let Ok(rd) = std::fs::read_dir(&dir) else { return Ok(v) };

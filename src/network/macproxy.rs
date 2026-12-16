@@ -39,10 +39,7 @@ const KEEP_LOCAL: &[&str] = &["*.local", "169.254/16", "localhost", "127.0.0.1",
 
 /// graphene's own folder (`~/.graphene`, or GRAPHENE_HOME).
 pub fn home() -> PathBuf {
-    if let Ok(h) = std::env::var("GRAPHENE_HOME") {
-        return PathBuf::from(h);
-    }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".graphene")
+    crate::util::graphene_home()
 }
 
 fn restore_file() -> PathBuf {

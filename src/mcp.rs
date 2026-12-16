@@ -28,6 +28,7 @@ use crate::session::{Session, StartOptions};
 use crate::ui::Selector;
 
 const INSTRUCTIONS: &str = "graphene tests Android/iOS apps on a real device or emulator/simulator. \
+Fastest: prepare the test cases first, run them all in one call (graphene_run_flow with paths, or graphene_run_suite across devices) without stepping in, then graphene_finish and evaluate each test case's result file with graphene_results {flow}; drive by hand only what no flow covers yet. \
 Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (returns the analysis of the run, adds it to the results workbook graphene-results.xlsx, optional PDF). graphene_results gives a past run's analysis or one finding's details and fix prompt. \
 While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds a serious issue (layout findings such as small touch targets come as text); ask for one (screenshot: true) when you need to see the layout. \
 Elements are referenced by the numbers shown in the latest screen listing. \
@@ -193,6 +194,7 @@ fn tools() -> Value {
             "Run YAML flow(s) (test cases) from a file/folder path or inline YAML: a whole folder in one call is the fast way. No AI needed: steps whose element changed are healed (found by their other attributes or a close text match) and updated in the file. A flow with `setup: <name>` starts from the app state its setup flow leaves (run once, then restored). A step that cannot be found does not stop the run: it is listed with the elements on screen, to repair after.",
             json!({
                 "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Several flow files or folders, run one after another in this call"},
                 "yaml": {"type": "string", "description": "Inline flow YAML (name, feature, steps)"},
                 "from_step": {"type": "integer", "description": "Start at this step (1-based), e.g. to continue after redoing a step by hand"}
             }),
@@ -445,11 +447,17 @@ impl Server {
         let what = format!("{} {}", s("name").unwrap_or_default(), s("feature").unwrap_or_default());
         let saved = crate::flow::matching(&sess.cfg.resolve(&sess.cfg.flows.dir), &what);
         if !saved.is_empty() {
-            msg.push_str("Saved test cases that may cover this (graphene_run_flow with their path replays them, no AI needed; several paths or a folder run in one call):\n");
+            msg.push_str("Saved test cases that may cover this. Replaying them takes seconds and needs no AI between steps:\n");
+            let mut paths = vec![];
             for (p, title) in saved.iter().take(8) {
                 let shown = p.strip_prefix(&sess.cfg.root).unwrap_or(p).display().to_string();
                 msg.push_str(&format!("- {shown}{}\n", if title.is_empty() { String::new() } else { format!(": {title}") }));
+                paths.push(shown);
             }
+            msg.push_str(&format!(
+                "Run the ones that fit in one call, e.g. graphene_run_flow {}, then graphene_finish and evaluate each test case's result file. Drive by hand only what they do not cover.\n",
+                json!({ "paths": paths })
+            ));
         }
         if args.get("launch").and_then(Value::as_bool).unwrap_or(true) {
             let out = sess.perform(&Action::Launch { clear_state: args.get("clear_state").and_then(Value::as_bool).unwrap_or(false) });
@@ -900,8 +908,22 @@ impl Server {
                     let f = flow::parse_flow(&y, None)?;
                     results.push(runner::run_flow_from(s, &f, from));
                 } else {
-                    let p = s_arg("path").context("path or yaml required")?;
-                    for file in flow::collect_files(&[PathBuf::from(&p)]) {
+                    let mut paths: Vec<PathBuf> = s_arg("path").map(PathBuf::from).into_iter().collect();
+                    if let Some(list) = args.get("paths").and_then(Value::as_array) {
+                        paths.extend(list.iter().filter_map(Value::as_str).map(PathBuf::from));
+                    }
+                    if paths.is_empty() {
+                        bail!("path, paths or yaml required");
+                    }
+                    // Relative to the project when graphene was started somewhere else.
+                    let paths: Vec<PathBuf> =
+                        paths.into_iter().map(|p| if p.exists() { p } else { s.cfg.resolve(&p.to_string_lossy()) }).collect();
+                    let files = flow::collect_files(&paths);
+                    flow::check_files(&files)?;
+                    if from > 0 && files.len() > 1 {
+                        bail!("from_step continues one flow: give the path of that flow only");
+                    }
+                    for file in files {
                         results.push(runner::run_file_from(s, &file, false, from)?);
                     }
                 }

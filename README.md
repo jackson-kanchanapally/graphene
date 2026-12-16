@@ -50,8 +50,8 @@ cargo install --git https://github.com/jackson-kanchanapally/graphene
 
 Then add the device tooling you need:
 
-- **Android:** [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`)
-- **iOS:** Xcode, plus [idb](https://fbidb.io): `brew tap facebook/fb && brew install idb-companion && pipx install fb-idb`
+- **Android** (macOS, Linux or Windows): [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`). graphene finds it on PATH or in the Android SDK (`ANDROID_HOME`, or where Android Studio installs it on each OS).
+- **iOS** (macOS only, as Xcode is): Xcode, plus [idb](https://fbidb.io): `brew tap facebook/fb && brew install idb-companion && pipx install fb-idb`. Reading text that is not in the accessibility tree (secure PIN pads) uses macOS's own text recognition.
 
 `graphene doctor` checks everything. Once a version is tagged, prebuilt binaries for macOS, Linux and Windows appear under [Releases](../../releases).
 

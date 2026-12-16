@@ -91,10 +91,35 @@ pub fn short(s: &str, max: usize) -> String {
     format!("{}…", t.trim_end())
 }
 
-/// Is an executable available on PATH?
+/// Is an executable available on PATH? On Windows also with the extensions in PATHEXT (`adb` finds `adb.exe`).
 pub fn which(bin: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|p| p.join(bin)).find(|p| p.is_file())
+    let names = exe_names(bin);
+    std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |n| dir.join(n)).collect::<Vec<_>>()).find(|p| p.is_file())
+}
+
+/// The file names an executable can have here: `adb`, and on Windows `adb.exe`, `adb.cmd`…
+pub fn exe_names(bin: &str) -> Vec<String> {
+    let mut names = vec![bin.to_string()];
+    if cfg!(windows) && std::path::Path::new(bin).extension().is_none() {
+        let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        names.extend(exts.split(';').filter(|e| !e.is_empty()).map(|e| format!("{bin}{}", e.to_lowercase())));
+    }
+    names
+}
+
+/// The user's home folder: HOME, or USERPROFILE on Windows (where HOME is usually not set).
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).find(|h| !h.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// graphene's folder for state shared by its runs on this computer (device claims, API capture, the CA):
+/// GRAPHENE_HOME, else `~/.graphene`.
+pub fn graphene_home() -> std::path::PathBuf {
+    if let Some(h) = std::env::var_os("GRAPHENE_HOME").filter(|h| !h.is_empty()) {
+        return std::path::PathBuf::from(h);
+    }
+    home_dir().unwrap_or_else(std::env::temp_dir).join(".graphene")
 }
 
 /// Run a command and return its output, failing on non-zero exit.

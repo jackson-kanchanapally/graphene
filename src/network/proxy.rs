@@ -68,11 +68,7 @@ impl Drop for ProxyHandle {
 
 /// Folder holding the local CA (override with GRAPHENE_HOME).
 pub fn ca_dir() -> PathBuf {
-    if let Ok(h) = std::env::var("GRAPHENE_HOME") {
-        return PathBuf::from(h).join("ca");
-    }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
-    PathBuf::from(home).join(".graphene").join("ca")
+    crate::util::graphene_home().join("ca")
 }
 
 pub struct Ca {
