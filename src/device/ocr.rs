@@ -17,9 +17,10 @@ fn helper() -> Result<PathBuf> {
     HELPER.get_or_init(|| build().map_err(|e| format!("{e:#}"))).clone().map_err(anyhow::Error::msg)
 }
 
-/// Build the helper in the background and have it read a blank image, so the first real read is fast. Vision
+/// Build the helper in the background and have it read a blank image, so the first exact read is fast. Vision
 /// loads its model the first time an executable recognises text (~25-50 s), and again after the system unloaded
-/// it (a few idle days, a restart): so every run warms it, at most once per process, while the app launches.
+/// it (idle days, a restart, a full disk). Done once per process, and only where a PIN pad may come up: loading
+/// it slows down everything else on the computer, and other text is read without it (see [`read_words`]).
 pub fn warm_up() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     if !cfg!(target_os = "macos") {
@@ -28,11 +29,10 @@ pub fn warm_up() {
     STARTED.call_once(|| {
         std::thread::spawn(|| {
             let Ok(bin) = helper() else { return };
-            let png = std::env::temp_dir().join(format!("graphene-ocr-warm-{}.png", std::process::id()));
-            if image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255])).save(&png).is_ok() {
-                let _ = std::process::Command::new(&bin).arg(&png).output();
+            let mut png = std::io::Cursor::new(vec![]);
+            if image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255])).write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                let _ = run(&bin, png.get_ref(), &[]);
             }
-            let _ = std::fs::remove_file(&png);
         });
     });
 }
@@ -65,29 +65,42 @@ fn build() -> Result<PathBuf> {
     Ok(bin)
 }
 
+/// Run the helper on an image (through a pipe: a screenshot left in a file could outlive the run).
+fn run(bin: &std::path::Path, png: &[u8], args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child =
+        std::process::Command::new(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let Some(mut to) = child.stdin.take() {
+        // (It reads all of it before it writes anything. When it died, its exit code says so.)
+        let _ = to.write_all(png);
+    }
+    child.wait_with_output()
+}
+
+/// The words in a PNG screenshot, read at once, with no model to load first. Misses digits on their own (the keys of
+/// a PIN pad): those take [`read_text`].
+pub fn read_words(png: &[u8]) -> Result<Vec<(String, Rect)>> {
+    lines(run(&helper()?, png, &["--fast"]))
+}
+
 /// Every text line in a PNG screenshot with its bounds in pixels.
 pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
     let bin = helper()?;
-    // Per thread too: several sessions of one MCP server read text at the same time.
-    let path = std::env::temp_dir()
-        .join(format!("graphene-ocr-{}-{:?}.png", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
-    std::fs::write(&path, png)?;
     // Vision sometimes fails outright when several processes read text at once (parallel runs), on the Neural
     // Engine ("e5rt … compute operation"): try again on the CPU, which has no such limit.
     let mut tries = 0;
     let out = loop {
         tries += 1;
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.arg(&path);
-        if tries > 1 {
-            cmd.arg("--cpu");
-        }
-        match cmd.output() {
+        match run(&bin, png, if tries > 1 { &["--cpu"] } else { &[] }) {
             Ok(o) if !o.status.success() && tries < 3 => std::thread::sleep(std::time::Duration::from_millis(200 * tries)),
             o => break o,
         }
     };
-    let _ = std::fs::remove_file(&path);
+    lines(out)
+}
+
+fn lines(out: std::io::Result<std::process::Output>) -> Result<Vec<(String, Rect)>> {
     let out = out.context("running text recognition")?;
     if !out.status.success() {
         bail!("text recognition failed: {}", String::from_utf8_lossy(&out.stderr).trim());

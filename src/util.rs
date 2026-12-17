@@ -179,11 +179,24 @@ pub fn var_names(s: &str) -> Vec<String> {
     names
 }
 
-/// A variable's value: from `vars`, then graphene's environment, then (macOS) the Keychain item with service
+static GIVEN: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
+
+/// Values from the command line (`-e NAME=VALUE`), for every flow of this run.
+pub fn give_vars(list: &[String]) -> anyhow::Result<()> {
+    let mut vars = std::collections::HashMap::new();
+    for v in list {
+        let Some((k, v)) = v.split_once('=') else { anyhow::bail!("-e needs NAME=VALUE") };
+        vars.insert(k.trim().to_string(), v.to_string());
+    }
+    let _ = GIVEN.set(vars);
+    Ok(())
+}
+
+/// A variable's value: from `vars`, the command line, then graphene's environment, then (macOS) the Keychain item with service
 /// `graphene` and the variable's name as account. The Keychain works for harnesses that started graphene before
 /// the variable was exported, and keeps secrets such as PINs out of config files.
 pub fn lookup_var(name: &str, vars: &std::collections::HashMap<String, String>) -> Option<String> {
-    vars.get(name).cloned().or_else(|| std::env::var(name).ok()).or_else(|| keychain(name))
+    vars.get(name).cloned().or_else(|| GIVEN.get()?.get(name).cloned()).or_else(|| std::env::var(name).ok()).or_else(|| keychain(name))
 }
 
 fn keychain(name: &str) -> Option<String> {

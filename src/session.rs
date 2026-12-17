@@ -234,6 +234,8 @@ pub struct Session {
     /// Since when each element on screen has been where it is (see `place`): one that has only just arrived there
     /// may still be moving on screen, as iOS reports where an animation will end.
     placed: std::collections::HashMap<u64, Instant>,
+    /// The app was launched, and its first screen has not been waited for yet.
+    launched: Option<()>,
     /// How long the app kept a read of its screen waiting, when that was suspiciously long.
     hung: Option<Duration>,
     /// A button tapped with no effect so far (see `check_quiet_tap`).
@@ -249,6 +251,18 @@ pub struct Session {
     step_mark: Option<(usize, Rect)>,
     /// This session's steps as a replayable flow (see record.rs).
     recorded: Vec<(serde_yaml::Value, bool)>,
+    /// Values the flow being run has set (`output.x`, `maestro.copiedText`).
+    pub vars: crate::expr::Vars,
+    /// The current step may fail without failing the flow (an optional one, or one that will be retried).
+    pub lenient: bool,
+    /// Wait this long for an element to act on, instead of `timeouts.element_ms`.
+    pub patience: Option<u64>,
+    /// The app was named on the command line: flows do not change it.
+    app_fixed: bool,
+    /// Permissions already set in this session, by name.
+    permissions: std::collections::HashMap<String, String>,
+    /// The app was stopped by a step: what is on the screen is not its own.
+    stopped: bool,
     /// Record steps (off while exploring or smoke testing; steps replayed from a flow file are never recorded).
     pub record: bool,
     /// The text of the next step exactly as given (`${APP_PIN}`): recorded instead of its value.
@@ -371,8 +385,8 @@ impl Session {
             ..Default::default()
         };
         let checker = Checker::new(&cfg.checks);
-        // Get text recognition ready while the test runs; it is only slow the first time on a machine.
-        if std::env::var("GRAPHENE_OCR").map_or(true, |v| v != "0") {
+        // Get exact text recognition ready for a PIN pad. (For flows, only when one of them has a PIN pad.)
+        if opts.mode != "flows" && std::env::var("GRAPHENE_OCR").map_or(true, |v| v != "0") {
             device::ocr::warm_up();
         }
         Ok(Session {
@@ -393,12 +407,19 @@ impl Session {
             seen: None,
             placed: Default::default(),
             hung: None,
+            launched: None,
             quiet_tap: None,
             before_tap: None,
             uncaptured: Default::default(),
             shot: None,
             step_mark: None,
             recorded: vec![],
+            vars: Default::default(),
+            lenient: false,
+            patience: None,
+            app_fixed: opts.app.is_some(),
+            permissions: Default::default(),
+            stopped: false,
             record: true,
             record_text: None,
             replaying: None,
@@ -440,7 +461,7 @@ impl Session {
         self.flow_step_start = self.steps.len();
     }
 
-    fn log(&self, msg: &str) {
+    pub fn log(&self, msg: &str) {
         if !self.quiet {
             eprintln!("{msg}");
         }
@@ -540,7 +561,9 @@ impl Session {
         self.note_seen(&last, read_at);
         let mut state = layout(&last);
         let mut changed = before.is_some_and(|b| b != state);
-        let mut since = read_at;
+        // `launch` has been watching the first screen already: count from when it appeared.
+        let shown = self.launched.take().and(self.seen).filter(|(s, _)| *s == still_sig(&last));
+        let mut since = shown.map_or(read_at, |(_, t)| t);
         while Instant::now() < deadline {
             // Reads start at most every poll_ms; a slow read (idb CLI ~250 ms) already counts as the wait.
             std::thread::sleep(poll.saturating_sub(read_at.elapsed()));
@@ -582,9 +605,18 @@ impl Session {
         }
         let started = Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
-        let read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some();
+        let read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some() || sel.matches.is_some();
         // Screens (fingerprints) already looked for the text in a screenshot.
         let mut read: Vec<u64> = vec![];
+        // Digits on their own are only read by the recogniser that may have to load its model first.
+        let digits = [&sel.text, &sel.any, &sel.contains, &sel.matches]
+            .iter()
+            .any(|t| t.as_ref().is_some_and(|t| t.trim().chars().count() <= 2 && t.chars().any(|c| c.is_ascii_digit())));
+        let mut worth_waiting = digits;
+        // A read of the screen that fails now and then (the device is busy) is tried again.
+        let mut misread = 0;
+        // The read in progress: the screen it is of, and where its result arrives.
+        let mut reading: Option<(u64, std::sync::mpsc::Receiver<Result<Vec<Element>>>)> = None;
         // A replayed step whose element is gone: after a short wait, try healing before waiting it out.
         let mut may_heal = self.healable && self.replaying.is_some() && self.cfg.flows.heal;
         // (fingerprint, since): how long the screen has looked the same.
@@ -601,7 +633,15 @@ impl Session {
                 .join(", ")
         };
         loop {
-            let els = self.hierarchy()?;
+            let els = match self.hierarchy() {
+                Err(_) if misread < 3 => {
+                    misread += 1;
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                r => r?,
+            };
+            misread = 0;
             let sig = ui::fingerprint(&els);
             // Stillness ignores digits that tick (a countdown, a clock) but not positions.
             let layout_sig = still_sig(&els);
@@ -617,22 +657,31 @@ impl Session {
                 let still = !touch || self.placed.get(&place(e)).is_some_and(|t| t.elapsed() >= settled);
                 if (still && (steady || ui::exact(e, sel))) || Instant::now() >= deadline {
                     self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
-                    return Ok((Some(e.clone()), e.touch_point()));
+                    return Ok((Some(e.clone()), sel.touch_point(e)));
                 }
             }
             // Not in the accessibility tree: look for the text in a screenshot. Only on a screen that has settled
             // (one still loading has not drawn it either, and a read costs a screenshot and text recognition,
             // which is slow when Vision is cold or busy with parallel runs), once per screen. A screen that never
-            // settles is read once, halfway through the wait.
+            // settles is read once, halfway through the wait, and so is one that says it is loading.
             let halfway = started.elapsed() * 2 >= Duration::from_millis(timeout_ms);
-            if found.is_none() && read_text && !read.contains(&sig) && (steady || (halfway && read.is_empty())) {
+            let ready = steady && !els.iter().any(Element::is_spinner);
+            if found.is_none() && read_text && reading.is_none() && !read.contains(&sig) && (ready || (halfway && read.is_empty())) {
                 read.push(sig);
-                if let Ok(r) = self.recognized_elements() {
-                    if let Some(e) = ui::find(&r, sel, screen) {
+                reading = self.start_reading().ok().map(|rx| (sig, rx));
+            }
+            match reading.as_ref().map(|(of, rx)| (*of, rx.try_recv())) {
+                Some((of, Ok(Ok(r)))) => {
+                    // (A second, exact read of the same screen may follow: waited for only where this one saw nothing.)
+                    worth_waiting |= r.is_empty();
+                    // (What was read of a screen that has changed since is out of date.)
+                    if let Some(e) = ui::find(&r, sel, screen).filter(|_| of == sig) {
                         self.last_target = Some((e.clone(), record::stable_selector(e, &r, screen)));
-                        return Ok((Some(e.clone()), e.touch_point()));
+                        return Ok((Some(e.clone()), sel.touch_point(e)));
                     }
                 }
+                Some((_, Err(std::sync::mpsc::TryRecvError::Empty))) | None => {}
+                Some(_) => reading = None,
             }
             if found.is_none() && may_heal && started.elapsed() >= Duration::from_millis(timeout_ms.min(2500)) {
                 may_heal = false;
@@ -660,7 +709,10 @@ impl Session {
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            // (A read of this very screen still in progress may yet find it.)
+            let pending =
+                worth_waiting && reading.as_ref().is_some_and(|(of, _)| *of == sig) && started.elapsed() < deadline - started + OCR_LOAD;
+            if Instant::now() >= deadline && !pending {
                 bail!("{} not found within {} ms. Visible: {}", sel.describe(), timeout_ms, visible(&els));
             }
             self.invalidate();
@@ -812,22 +864,38 @@ impl Session {
     /// Text found in a screenshot by text recognition, as elements in device coordinates. For UI the
     /// accessibility tree does not expose. Off with `GRAPHENE_OCR=0`.
     fn recognized_elements(&mut self) -> Result<Vec<Element>> {
+        // (The last and exact one.)
+        self.start_reading()?.into_iter().last().context("text recognition stopped")?
+    }
+
+    /// Take a screenshot and read its text in the background: its words at once, then everything exactly, which can
+    /// take most of a minute the first time (macOS loads the model), and the element may well appear meanwhile.
+    fn start_reading(&mut self) -> Result<std::sync::mpsc::Receiver<Result<Vec<Element>>>> {
         if std::env::var("GRAPHENE_OCR").is_ok_and(|v| v == "0") {
             bail!("text recognition is off (GRAPHENE_OCR=0)");
         }
         let png = self.device.screenshot()?;
         let scale = self.device.screenshot_scale().max(0.01);
-        Ok(device::ocr::read_text(&png)?
-            .into_iter()
-            .map(|(text, r)| Element {
-                text,
-                class: "RecognizedText".into(),
-                bounds: r.scale(1.0 / scale),
-                clickable: true,
-                enabled: true,
-                ..Default::default()
-            })
-            .collect())
+        let element = move |(text, r): (String, Rect)| Element {
+            text,
+            class: "RecognizedText".into(),
+            bounds: r.scale(1.0 / scale),
+            clickable: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let all = |found: Vec<(String, Rect)>| found.into_iter().map(element).collect::<Vec<_>>();
+            if let Ok(words) = device::ocr::read_words(&png) {
+                // (Nobody is waiting any more when this fails.)
+                if tx.send(Ok(all(words))).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(device::ocr::read_text(&png).map(all));
+        });
+        Ok(rx)
     }
 
     /// Where each key of `keys` is on screen: single-character elements first, then text recognition, which
@@ -977,6 +1045,26 @@ impl Session {
         self.device.swipe((w / 2, from), (w / 2, from - by), 900)
     }
 
+    /// Scroll the list by `by` (positive: to what is further down) and have it stop there. `false` when the device
+    /// can't, and nothing happened.
+    fn drag_exactly(&mut self, by: i32) -> Result<bool> {
+        let (w, h) = self.screen_size()?;
+        let by = by.clamp(-h * 66 / 100, h * 66 / 100);
+        let from = h * 52 / 100 + by / 2;
+        self.invalidate();
+        self.device.drag((w / 2, from), (w / 2, from - by))
+    }
+
+    /// Scroll the list by about `by` (positive: to what is further down), as far as one flick goes. A list glides on
+    /// after a flick for about half a second's worth of its speed.
+    fn glide(&mut self, by: i32) -> Result<()> {
+        const MS: i32 = 300;
+        let (w, h) = self.screen_size()?;
+        let finger = (by.abs() * MS / (MS + GLIDE_MS)).clamp(h * 8 / 100, h * 6 / 10) * by.signum();
+        self.invalidate();
+        self.device.swipe((w / 2, h / 2 + finger / 2), (w / 2, h / 2 - finger / 2), MS as u64)
+    }
+
     fn swipe_dir(&mut self, d: Dir) -> Result<()> {
         let (w, h) = self.screen_size()?;
         let (from, to) = match d {
@@ -991,7 +1079,7 @@ impl Session {
 
     /// Execute the action itself. Returns the rect acted on (for annotation).
     fn exec(&mut self, a: &Action) -> Result<Option<Rect>> {
-        let el_timeout = self.cfg.timeouts.element_ms;
+        let el_timeout = self.patience.unwrap_or(0).max(self.cfg.timeouts.element_ms);
         match a {
             Action::Launch { clear_state } => {
                 let app = self.app.clone();
@@ -1002,10 +1090,12 @@ impl Session {
                 loop {
                     std::thread::sleep(Duration::from_millis(100));
                     let els = self.read_tree().unwrap_or_default();
+                    self.note_seen(&els, Instant::now());
                     if els.iter().filter(|e| e.clickable || !e.text.is_empty()).count() >= 2 || Instant::now() > deadline {
                         break;
                     }
                 }
+                self.launched = Some(());
                 let ms = t0.elapsed().as_millis() as u64;
                 self.meta.metrics.launch_ms.push(ms);
                 if let Ok(Some(mb)) = self.device.memory_mb(&app) {
@@ -1132,6 +1222,8 @@ impl Session {
                 let (mut unchanged, mut swipes, mut nudges) = (0, 0, 0);
                 // A swipe can carry the list further than one screen, past the target: then look back, in short drags.
                 let (mut overshot, mut back) = (false, false);
+                // Is the list one that moves with the swipes made for a target whose place is known?
+                let mut glides = true;
                 while swipes <= *max {
                     let els = self.hierarchy()?;
                     if let Some(e) = ui::find(&els, target, screen) {
@@ -1142,17 +1234,34 @@ impl Session {
                         }
                         let (found, before, y) = (e.bounds, still_sig(&els), screen.1 / 2);
                         let by = (found.center().1 - y).clamp(-screen.1 * 35 / 100, screen.1 * 35 / 100);
-                        self.drag_list(by)?;
+                        if !self.drag_exactly(by)? {
+                            self.drag_list(by)?;
+                        }
                         nudges += 1;
                         if still_sig(&self.settle(None)?) == before {
                             return Ok(Some(found));
                         }
                         continue;
                     }
+                    // Its place further down or up is known: go there in one go.
+                    if let Some(e) = ui::find_beyond(&els, target, screen).filter(|_| vertical && glides) {
+                        let y = e.bounds.center().1;
+                        let after = if self.drag_exactly(y - screen.1 / 2)? {
+                            self.hierarchy()?
+                        } else {
+                            swipes += 1;
+                            self.glide(y - screen.1 / 2)?;
+                            self.settle(None)?
+                        };
+                        let now = ui::find(&after, target, screen).or_else(|| ui::find_beyond(&after, target, screen));
+                        glides = now.is_some_and(|e| (e.bounds.center().1 - y).abs() > 20);
+                        continue;
+                    }
                     let before = ui::signature(&els) + &texts(&els);
+                    let on = if matches!(dir, Dir::Up) { 1 } else { -1 };
                     if back {
-                        self.drag_list(if matches!(dir, Dir::Up) { -screen.1 * 3 / 10 } else { screen.1 * 3 / 10 })?;
-                    } else {
+                        self.drag_list(-on * screen.1 * 3 / 10)?;
+                    } else if !(vertical && self.drag_exactly(on * screen.1 * 6 / 10)?) {
                         self.swipe_dir(*dir)?;
                     }
                     let after = self.settle(Some(layout(&els)))?;
@@ -1216,6 +1325,110 @@ impl Session {
                 }
             }
             Action::Screenshot(_) | Action::CheckUi | Action::Note(_) => Ok(None),
+            Action::MultiTap { target, times, delay } => {
+                let (el, (x, y)) = self.resolve_uncovered(target, el_timeout)?;
+                for i in 0..*times {
+                    if i > 0 {
+                        std::thread::sleep(Duration::from_millis(*delay));
+                    }
+                    self.device.tap(x, y)?;
+                }
+                Ok(el.map(|e| e.bounds))
+            }
+            Action::SwipeFrom { from, dir, ms } => {
+                let (el, (x, y)) = self.resolve_uncovered(from, el_timeout)?;
+                let (w, h) = self.screen_size()?;
+                let to = match dir {
+                    Dir::Left => (w / 10, y),
+                    Dir::Right => (w * 9 / 10, y),
+                    Dir::Up => (x, h / 10),
+                    Dir::Down => (x, h * 9 / 10),
+                };
+                self.device.swipe((x, y), to, *ms)?;
+                Ok(el.map(|e| e.bounds))
+            }
+            Action::EraseText(n) => {
+                // No more key presses than the longest field on the screen needs.
+                let longest = self.hierarchy()?.iter().filter(|e| e.editable).map(|e| e.text.chars().count()).max();
+                self.device.clear_text(longest.map_or(*n, |l| (*n).min(l + 2)))?;
+                Ok(None)
+            }
+            Action::HideKeyboard => {
+                let els = self.hierarchy()?;
+                let Some(top) = keyboard_top(&els).or_else(|| self.device.keyboard_top()) else { return Ok(None) };
+                if self.hide_keyboard(top, &Selector::any("the rest of the screen")).is_err() {
+                    // Without a key for it: many lists put the keyboard away when they are dragged.
+                    let (w, h) = self.screen_size()?;
+                    self.invalidate();
+                    self.device.swipe((w / 2, h / 2), (w / 2, h / 2 - h * 3 / 100), 100)?;
+                    let after = self.settle(None)?;
+                    if keyboard_top(&after).is_some() {
+                        bail!("the keyboard has no Done key and stays open: hide it with a step that taps a blank area above it");
+                    }
+                }
+                Ok(None)
+            }
+            Action::WaitStill(ms) => {
+                let deadline = Instant::now() + Duration::from_millis(*ms);
+                let still = Duration::from_millis(self.cfg.timeouts.stable_ms);
+                while Instant::now() < deadline {
+                    self.invalidate();
+                    self.hierarchy()?;
+                    if self.seen.is_some_and(|(_, since)| since.elapsed() >= still) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
+                }
+                Ok(None)
+            }
+            Action::ClearState => {
+                let app = self.app.clone();
+                self.permissions.clear();
+                self.device.clear_data(&app).map(|_| None)
+            }
+            Action::ClearKeychain => self.device.clear_keychain().map(|_| None),
+            Action::Permissions(list) => {
+                let app = self.app.clone();
+                for (name, to) in list {
+                    let done = self.device.set_permission(&app, name, to);
+                    // (Allowing everything is what Maestro does unasked: no reason to fail where it can't be done.)
+                    match done {
+                        Err(e) if name == "all" && to == "allow" => {
+                            self.meta.notes.push(format!("Could not allow the app's permissions beforehand: {e:#}"));
+                        }
+                        r => r?,
+                    }
+                    if name == "all" {
+                        self.permissions.clear();
+                    }
+                    self.permissions.insert(name.clone(), to.clone());
+                }
+                Ok(None)
+            }
+            Action::Location(lat, lon) => self.device.set_location(lat, lon).map(|_| None),
+            Action::AddMedia(files) => files.iter().try_for_each(|f| self.device.add_media(f)).map(|_| None),
+            Action::CopyText(target) => {
+                let (el, _) = self.resolve(target, el_timeout, false)?;
+                let el = el.context("a point has no text to copy")?;
+                let text = if el.text.is_empty() { el.label() } else { el.text.clone() };
+                self.vars.insert("maestro.copiedText".into(), text);
+                Ok(Some(el.bounds))
+            }
+            Action::Script(x) => {
+                let mut set = std::mem::take(&mut self.vars);
+                let done = crate::expr::run(&x.code, &|n| crate::maestro::lookup(n, &x.vars, None), &mut set);
+                self.vars = set;
+                done.map(|_| None)
+            }
+            Action::Check(x) => {
+                let v = self.value_of(x)?;
+                if !v.truthy() {
+                    bail!("`{}` is not true (it is {})", x.code, if v.text().is_empty() { "empty".into() } else { v.text() });
+                }
+                Ok(None)
+            }
+            Action::Invalid(_, why) => bail!("{why}"),
+            Action::Block(_) | Action::Late(_) => bail!("this step is run by its flow"),
             Action::Network(c) => self.set_network(c.clone()).map(|_| None),
             Action::Device(changes) => {
                 for (s, v) in changes {
@@ -1291,8 +1504,12 @@ impl Session {
 
         // Observe the resulting screen.
         // After stopping the app the screen is the home screen: nothing of the app to wait for or check.
+        let closes = matches!(action, Action::Stop | Action::ClearState | Action::ClearKeychain);
+        self.stopped = closes || self.stopped && !action.mutates();
         let els = match action {
-            Action::Stop => vec![],
+            _ if self.stopped => vec![],
+            // (It has waited for the list to stop.)
+            Action::ScrollTo { .. } if res.is_ok() => self.hierarchy().unwrap_or_default(),
             a if a.mutates() => self.settle(before).unwrap_or_default(),
             _ => self.hierarchy().unwrap_or_default(),
         };
@@ -1344,7 +1561,7 @@ impl Session {
         marks.push(("network", Instant::now()));
         // Crashes / ANRs.
         let mut gone = false;
-        if (action.mutates() || failed) && !matches!(action, Action::Stop) {
+        if (action.mutates() || failed) && !self.stopped {
             // Back/Home/links may legitimately leave the app: only real crash reports count then.
             let may_leave = matches!(
                 action,
@@ -1365,7 +1582,7 @@ impl Session {
             }
         }
         // (A cold start may well take that long on a slow device: `launch` has a check of its own.)
-        if gone || matches!(action, Action::Launch { .. } | Action::Stop | Action::Install(_)) {
+        if gone || self.stopped || matches!(action, Action::Launch { .. } | Action::Install(_)) {
             self.hung = None;
         }
         new_findings.extend(self.check_frozen(index));
@@ -1385,7 +1602,13 @@ impl Session {
         }
         // Functional failure, attributed to the backend when an API failure explains it.
         // A crash has its own finding.
-        if let (Err(e), false) = (&res, gone && new_findings.iter().any(|id| self.is_crash(id))) {
+        let excused = self.lenient && failed && !gone;
+        if excused {
+            if let Some(s) = self.steps.last_mut() {
+                s.status = StepStatus::Skipped;
+            }
+        }
+        if let (Err(e), false) = (&res, excused || gone && new_findings.iter().any(|id| self.is_crash(id))) {
             new_findings.extend(self.functional_failure(index, &desc, &format!("{e:#}")));
         }
         marks.push(("checks", Instant::now()));
@@ -1400,7 +1623,8 @@ impl Session {
             s.findings = new_findings.clone();
         }
         if failed {
-            self.log(&format!("       ✗ {}", res.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default()));
+            let mark = if excused { "·" } else { "✗" };
+            self.log(&format!("       {mark} {}", res.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default()));
         }
         for id in &new_findings {
             if let Some(f) = self.findings.items.iter().find(|f| &f.id == id) {
@@ -1878,6 +2102,65 @@ impl Session {
 
     /// Numbered listing of the current screen; stores it for element selectors.
     /// Is `sel` on screen within `ms`? Records no step and no finding.
+    fn value_of(&self, x: &crate::flow::Script) -> Result<crate::expr::Val> {
+        crate::expr::eval(&x.code, &|n| crate::maestro::lookup(n, &x.vars, Some(&self.vars)))
+    }
+
+    /// Test another app from here on (a flow names its own), unless the command line named one.
+    pub fn use_app(&mut self, app: &str) {
+        if self.app_fixed || self.app == app {
+            return;
+        }
+        self.log(&format!("  (this flow tests {app})"));
+        self.app = app.to_string();
+        self.permissions.clear();
+        let _ = self.device.begin_crash_watch(app);
+    }
+
+    /// Start a flow with no values of an earlier one, waiting as long for elements as it expects.
+    pub fn begin_flow_vars(&mut self, patience: Option<u64>) {
+        self.patience = patience;
+        self.vars.clear();
+        self.vars.insert("maestro.platform".into(), self.device.platform().to_string());
+        self.vars.insert("MAESTRO_DEVICE_UDID".into(), self.meta.device_id.clone());
+    }
+
+    /// Are these permissions set already?
+    pub fn has_permissions(&self, list: &[(String, String)]) -> bool {
+        list.iter().all(|(k, v)| self.permissions.get(k) == Some(v)) && self.permissions.len() == list.len()
+    }
+
+    pub fn holds(&mut self, c: &crate::flow::Cond) -> Result<bool> {
+        use crate::flow::Cond;
+        Ok(match c {
+            Cond::Visible(s) => self.shows(s, true),
+            Cond::NotVisible(s) => self.shows(s, false),
+            Cond::Platform(p) => self.device.platform().to_string().eq_ignore_ascii_case(p),
+            Cond::True(x) => self.value_of(x)?.truthy(),
+        })
+    }
+
+    /// Does the screen show (or, with `want` false, not show) the element? For steps that depend on it: waits for a
+    /// screen that is still changing or loading, not for one that has been still for a while.
+    pub fn shows(&mut self, sel: &Selector, want: bool) -> bool {
+        const MOST: Duration = Duration::from_millis(7000);
+        const STILL: Duration = Duration::from_millis(1500);
+        let t0 = Instant::now();
+        let Ok(screen) = self.screen_size() else { return !want };
+        loop {
+            let Ok(els) = self.hierarchy() else { return !want };
+            if ui::find(&els, sel, screen).is_some() == want {
+                return true;
+            }
+            let still = self.seen.is_some_and(|(_, since)| since.elapsed() >= STILL);
+            if t0.elapsed() >= MOST || still && !els.iter().any(Element::is_spinner) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
+            self.invalidate();
+        }
+    }
+
     pub fn visible_within(&mut self, sel: &Selector, ms: u64) -> bool {
         let was = std::mem::replace(&mut self.healable, false);
         let found = self.resolve(sel, ms, false).is_ok_and(|(e, _)| e.is_some());
@@ -2332,6 +2615,12 @@ fn in_a_row(e: &Element, els: &[Element]) -> bool {
     let same_row = |o: &&Element| o.clickable && (o.bounds.center().1 - e.bounds.center().1).abs() * 4 < e.bounds.h().max(1);
     els.iter().filter(same_row).count() >= 3
 }
+
+/// A flicked iOS list glides on as far as its speed takes it in this time (`UIScrollView.DecelerationRate.normal`).
+const GLIDE_MS: i32 = 500;
+
+/// How long macOS may take to load its text recognition model.
+const OCR_LOAD: Duration = Duration::from_secs(90);
 
 /// How long an app may keep a read of its screen waiting before it counts as frozen (Android's limit for a tap).
 const FROZEN: Duration = Duration::from_secs(5);

@@ -172,7 +172,25 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
             crate::device::Key::Enter => s("enter"),
             crate::device::Key::Delete => map(vec![("press", s("delete"))]),
         },
-        Action::Wait(_) | Action::Note(_) => return None,
+        Action::HideKeyboard => s("hide_keyboard"),
+        Action::ClearState => s("clear_state"),
+        // (The others come from flow files, whose steps are not recorded.)
+        Action::Wait(_)
+        | Action::Note(_)
+        | Action::MultiTap { .. }
+        | Action::SwipeFrom { .. }
+        | Action::EraseText(_)
+        | Action::WaitStill(_)
+        | Action::ClearKeychain
+        | Action::Permissions(_)
+        | Action::Location(..)
+        | Action::AddMedia(_)
+        | Action::CopyText(_)
+        | Action::Script(_)
+        | Action::Check(_)
+        | Action::Block(_)
+        | Action::Late(_)
+        | Action::Invalid(..) => return None,
         Action::WaitFor { target, timeout } => with_target("wait_for", target, timeout),
         Action::AssertVisible { target, timeout } => with_target("assert_visible", target, timeout),
         Action::AssertNotVisible { target, timeout } => with_target("assert_not_visible", target, timeout),

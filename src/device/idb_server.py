@@ -7,9 +7,14 @@
 # Protocol (one JSON object per line):
 #   request:  {"args": ["ui", "tap", "10", "20", "--udid", "..."]}
 #   response: {"code": 0, "out": "...", "err": "..."}
+# One command is graphene's own, as idb has none like it:
+#   {"args": ["--companion-path", "...", "graphene-drag", "x1", "y1", "x2", "y2", "--udid", "..."]}
+import argparse
+import asyncio
 import contextlib
 import io
 import json
+import logging
 import os
 import sys
 
@@ -18,6 +23,44 @@ proto = os.fdopen(os.dup(1), "w", buffering=1)
 os.dup2(2, 1)
 
 from idb.cli.main import main  # noqa: E402
+
+
+
+def drag(args):
+    """Move a finger from one point to another, and let it rest there before lifting it: a list then stops where
+    the finger does, instead of gliding on for 2-3 s as after `idb ui swipe`."""
+    from idb.cli import _get_client
+    from idb.common.types import HIDDelay, HIDDirection, HIDPress, HIDTouch, Point
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--companion-path")
+    p.add_argument("command")
+    p.add_argument("xy", nargs=4, type=float)
+    p.add_argument("--udid")
+    a = p.parse_args(args)
+    a.companion = None
+    (x1, y1, x2, y2), steps, rest = a.xy, 20, 5
+    dy = 1 if y2 <= y1 else -1
+
+    def touch(x, y, direction=HIDDirection.DOWN):
+        return HIDPress(action=HIDTouch(point=Point(x=x, y=y)), direction=direction)
+
+    events = []
+    for i in range(steps + 1):
+        t = i / steps
+        t = t * t * (3 - 2 * t)
+        events += [touch(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t), HIDDelay(duration=0.009)]
+    for i in range(rest):  # (a touch that does not move at all is not sent: the list would not notice the rest)
+        events += [touch(x2, y2 + dy * (i % 2)), HIDDelay(duration=0.016)]
+    events.append(touch(x2, y2, HIDDirection.UP))
+
+    async def send():
+        async with _get_client(a, logging.getLogger("graphene")) as client:
+            await client.send_events(events)
+
+    asyncio.run(send())
+    return 0
+
 
 proto.write(json.dumps({"ready": True}) + "\n")
 for line in sys.stdin:
@@ -28,7 +71,7 @@ for line in sys.stdin:
     try:
         args = json.loads(line)["args"]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main(args)
+            code = drag(args) if "graphene-drag" in args else main(args)
     except SystemExit as e:
         code = e.code
     except BaseException as e:  # keep serving: report the failure for this command only

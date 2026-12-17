@@ -93,6 +93,14 @@ pub struct AppConfig {
     pub ios: Option<IosApp>,
 }
 
+impl AppConfig {
+    /// One id for both platforms, for a project without a configuration.
+    pub fn set_both(&mut self, id: Option<String>) {
+        self.android = id.clone().map(|package| AndroidApp { package, ..Default::default() });
+        self.ios = id.map(|bundle_id| IosApp { bundle_id, ..Default::default() });
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct AndroidApp {
     pub package: String,

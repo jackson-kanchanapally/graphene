@@ -58,6 +58,11 @@ impl Checker {
     }
 
     pub fn analyze(&self, els: &[Element], screen: (i32, i32), density: f32, platform: Platform, app_id: &str) -> Vec<UiIssue> {
+        // The system keyboard and, right above its keys, its bar of suggestions (which have no names).
+        let keys = els.iter().filter(|e| e.class == "Key" && e.bounds.h() > 0).map(|e| e.bounds.y1).min();
+        let suggestion = |e: &Element| {
+            keys.is_some_and(|top| e.bounds.y1 >= top - 60) && e.text.trim().is_empty() && e.desc.trim().is_empty() && e.id.is_empty()
+        };
         if !self.cfg.enabled {
             return vec![];
         }
@@ -65,7 +70,7 @@ impl Checker {
         // The system keyboard and a sheet's grabber are not the app's UI: they are not checked.
         let vis: Vec<&Element> = els
             .iter()
-            .filter(|e| e.class != "Key" && !sheet_grabber(e))
+            .filter(|e| e.class != "Key" && !suggestion(e) && !sheet_grabber(e))
             .filter(|e| e.bounds.w() > 0 && e.bounds.h() > 0 && e.bounds.y1 < screen.1 && e.bounds.y2 > 0)
             .collect();
 
@@ -144,7 +149,24 @@ impl Checker {
                 .collect();
             let right = |e: &Element| e.bounds.x2 > screen.0;
             let rows_overlap = |a: &Element, b: &Element| a.bounds.y1 < b.bounds.y2 && b.bounds.y1 < a.bounds.y2;
+            // The next chip or tab of a row that scrolls sideways: it carries on an evenly spaced row of controls of
+            // the same height, two or more of them in full view.
+            let strip = |e: &Element| {
+                let mut row: Vec<&Element> = vis
+                    .iter()
+                    .copied()
+                    .filter(|o| o.clickable && (o.bounds.y1 - e.bounds.y1).abs() <= 3 && (o.bounds.h() - e.bounds.h()).abs() <= 3)
+                    .collect();
+                row.sort_by_key(|o| o.bounds.x1);
+                row.dedup_by_key(|o| o.bounds);
+                let gaps: Vec<i32> = row.windows(2).map(|w| w[1].bounds.x1 - w[0].bounds.x2).collect();
+                let even = gaps.iter().max().zip(gaps.iter().min()).is_some_and(|(most, least)| *least >= 0 && most - least <= 4);
+                e.clickable && row.len() >= 3 && even
+            };
             for (i, &e) in cut.iter().enumerate() {
+                if strip(e) {
+                    continue;
+                }
                 // Several cut off on one side: a screen still sliding in or out, or a page of a pager. Two or more
                 // side by side in one row: a carousel that scrolls sideways (exposed without a scroll view).
                 let same_side: Vec<(usize, &Element)> = cut.iter().copied().enumerate().filter(|(_, o)| right(o) == right(e)).collect();
@@ -479,11 +501,27 @@ mod tests {
     }
 
     #[test]
+    fn the_next_chip_of_a_sideways_row_is_not_cut_off() {
+        let c = Checker::new(&ChecksConfig::default());
+        let chip = |t: &str, x1: i32, x2: i32| el(t, Rect { x1, y1: 200, x2, y2: 244 }, true);
+        let cut = |els: &[Element]| {
+            c.analyze(els, (390, 844), 1.0, Platform::Ios, "com.x").iter().filter(|i| i.title.starts_with("Content cut off")).count()
+        };
+        let row = [chip("Date", 16, 96), chip("Status", 108, 208), chip("Type", 220, 310), chip("Account", 322, 440)];
+        assert_eq!(cut(&row), 0);
+        assert_eq!(cut(&row[2..]), 1, "one neighbour makes no row");
+        assert_eq!(cut(&[chip("Cancel", 16, 60), chip("Help", 200, 250), chip("Pay now", 330, 440)]), 1, "not evenly spaced");
+        let label = Element { clickable: false, ..chip("Total due", 322, 440) };
+        assert_eq!(cut(&[row[0].clone(), row[1].clone(), row[2].clone(), label]), 1, "a text is no chip");
+    }
+
+    #[test]
     fn system_keyboard_is_not_checked() {
         let c = Checker::new(&ChecksConfig::default());
         let key = Element { class: "Key".into(), ..el("q", Rect { x1: 0, y1: 600, x2: 30, y2: 640 }, true) };
         let title = el("Enter amount", Rect { x1: 20, y1: 100, x2: 370, y2: 160 }, false);
-        let found = c.analyze(&[title, key], (390, 844), 1.0, Platform::Ios, "com.x");
+        let suggestion = el("", Rect { x1: 250, y1: 555, x2: 390, y2: 595 }, true);
+        let found = c.analyze(&[title, key, suggestion], (390, 844), 1.0, Platform::Ios, "com.x");
         assert!(found.is_empty(), "{:?}", found.iter().map(|i| &i.title).collect::<Vec<_>>());
     }
 

@@ -1,6 +1,6 @@
 # Flow steps
 
-A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from the process environment.
+A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Maestro flow files run too: see [Running Maestro flows](maestro.md).
 
 ## Test-case fields
 
@@ -36,6 +36,9 @@ Anywhere a step targets an element:
 | `{ class: Button }` | class name suffix |
 | `{ text: "Buy", index: 1 }` | second match |
 | `{ point: "50%,80%" }` | screen coordinates (absolute or %) |
+| `{ matches: "Order \\d+" }` | a regular expression that the whole text or description matches (`id_matches` for the id) |
+| `{ text: "Delete", right_of: { text: "Order 7" } }` | the nearest one `above`, `below`, `left_of` or `right_of` another element, or inside it (`child_of`) |
+| `{ text: "Pay", enabled: true }` | only in that state: `enabled`, `checked`, `selected`, `focused` |
 
 ## Steps
 
@@ -61,9 +64,32 @@ Anywhere a step targets an element:
 | check_ui | `- check_ui` (runs every UI check now, even on a screen already checked) |
 | screenshot | `- screenshot: "cart with 2 items"` |
 | open_link | `- open_link: "myapp://orders/42"` |
+| double_tap | `- double_tap: "Photo"` |
+| hide_keyboard / erase_text | `- hide_keyboard` · `- erase_text: 10` |
+| wait_still | `- wait_still` (until nothing moves, at most 15 s; taps already wait for their target) |
+| clear_state | `- clear_state` (removes everything the app has stored) |
+| permissions | `- permissions: { all: allow }` · `{ camera: deny }` (before `launch`) |
+| location | `- location: { latitude: 12.97, longitude: 77.59 }` (simulators and emulators) |
 | note | `- note: "Starting guest checkout"` |
 | network | `- network: offline` · `slow` / `3g` (400 ms + 50 KB/s) · `2g` (1.5 s + 10 KB/s) · `{ latency: 800ms, kbps: 100 }` · `{ fail: "/v1/feed", status: 503 }` · `online` |
 | device | `- device: dark` · `light` · `large-text` · `larger-text` · `small-text` · `landscape` · `portrait` · `default` · `{ appearance: dark, text_size: largest, orientation: landscape }` |
+
+### Steps made of other steps
+
+```yaml
+steps:
+  - run: login.yaml                       # another flow's steps, relative to this file
+  - run: { file: login.yaml, env: { WHO: admin } }
+  - if: { visible: "Rate this app", steps: [{ tap: "Not now" }], else: [{ note: "no popup" }] }
+  - tap: "Skip tour"
+    optional: true                        # goes on when it is not there
+  - repeat: { while: { visible: "Load more" }, times: 5, steps: [{ tap: "Load more" }] }
+  - retry: { times: 2, steps: [{ tap: "Refresh" }, { assert_visible: "Updated" }] }
+finally:                                  # runs whether the flow passed or not
+  - tap: "Sign out"
+```
+
+Conditions are `visible`, `not_visible` and `platform` (`ios` or `android`). They are decided once the screen has been still for 1.5 s. Use `setup:` (below) rather than `run:` for signing in: it is done once per run instead of once per flow.
 
 ### PINs, passwords and other secrets
 

@@ -100,6 +100,11 @@ pub struct Element {
     pub scrollable: bool,
     #[serde(default)]
     pub focused: bool,
+    /// On or off, for what can be either (switches, check boxes).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub checked: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub selected: bool,
     #[serde(default)]
     pub password: bool,
     /// Has a scrollable ancestor (used to avoid off-screen false positives).
@@ -262,6 +267,11 @@ pub trait Device: Send {
     fn tap(&mut self, x: i32, y: i32) -> Result<()>;
     fn long_press(&mut self, x: i32, y: i32, ms: u64) -> Result<()>;
     fn swipe(&mut self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<()>;
+    /// Move a finger and let it rest before lifting it, so that a list stops where the finger does instead of
+    /// gliding on. `false` when this device can't.
+    fn drag(&mut self, _from: (i32, i32), _to: (i32, i32)) -> Result<bool> {
+        Ok(false)
+    }
     fn input_text(&mut self, text: &str) -> Result<()>;
     fn clear_text(&mut self, chars: usize) -> Result<()>;
     fn press(&mut self, key: Key) -> Result<()>;
@@ -321,6 +331,23 @@ pub trait Device: Send {
     /// Put back app data saved by [`Device::save_app_data`]; the app is left stopped.
     fn restore_app_data(&mut self, _app: &str, _from: &std::path::Path) -> Result<bool> {
         Ok(false)
+    }
+    /// Remove everything the app has stored; the app is left stopped.
+    fn clear_data(&mut self, _app: &str) -> Result<()> {
+        bail!("this device can't clear the app's data: reinstall the app instead")
+    }
+    fn clear_keychain(&mut self) -> Result<()> {
+        bail!("the keychain can only be cleared on an iOS simulator")
+    }
+    /// `name`: `all`, or a permission such as `camera`, `location`, `notifications`; `to`: `allow`, `deny`, `unset`.
+    fn set_permission(&mut self, _app: &str, _name: &str, _to: &str) -> Result<()> {
+        bail!("permissions can't be set on this device")
+    }
+    fn set_location(&mut self, _lat: &str, _lon: &str) -> Result<()> {
+        bail!("the location can only be set on a simulator or an emulator")
+    }
+    fn add_media(&mut self, _file: &std::path::Path) -> Result<()> {
+        bail!("pictures can't be added on this device")
     }
     fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>>;
     /// Raw log lines for the given tags (used for logcat network capture).

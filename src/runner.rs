@@ -4,9 +4,12 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-use crate::flow::{self, Action, Flow};
+use crate::flow::{self, Action, Block, Flow};
 use crate::scenario;
-use crate::session::{FlowRun, Session, SetupState, StuckStep};
+use crate::session::{FlowRun, Session, SetupState, StepOutcome, StuckStep};
+
+/// How often `repeat: { while: … }` goes round when its condition never changes.
+const MOST_ROUNDS: u32 = 200;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FlowResult {
@@ -19,6 +22,90 @@ pub struct FlowResult {
 
 pub fn run_flow(s: &mut Session, f: &Flow) -> FlowResult {
     run_flow_from(s, f, 0)
+}
+
+/// Run one step of a flow, which may be made of others.
+fn run_step(s: &mut Session, a: &Action, label: Option<&str>) -> StepOutcome {
+    match a {
+        Action::Block(b) => run_block(s, b),
+        Action::Late(l) => match l.resolve(&s.vars) {
+            Ok(steps) => run_steps(s, &steps, label),
+            Err(e) => s.perform(&Action::Invalid(l.describe(), format!("{e:#}"))),
+        },
+        // Set earlier in this run, and nothing has undone them.
+        Action::Permissions(p) if s.has_permissions(p) => fine(s, a.describe()),
+        a => s.perform_labeled(a, label.map(str::to_string)),
+    }
+}
+
+/// The outcome of steps that ended well.
+fn fine(s: &Session, action: String) -> StepOutcome {
+    StepOutcome { index: s.steps.len(), ok: true, action, error: None, screenshot: None, new_findings: vec![] }
+}
+
+/// Run steps one after the other, up to the first that fails.
+fn run_steps(s: &mut Session, steps: &[Action], label: Option<&str>) -> StepOutcome {
+    for a in steps {
+        let out = run_step(s, a, label.filter(|_| steps.len() == 1));
+        if !out.ok {
+            return out;
+        }
+    }
+    fine(s, label.map_or_else(String::new, str::to_string))
+}
+
+fn run_block(s: &mut Session, b: &Block) -> StepOutcome {
+    // (A block's label names its only step, or heads its steps in the log.)
+    let label = b.label.as_deref();
+    let all = |s: &mut Session, conds: &[crate::flow::Cond]| -> Result<bool> {
+        for c in conds {
+            if !s.holds(c)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let broken = |s: &mut Session, e: anyhow::Error| s.perform(&Action::Invalid(b.describe(), format!("{e:#}")));
+    match all(s, &b.when) {
+        Ok(true) => {}
+        Ok(false) => {
+            s.log(&format!("       ({}: no)", b.describe()));
+            return run_steps(s, &b.otherwise, None);
+        }
+        Err(e) => return broken(s, e),
+    }
+    // Something optional that is not there: found out from the screen, instead of by waiting for it in full.
+    if let (true, [one]) = (b.optional, b.steps.as_slice()) {
+        if one.target().is_some_and(|t| t.point.is_none() && !s.shows(t, true)) {
+            s.skip(one);
+            s.log(&format!("       ({}: not there, and optional)", label.map_or_else(|| one.describe(), str::to_string)));
+            return fine(s, b.describe());
+        }
+    }
+    if let (Some(l), true) = (label, b.steps.len() > 1) {
+        s.log(&format!("     {l}"));
+    }
+    let was = s.lenient;
+    let mut out = fine(s, b.describe());
+    for _ in 0..b.times.unwrap_or(if b.whilst.is_empty() { 1 } else { MOST_ROUNDS }) {
+        match all(s, &b.whilst) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => return broken(s, e),
+        }
+        for attempt in 0..=b.retries {
+            s.lenient = was || b.optional || attempt < b.retries;
+            out = run_steps(s, &b.steps, label);
+            s.lenient = was;
+            if out.ok {
+                break;
+            }
+        }
+        if !out.ok {
+            break;
+        }
+    }
+    if !out.ok && b.optional { fine(s, b.describe()) } else { out }
 }
 
 /// Run a flow from step `start` (0-based), e.g. to continue after a step was redone by hand.
@@ -42,6 +129,12 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
         }
     }
     s.set_flow(Some(f.name.clone()), f.feature.clone());
+    if let Some(app) = &f.app {
+        s.use_app(app);
+    }
+    if start == 0 {
+        s.begin_flow_vars(f.imported.then_some(crate::maestro::FIND_MS));
+    }
     if !s.quiet {
         eprintln!(
             "▶ {}{}{}",
@@ -59,14 +152,19 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
             }
             break;
         }
-        s.replaying = Some((f.source.clone(), i));
-        let out = s.perform(a);
+        let compound = f.imported || matches!(a, Action::Block(_) | Action::Late(_));
+        // (Only a step graphene can find back in its own file is updated there when it is healed.)
+        s.replaying = Some((f.source.clone().filter(|_| !compound), i));
+        let record = s.record;
+        s.record &= !compound || f.source.is_none() && !f.imported;
+        let out = run_step(s, a, None);
+        s.record = record;
         ran += 1;
         if !out.ok && failed.is_none() {
             failed = Some(out.action.clone());
             // An element that is gone and could not be healed: noted with the screen it was looked for on, so the
             // flow can be repaired after the run (or the driving AI redoes the step by hand).
-            let lost = out.error.as_deref().is_some_and(|e| e.contains("not found within"));
+            let lost = !compound && out.error.as_deref().is_some_and(|e| e.contains("not found within"));
             if let (true, Some(path), Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. }) = (lost, &f.source, a)
             {
                 s.pending_heal = Some((path.clone(), i, a.describe(), out.index));
@@ -84,6 +182,18 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
             }
         }
     }
+    s.replaying = Some((None, f.steps.len()));
+    let record = std::mem::replace(&mut s.record, false);
+    for a in &f.finally {
+        let out = run_step(s, a, None);
+        ran += 1;
+        if !out.ok {
+            failed.get_or_insert(out.action);
+            break;
+        }
+    }
+    s.record = record;
+    s.patience = None;
     s.replaying = None;
     if failed.is_none() && ran > 0 {
         s.flow_evidence();

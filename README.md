@@ -73,7 +73,7 @@ From your coding agent:
 /graphene pdf "test report for Checkout"
 ```
 
-## Three ways to test
+## Four ways to test
 
 **Say it.** Plain English, as a command or a `.md` file:
 
@@ -92,6 +92,8 @@ steps:
   - assert_visible: "Added"
   - expect_api: { url_contains: /cart, status: 200 }
 ```
+
+**Bring it.** Already have [Maestro](https://maestro.dev) flows? `graphene run .maestro/` runs them unchanged, with graphene's checks and evidence on top ([what is supported](docs/maestro.md)).
 
 **Skip it.** `graphene explore` taps through the app on its own, staying away from log out, delete and pay. It also leaves you a screen map (`.graphene/map.md`) to write flows from.
 
@@ -158,7 +160,7 @@ Then send the results where your team works: GitHub or Jira issues, a Slack summ
 
 ## Docs
 
-[Flow steps](docs/flows.md) · [Configuration](docs/configuration.md) · [AI harnesses, CI & team tools](docs/integrations.md) · [Network capture & triage](docs/network.md) · [Architecture](docs/architecture.md)
+[Flow steps](docs/flows.md) · [Maestro flows](docs/maestro.md) · [Configuration](docs/configuration.md) · [AI harnesses, CI & team tools](docs/integrations.md) · [Network capture & triage](docs/network.md) · [Architecture](docs/architecture.md)
 
 ## Contributing
 

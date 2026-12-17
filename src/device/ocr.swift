@@ -1,24 +1,31 @@
-// graphene text recognition: prints every text line Vision finds in a PNG as
+// graphene text recognition: prints every text line Vision finds in the PNG on standard input as
 // "text<TAB>x1<TAB>y1<TAB>x2<TAB>y2" in pixels (origin top-left).
 // Used for UI the accessibility tree does not expose (secure PIN pads, games, canvases).
-// `--cpu` after the path keeps Vision off the Neural Engine, which fails when several processes use it at once.
+// `--fast` uses the recogniser that needs no model loaded first: good at words, blind to digits on their own.
+// `--cpu` keeps Vision off the Neural Engine, which fails when several processes use it at once.
 import AppKit
 import Foundation
 import Vision
 
-guard CommandLine.arguments.count > 1,
-  let img = NSImage(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])),
+guard let img = NSImage(data: FileHandle.standardInput.readDataToEndOfFile()),
   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
 else {
-  FileHandle.standardError.write("usage: graphene-ocr <image.png>\n".data(using: .utf8)!)
+  FileHandle.standardError.write("usage: graphene-ocr [--fast] [--cpu] < image.png\n".data(using: .utf8)!)
   exit(2)
 }
 let (w, h) = (Double(cg.width), Double(cg.height))
 let request = VNRecognizeTextRequest()
-request.recognitionLevel = .accurate
+let options = CommandLine.arguments.dropFirst()
+request.recognitionLevel = options.contains("--fast") ? .fast : .accurate
 request.usesLanguageCorrection = false
-if CommandLine.arguments.dropFirst(2).contains("--cpu") { request.usesCPUOnly = true }
-try VNImageRequestHandler(cgImage: cg).perform([request])
+if options.contains("--cpu") { request.usesCPUOnly = true }
+do {
+  try VNImageRequestHandler(cgImage: cg).perform([request])
+} catch {
+  // (An error that leaves main crashes the process, and macOS then spends seconds on a crash report.)
+  FileHandle.standardError.write("\(error)\n".data(using: .utf8)!)
+  exit(1)
+}
 for o in request.results ?? [] {
   guard let c = o.topCandidates(1).first else { continue }
   let b = o.boundingBox

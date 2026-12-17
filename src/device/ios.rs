@@ -260,6 +260,10 @@ pub struct Ios {
     /// The Mac's system proxy pointed at graphene (simulators use the Mac's network); restored when dropped.
     system_proxy: Option<crate::network::macproxy::SystemProxy>,
     /// Simulator process id of the app from the last `simctl launch`, for a cheap liveness check.
+    /// The app process whose missing elements were looked into (see `enable_accessibility`).
+    ax_checked: bool,
+    /// The app's process that shows no elements, and since when.
+    bare_since: Option<(u32, std::time::Instant)>,
     app_pid: Option<(String, u32)>,
     /// Started on first use; `Some(None)` once it could not start or died, so the CLI is used from then on.
     idb_server: Option<Option<IdbServer>>,
@@ -271,11 +275,45 @@ pub struct Ios {
     containers: std::collections::HashMap<String, std::path::PathBuf>,
 }
 
+/// Stop a `simctl spawn` so that it also stops what it runs in the simulator: killed outright it leaves that behind,
+/// running for as long as the simulator does.
+fn stop_gently(c: &mut std::process::Child) {
+    let _ = Command::new("kill").args(["-TERM", &c.id().to_string()]).output();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        if !matches!(c.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+const LOG_STREAM: &str = "log stream --style compact --level debug --predicate process == ";
+
+/// Log streams of earlier graphene runs on this simulator that were not stopped (a run that was killed, an older
+/// version), from `ps -Ao pid,ppid,command`. This run holds the device, so none of them belongs to a running test.
+fn leftover_streams(ps: &str, udid: &str) -> Vec<String> {
+    let rows: Vec<(&str, &str, &str)> = ps
+        .lines()
+        .filter_map(|l| {
+            let (pid, rest) = l.trim_start().split_once(' ')?;
+            let (parent, command) = rest.trim_start().split_once(' ')?;
+            Some((pid, parent, command.trim_start()))
+        })
+        .collect();
+    let here = |pid: &str| rows.iter().any(|(p, _, c)| *p == pid && c.starts_with("launchd_sim") && c.contains(udid));
+    let ours = |(_, parent, c): &&(&str, &str, &str)| {
+        c.starts_with(LOG_STREAM) && here(parent) || c.contains(&format!("simctl spawn {udid} {LOG_STREAM}"))
+    };
+    rows.iter().filter(ours).map(|(pid, ..)| pid.to_string()).collect()
+}
+
 impl Drop for Ios {
     fn drop(&mut self) {
         if let Some((mut c, p)) = self.log_stream.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            stop_gently(&mut c);
             let _ = std::fs::remove_file(p);
         }
         for p in self.console_files.drain(..) {
@@ -294,11 +332,32 @@ impl Ios {
             reported: Default::default(),
             system_proxy: None,
             app_pid: None,
+            ax_checked: false,
+            bare_since: None,
             idb_server: None,
             console_files: vec![],
             log_stream: None,
             containers: Default::default(),
         })
+    }
+
+    /// An XCTest run on this simulator (Xcode UI tests, or a tool built on them) leaves accessibility switched off
+    /// when it ends, and apps then expose no elements at all. Switch it on again; `false` when it was on.
+    fn enable_accessibility(&self) -> bool {
+        const DOMAIN: &str = "com.apple.Accessibility";
+        const KEYS: [&str; 2] = ["AccessibilityEnabled", "ApplicationAccessibilityEnabled"];
+        let spawn = |args: &[&str]| self.simctl(&[&["spawn", self.info.id.as_str()], args].concat()).unwrap_or_default();
+        if KEYS.iter().all(|k| spawn(&["defaults", "read", DOMAIN, k]).trim() == "1") {
+            return false;
+        }
+        for k in KEYS {
+            spawn(&["defaults", "write", DOMAIN, k, "-bool", "true"]);
+        }
+        for n in ["com.apple.accessibility.cache.ax", "com.apple.accessibility.cache.app.ax"] {
+            spawn(&["notifyutil", "-p", n]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        true
     }
 
     /// Start streaming the app's unified log (simulator), once.
@@ -315,7 +374,18 @@ impl Ios {
                 .args(["simctl", "spawn", &udid, "defaults", "write", "com.apple.keyboard.preferences"])
                 .args(["DidShowContinuousPathIntroduction", "-bool", "true"])
                 .output();
+            // (The same for typing in several languages.)
+            let _ = Command::new("xcrun")
+                .args(["simctl", "spawn", &udid, "defaults", "write", "com.apple.keyboard.preferences"])
+                .args(["MultilingualKeyboardTip", "-int", "1"])
+                .output();
         });
+        if let Ok(ps) = util::run_str("ps", &["-Ao", "pid,ppid,command"]) {
+            let old = leftover_streams(&ps, &id);
+            if !old.is_empty() {
+                let _ = Command::new("kill").arg("-TERM").args(&old).output();
+            }
+        }
         let Ok(container) = self.simctl(&["get_app_container", &id, app]) else { return };
         let plist = format!("{}/Info.plist", container.trim());
         let Ok(exe) = util::run_str("plutil", &["-extract", "CFBundleExecutable", "raw", "-o", "-", &plist]) else { return };
@@ -472,6 +542,8 @@ pub fn parse_describe_all(json: &str) -> Result<Vec<Element>> {
             editable,
             password: ty == "SecureTextField",
             enabled: n["enabled"].as_bool().unwrap_or(true),
+            checked: matches!(ty.as_str(), "CheckBox" | "Switch" | "Toggle" | "RadioButton").then(|| n["AXValue"].as_str() == Some("1")),
+            selected: n["traits"].as_array().is_some_and(|t| t.iter().any(|x| x == "Selected")),
             scrollable: matches!(ty.as_str(), "ScrollView" | "Table" | "CollectionView"),
             class: if key {
                 "Key".into()
@@ -548,8 +620,25 @@ impl Device for Ios {
     }
 
     fn hierarchy(&mut self) -> Result<Vec<Element>> {
-        // The default (flat) format is what the parser expects; one idb call per read.
-        parse_describe_all(&self.idb(&["ui", "describe-all", "--json"])?)
+        let out = self.idb(&["ui", "describe-all", "--json"])?;
+        let els = parse_describe_all(&out)?;
+        // An app that goes on showing itself and nothing else (a starting one does for a moment): once per run, make
+        // sure its elements are switched on.
+        let pid = self.app_pid.as_ref().map(|(_, pid)| *pid);
+        if els.len() <= 1 && self.sim() && pid.is_some() && !self.ax_checked {
+            let since = match self.bare_since {
+                Some((p, t)) if Some(p) == pid => t,
+                _ => std::time::Instant::now(),
+            };
+            self.bare_since = pid.map(|p| (p, since));
+            if since.elapsed() >= std::time::Duration::from_millis(1500) {
+                self.ax_checked = true;
+                if self.enable_accessibility() {
+                    return parse_describe_all(&self.idb(&["ui", "describe-all", "--json"])?);
+                }
+            }
+        }
+        Ok(els)
     }
 
     fn screenshot(&mut self) -> Result<Vec<u8>> {
@@ -574,6 +663,15 @@ impl Device for Ios {
     fn long_press(&mut self, x: i32, y: i32, ms: u64) -> Result<()> {
         let secs = format!("{:.2}", ms as f64 / 1000.0);
         self.idb(&["ui", "tap", &x.to_string(), &y.to_string(), "--duration", &secs]).map(|_| ())
+    }
+
+    fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<bool> {
+        // Only the long-lived idb process knows this command (an idb too old for it answers with an error).
+        if !matches!(self.idb_server, Some(Some(_))) {
+            return Ok(false);
+        }
+        let p = [from.0, from.1, to.0, to.1].map(|v| v.to_string());
+        Ok(self.idb(&["graphene-drag", &p[0], &p[1], &p[2], &p[3]]).is_ok())
     }
 
     fn swipe(&mut self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<()> {
@@ -616,9 +714,7 @@ impl Device for Ios {
     fn launch(&mut self, app: &str, clear_state: bool) -> Result<()> {
         if self.sim() {
             if clear_state {
-                // Simulator data containers can be wiped by reinstalling; callers
-                // provide app_path for that. Here we at least terminate first.
-                let _ = self.simctl(&["terminate", &self.info.id.clone(), app]);
+                self.clear_data(app)?;
             }
             // The app's stdout/stderr go to a file per launch (a launch overwrites its file).
             let console = std::env::temp_dir().join(format!(
@@ -634,6 +730,9 @@ impl Device for Ios {
             self.app_pid = out.trim().rsplit(':').next().and_then(|p| p.trim().parse().ok()).map(|pid| (app.to_string(), pid));
             Ok(())
         } else {
+            if clear_state {
+                self.clear_data(app)?;
+            }
             self.idb(&["launch", app]).map(|_| ())
         }
     }
@@ -644,6 +743,62 @@ impl Device for Ios {
             Ok(())
         } else {
             self.idb(&["terminate", app]).map(|_| ())
+        }
+    }
+
+    fn clear_data(&mut self, app: &str) -> Result<()> {
+        let Some(data) = self.data_container(app)? else { bail!("a physical iPhone can't clear an app's data: reinstall the app instead") };
+        self.stop(app)?;
+        super::empty_dir(&data)?;
+        // (Settings are cached by the simulator's preferences daemon: through it, or they come back.)
+        let _ = self.simctl(&["spawn", &self.info.id.clone(), "defaults", "delete", app]);
+        Ok(())
+    }
+
+    fn clear_keychain(&mut self) -> Result<()> {
+        if !self.sim() {
+            bail!("the keychain of a physical iPhone can't be cleared");
+        }
+        self.simctl(&["keychain", &self.info.id.clone(), "reset"]).map(|_| ())
+    }
+
+    fn set_permission(&mut self, app: &str, name: &str, to: &str) -> Result<()> {
+        if !self.sim() {
+            bail!("permissions can't be set on a physical iPhone");
+        }
+        let verb = match to {
+            "allow" | "always" | "inuse" | "limited" => "grant",
+            "deny" => "revoke",
+            "unset" => "reset",
+            o => bail!("unknown permission value `{o}` (allow, deny, unset)"),
+        };
+        let service = match name {
+            "all" => "all",
+            "location" if to == "always" => "location-always",
+            "location" => "location",
+            "medialibrary" => "media-library",
+            // simctl has no say over these: the app asks, and the flow answers.
+            "notifications" | "bluetooth" | "health" | "homekit" | "speech" | "usertracking" | "camera" => return Ok(()),
+            n => n,
+        };
+        self.simctl(&["privacy", &self.info.id.clone(), verb, service, app]).map(|_| ())
+    }
+
+    fn set_location(&mut self, lat: &str, lon: &str) -> Result<()> {
+        let at = format!("{lat},{lon}");
+        if self.sim() {
+            self.simctl(&["location", &self.info.id.clone(), "set", &at]).map(|_| ())
+        } else {
+            self.idb(&["set-location", lat, lon]).map(|_| ())
+        }
+    }
+
+    fn add_media(&mut self, file: &std::path::Path) -> Result<()> {
+        let f = file.to_string_lossy().to_string();
+        if self.sim() {
+            self.simctl(&["addmedia", &self.info.id.clone(), &f]).map(|_| ())
+        } else {
+            self.idb(&["add-media", &f]).map(|_| ())
         }
     }
 
@@ -741,8 +896,7 @@ impl Device for Ios {
         if let Some((c, p)) = &mut self.log_stream {
             // Give the stream a moment to write the last lines.
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = c.kill();
-            let _ = c.wait();
+            stop_gently(c);
             text.push_str(&std::fs::read_to_string(&*p).unwrap_or_default());
             let _ = std::fs::remove_file(&*p);
             self.log_stream = None;
@@ -915,6 +1069,19 @@ fn parse_ips(text: &str) -> Option<CrashReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_log_streams_left_on_this_simulator() {
+        let ps = "  PID  PPID COMMAND
+   10     1 launchd_sim /x/CoreSimulator/Devices/AAAA/data/launchd.plist
+   20     1 launchd_sim /x/CoreSimulator/Devices/BBBB/data/launchd.plist
+   31    10 log stream --style compact --level debug --predicate process == \"Shop\"
+   32    20 log stream --style compact --level debug --predicate process == \"Shop\"
+   33    10 log stream --level info
+   34     1 /x/simctl spawn AAAA log stream --style compact --level debug --predicate process == \"Shop\"
+";
+        assert_eq!(leftover_streams(ps, "AAAA"), ["31", "34"]);
+    }
 
     #[test]
     fn finds_connections_that_bypass_the_proxy() {

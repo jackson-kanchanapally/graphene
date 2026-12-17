@@ -40,6 +40,7 @@ impl Dir {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // a flow has tens of steps, not millions
 pub enum Action {
     Launch {
         clear_state: bool,
@@ -104,6 +105,85 @@ pub enum Action {
     Network(crate::network::Condition),
     /// Change device settings for the rest of the test (dark mode, text size, orientation); restored at the end.
     Device(Vec<(crate::device::Setting, String)>),
+    /// Several taps on one element, `delay` ms apart.
+    MultiTap {
+        target: Selector,
+        times: u32,
+        delay: u64,
+    },
+    /// A swipe that starts on an element.
+    SwipeFrom {
+        from: Selector,
+        dir: Dir,
+        ms: u64,
+    },
+    /// Delete this many characters of the field being typed into.
+    EraseText(usize),
+    HideKeyboard,
+    /// Wait until nothing on the screen moves; not an error when it never stops.
+    WaitStill(u64),
+    /// Remove everything the app has stored, as after a fresh install.
+    ClearState,
+    ClearKeychain,
+    /// (permission or `all`, `allow` / `deny` / `unset`)
+    Permissions(Vec<(String, String)>),
+    /// Latitude, longitude.
+    Location(String, String),
+    /// Put pictures and videos on the device.
+    AddMedia(Vec<PathBuf>),
+    /// Keep an element's text as `maestro.copiedText`.
+    CopyText(Selector),
+    /// `output.x = …`
+    Script(Script),
+    /// Fail unless the expression is true.
+    Check(Script),
+    /// Steps under a condition, repeated, retried or optional.
+    Block(Box<Block>),
+    /// A step that can only be read once the flow has run up to it.
+    Late(Box<crate::maestro::Late>),
+    /// A step that turned out not to make sense once the flow ran up to it: its name and why.
+    Invalid(String, String),
+}
+
+/// A small expression (see `expr.rs`) and the variables it sees.
+#[derive(Debug, Clone)]
+pub struct Script {
+    pub code: String,
+    pub vars: std::sync::Arc<crate::expr::Vars>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Cond {
+    Visible(Selector),
+    NotVisible(Selector),
+    /// `android` or `ios`.
+    Platform(String),
+    True(Script),
+}
+
+impl Cond {
+    pub fn describe(&self) -> String {
+        match self {
+            Cond::Visible(s) => format!("{} is visible", s.describe()),
+            Cond::NotVisible(s) => format!("{} is not visible", s.describe()),
+            Cond::Platform(p) => format!("the platform is {p}"),
+            Cond::True(s) => s.code.clone(),
+        }
+    }
+}
+
+/// Steps that run together: only `when` something holds, several `times` or as long as (`whilst`) something holds,
+/// again when they fail (`retries`), or without failing the flow (`optional`).
+#[derive(Debug, Clone, Default)]
+pub struct Block {
+    pub steps: Vec<Action>,
+    pub otherwise: Vec<Action>,
+    pub when: Vec<Cond>,
+    pub whilst: Vec<Cond>,
+    pub times: Option<u32>,
+    pub retries: u32,
+    pub optional: bool,
+    pub label: Option<String>,
 }
 
 /// What secret text is shown as.
@@ -156,6 +236,25 @@ impl Action {
                 status.map(|s| format!(" → {s}")).unwrap_or_default()
             ),
             Action::CheckUi => "Run UI checks".into(),
+            Action::MultiTap { target, times: 2, .. } => format!("Double-tap {}", target.describe()),
+            Action::MultiTap { target, times, .. } => format!("Tap {} {times} times", target.describe()),
+            Action::SwipeFrom { from, dir, .. } => format!("Swipe {} from {}", format!("{dir:?}").to_lowercase(), from.describe()),
+            Action::EraseText(n) => format!("Erase up to {n} characters"),
+            Action::HideKeyboard => "Hide the keyboard".into(),
+            Action::WaitStill(_) => "Wait until nothing moves".into(),
+            Action::ClearState => "Clear the app's data".into(),
+            Action::ClearKeychain => "Clear the keychain".into(),
+            Action::Permissions(p) => {
+                format!("Permissions: {}", p.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "))
+            }
+            Action::Location(a, b) => format!("Set location to {a}, {b}"),
+            Action::AddMedia(f) => format!("Add {} file(s) to the gallery", f.len()),
+            Action::CopyText(s) => format!("Copy the text of {}", s.describe()),
+            Action::Script(s) => format!("Set {}", s.code),
+            Action::Check(s) => format!("Verify {}", s.code),
+            Action::Block(b) => b.describe(),
+            Action::Late(l) => l.describe(),
+            Action::Invalid(name, _) => name.clone(),
             Action::Note(n) => n.clone(),
             Action::Network(c) => c.describe(),
             Action::Device(changes) => {
@@ -176,7 +275,50 @@ impl Action {
                 | Action::ExpectApi { .. }
                 | Action::CheckUi
                 | Action::Note(_)
+                | Action::WaitStill(_)
+                | Action::CopyText(_)
+                | Action::Script(_)
+                | Action::Check(_)
+                | Action::Permissions(_)
+                | Action::Location(..)
+                | Action::AddMedia(_)
+                | Action::Invalid(..)
         )
+    }
+
+    /// The element the step is about, if it has one.
+    pub fn target(&self) -> Option<&Selector> {
+        match self {
+            Action::Tap(t)
+            | Action::LongPress(t)
+            | Action::CopyText(t)
+            | Action::MultiTap { target: t, .. }
+            | Action::SwipeFrom { from: t, .. }
+            | Action::WaitFor { target: t, .. }
+            | Action::AssertVisible { target: t, .. }
+            | Action::Input { target: Some(t), .. } => Some(t),
+            _ => None,
+        }
+    }
+}
+
+impl Block {
+    pub fn describe(&self) -> String {
+        if let Some(l) = &self.label {
+            return l.clone();
+        }
+        let all = |c: &[Cond]| c.iter().map(Cond::describe).collect::<Vec<_>>().join(" and ");
+        let what = match self.steps.as_slice() {
+            [one] => one.describe(),
+            s => format!("{} steps", s.len()),
+        };
+        match (self.when.is_empty(), self.whilst.is_empty(), self.times) {
+            (false, ..) => format!("If {}: {what}", all(&self.when)),
+            (_, false, _) => format!("While {}: {what}", all(&self.whilst)),
+            (_, _, Some(n)) => format!("{n} times: {what}"),
+            _ if self.retries > 0 => format!("With up to {} retries: {what}", self.retries),
+            _ => what,
+        }
     }
 }
 
@@ -219,6 +361,12 @@ pub struct Flow {
     pub setup: Option<String>,
     /// Test-case fields for the results workbook: `id`, `precondition`, `expected`, `priority`.
     pub case: TestCase,
+    /// Steps that run at the end, whether the flow passed or not.
+    pub finally: Vec<Action>,
+    /// The app the flow says it tests (a Maestro flow's `appId`).
+    pub app: Option<String>,
+    /// Read from a Maestro file, which graphene runs but does not change.
+    pub imported: bool,
 }
 
 /// A text field that may also be written as a list (one item per line).
@@ -250,11 +398,11 @@ pub fn parse_ms(v: &Value) -> Option<u64> {
     }
 }
 
-fn get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+pub fn get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
     v.as_mapping().and_then(|m| m.get(Value::String(k.into())))
 }
 
-fn get_str(v: &Value, k: &str) -> Option<String> {
+pub fn get_str(v: &Value, k: &str) -> Option<String> {
     get(v, k).and_then(|x| match x {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -263,7 +411,7 @@ fn get_str(v: &Value, k: &str) -> Option<String> {
     })
 }
 
-fn get_bool(v: &Value, k: &str) -> Option<bool> {
+pub fn get_bool(v: &Value, k: &str) -> Option<bool> {
     get(v, k).and_then(Value::as_bool)
 }
 
@@ -331,8 +479,26 @@ pub fn parse_step(step: &Value) -> Result<Action> {
             },
             submit: get_bool(&val, "submit").unwrap_or(false),
         },
+        "double_tap" => Action::MultiTap { target: target_of(&val)?, times: 2, delay: 100 },
+        "hide_keyboard" => Action::HideKeyboard,
+        "erase_text" => Action::EraseText(val.as_u64().unwrap_or(50) as usize),
+        "wait_still" | "wait_for_animation" => Action::WaitStill(timeout.or_else(|| parse_ms(&val)).unwrap_or(15_000)),
+        "clear_state" => Action::ClearState,
+        "permissions" => {
+            let Value::Mapping(m) = &val else { bail!("permissions needs e.g. `{{ all: allow }}` or `{{ camera: deny }}`") };
+            Action::Permissions(m.iter().filter_map(|(k, v)| Some((k.as_str()?.to_string(), v.as_str()?.to_lowercase()))).collect())
+        }
+        "location" => {
+            let at = |k: &str| get_str(&val, k).with_context(|| format!("location needs `{k}`"));
+            Action::Location(at("latitude")?, at("longitude")?)
+        }
         "swipe" => match &val {
             Value::String(s) => Action::Swipe(Dir::parse(s)?),
+            v if get(v, "direction").is_some() && get(v, "from").is_some() => Action::SwipeFrom {
+                from: Selector::from_yaml(get(v, "from").unwrap_or(&Value::Null))?,
+                dir: Dir::parse(&get_str(v, "direction").unwrap_or_default())?,
+                ms: get(v, "duration").and_then(parse_ms).unwrap_or(300),
+            },
             _ => {
                 if let Some(d) = get_str(&val, "direction") {
                     Action::Swipe(Dir::parse(&d)?)
@@ -460,15 +626,16 @@ pub fn preset(name: &str) -> Result<Vec<(crate::device::Setting, String)>> {
     })
 }
 
-pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
-    let doc: Value = serde_yaml::from_str(text).context("flow is not valid YAML")?;
-    // A bare list of steps is also accepted.
-    let (meta, steps) = match &doc {
-        Value::Sequence(s) => (Value::Null, s.clone()),
-        _ => (doc.clone(), get(&doc, "steps").and_then(Value::as_sequence).cloned().context("flow needs `steps:`")?),
-    };
-    let mut vars = HashMap::new();
-    if let Some(Value::Mapping(m)) = get(&meta, "env") {
+/// Where steps are read: the variables they see and the folder files are relative to.
+#[derive(Default, Clone)]
+struct Place {
+    vars: HashMap<String, String>,
+    dir: PathBuf,
+    depth: usize,
+}
+
+fn env_of(v: &Value, vars: &mut HashMap<String, String>) {
+    if let Some(Value::Mapping(m)) = get(v, "env") {
         for (k, v) in m {
             if let (Some(k), Some(v)) =
                 (k.as_str(), v.as_str().map(str::to_string).or_else(|| Some(serde_yaml::to_string(v).ok()?.trim().to_string())))
@@ -477,15 +644,100 @@ pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
             }
         }
     }
-    let mut actions = vec![];
-    for (i, s) in steps.iter().enumerate() {
-        let mut action = parse_step(&expand(s, &vars)).with_context(|| format!("step {}", i + 1))?;
+}
+
+fn parse_steps(list: &[Value], at: &Place) -> Result<Vec<Action>> {
+    let mut out = vec![];
+    for (i, s) in list.iter().enumerate() {
+        let mut action = match parse_block(s, at).with_context(|| format!("step {}", i + 1))? {
+            Some(a) => a,
+            None => parse_step(&expand(s, &at.vars)).with_context(|| format!("step {}", i + 1))?,
+        };
         // Typing a variable named like a secret (`${APP_PASSWORD}`, `${OTP}`) is masked automatically.
         if let Action::Input { secret, .. } = &mut action {
             *secret |= serde_yaml::to_string(s).is_ok_and(|raw| crate::util::mentions_secret_var(&raw));
         }
-        actions.push(action);
+        let (optional, label) = (get_bool(s, "optional").unwrap_or(false), get_str(s, "label"));
+        if optional || label.is_some() {
+            action = Action::Block(Box::new(Block { steps: vec![action], optional, label, ..Default::default() }));
+        }
+        out.push(action);
     }
+    Ok(out)
+}
+
+/// `if`, `repeat`, `retry` and `run`: steps made of other steps.
+fn parse_block(step: &Value, at: &Place) -> Result<Option<Action>> {
+    let Some((Some(key), val)) = step.as_mapping().and_then(|m| m.iter().next()).map(|(k, v)| (k.as_str(), v)) else { return Ok(None) };
+    let list = |k: &str| get(val, k).and_then(Value::as_sequence).map(|s| parse_steps(s, at)).transpose();
+    let conds = |v: &Value| -> Result<Vec<Cond>> {
+        let v = expand(v, &at.vars);
+        let mut out = vec![];
+        for (k, make) in [("visible", Cond::Visible as fn(Selector) -> Cond), ("not_visible", Cond::NotVisible)] {
+            if let Some(s) = get(&v, k) {
+                out.push(make(Selector::from_yaml(s)?));
+            }
+        }
+        if let Some(p) = get_str(&v, "platform") {
+            out.push(Cond::Platform(p.to_lowercase()));
+        }
+        if out.is_empty() {
+            bail!("a condition needs `visible`, `not_visible` or `platform`");
+        }
+        Ok(out)
+    };
+    let needed = || list("steps")?.context("`steps` is needed");
+    let times = || get(val, "times").and_then(Value::as_u64).map(|n| n as u32);
+    let block = match key.to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+        "if" | "when" => Block { when: conds(val)?, steps: needed()?, otherwise: list("else")?.unwrap_or_default(), ..Default::default() },
+        "repeat" => {
+            let whilst = get(val, "while").map(conds).transpose()?.unwrap_or_default();
+            if whilst.is_empty() && times().is_none() {
+                bail!("repeat needs `times` or `while`");
+            }
+            Block { whilst, times: times(), steps: needed()?, ..Default::default() }
+        }
+        "retry" => Block { retries: times().unwrap_or(1), steps: needed()?, ..Default::default() },
+        "run" | "run_flow" => {
+            let file = val.as_str().map(str::to_string).or_else(|| get_str(val, "file")).context("run needs a flow file")?;
+            let path = at.dir.join(&file);
+            if at.depth > 20 {
+                bail!("flows run each other without end");
+            }
+            let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+            let mut vars = at.vars.clone();
+            env_of(&expand(val, &at.vars), &mut vars);
+            let f =
+                parse_at(&text, Some(&path), Place { vars, depth: at.depth + 1, ..Default::default() }).with_context(|| file.clone())?;
+            let steps = f.steps.into_iter().chain(f.finally).collect();
+            Block { steps, label: Some(format!("Run {}", f.name)), ..Default::default() }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Action::Block(Box::new(block))))
+}
+
+pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
+    if crate::maestro::is_flow(text) {
+        return crate::maestro::parse(text, source);
+    }
+    parse_at(text, source, Place::default())
+}
+
+fn parse_at(text: &str, source: Option<&Path>, mut at: Place) -> Result<Flow> {
+    let doc: Value = serde_yaml::from_str(text).context("flow is not valid YAML")?;
+    // A bare list of steps is also accepted.
+    let (meta, steps) = match &doc {
+        Value::Sequence(s) => (Value::Null, s.clone()),
+        _ => (doc.clone(), get(&doc, "steps").and_then(Value::as_sequence).cloned().context("flow needs `steps:`")?),
+    };
+    // (What a flow is given by the one that runs it wins over its own defaults.)
+    let given = std::mem::take(&mut at.vars);
+    env_of(&meta, &mut at.vars);
+    at.vars.extend(given);
+    at.dir = source.and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+    let actions = parse_steps(&steps, &at)?;
+    let finally = get(&meta, "finally").and_then(Value::as_sequence).map(|s| parse_steps(s, &at)).transpose().context("finally")?;
     let fallback_name = source.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "inline flow".into());
     Ok(Flow {
         name: get_str(&meta, "name").unwrap_or(fallback_name),
@@ -506,6 +758,8 @@ pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
         continue_on_failure: get_bool(&meta, "continue_on_failure").unwrap_or(false),
         source: source.map(Path::to_path_buf),
         setup: get_str(&meta, "setup").filter(|x| !x.trim().is_empty()),
+        finally: finally.unwrap_or_default(),
+        ..Default::default()
     })
 }
 
@@ -514,7 +768,9 @@ pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
 pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = vec![];
     for p in paths {
-        if p.is_dir() {
+        if let Some(files) = p.is_dir().then(|| crate::maestro::workspace(p)).flatten() {
+            out.extend(files);
+        } else if p.is_dir() {
             let mut entries: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
             entries.sort();
             for e in entries {
@@ -532,6 +788,28 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The flows that carry one of the tags `only` (when there are any) and none of `not`.
+pub fn with_tags(files: Vec<PathBuf>, only: &[String], not: &[String]) -> Vec<PathBuf> {
+    if only.is_empty() && not.is_empty() {
+        return files;
+    }
+    let has = |tags: &[String], list: &[String]| tags.iter().any(|t| list.iter().any(|x| x.trim().eq_ignore_ascii_case(t)));
+    let tags = |p: &PathBuf| -> Vec<String> {
+        // (The header is enough: a flow with a mistake further down is still run, and its mistake reported.)
+        let Ok(text) = std::fs::read_to_string(p) else { return vec![] };
+        let head = serde_yaml::Deserializer::from_str(&text).next().and_then(|d| <Value as serde::Deserialize>::deserialize(d).ok());
+        let list = head.as_ref().and_then(|h| get(h, "tags")).and_then(Value::as_sequence).cloned().unwrap_or_default();
+        list.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()
+    };
+    files
+        .into_iter()
+        .filter(|p| {
+            let t = tags(p);
+            (only.is_empty() || has(&t, only)) && !has(&t, not)
+        })
+        .collect()
 }
 
 /// Check that every file can be read and parsed before any of them runs: a typo in the last path must not cost the
@@ -595,6 +873,56 @@ pub fn matching(dir: &Path, what: &str) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_flows_by_tag() {
+        let dir = std::env::temp_dir().join(format!("graphene-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("a.yaml", "name: a\ntags: [smoke]\nsteps: [launch]\n"),
+            ("b.yaml", "appId: x\ntags:\n  - Smoke\n  - slow\n---\n- launchApp\n"),
+            ("c.yaml", "name: c\nsteps: [launch]\n"),
+        ];
+        let paths: Vec<PathBuf> =
+            files.iter().map(|(n, t)| (dir.join(n), t)).map(|(p, t)| std::fs::write(&p, t).map(|()| p).unwrap()).collect();
+        let pick = |only: &[&str], not: &[&str]| -> String {
+            let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            with_tags(paths.clone(), &v(only), &v(not)).iter().filter_map(|p| p.file_stem()?.to_str()).collect()
+        };
+        assert_eq!(
+            (pick(&[], &[]), pick(&["smoke"], &[]), pick(&["smoke"], &["slow"]), pick(&[], &["smoke"])),
+            ("abc".into(), "ab".into(), "a".into(), "c".into())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn steps_made_of_steps() {
+        let dir = std::env::temp_dir().join(format!("graphene-blocks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("login.yaml"), "name: Sign in\nenv: { WHO: guest }\nsteps:\n  - input: { into: User, text: \"${WHO}\" }\n")
+            .unwrap();
+        let text = r#"
+steps:
+  - if: { visible: "Skip", steps: [{ tap: Skip }], else: [back] }
+  - repeat: { times: 2, steps: [{ swipe: left }] }
+  - run: { file: login.yaml, env: { WHO: admin } }
+  - tap: "Not now"
+    optional: true
+finally:
+  - stop
+"#;
+        let f = parse_flow(text, Some(&dir.join("main.yaml"))).unwrap();
+        let said: Vec<String> = f.steps.iter().map(Action::describe).collect();
+        assert_eq!(said, ["If \"Skip\" is visible: Tap \"Skip\"", "2 times: Swipe left", "Run Sign in", "Tap \"Not now\""]);
+        assert!(matches!(&f.steps[2], Action::Block(b) if b.steps[0].describe().contains("admin")));
+        assert!(matches!(&f.steps[3], Action::Block(b) if b.optional));
+        assert_eq!(f.finally.len(), 1);
+        for bad in ["- repeat: { steps: [back] }", "- if: { steps: [back] }", "- run: nowhere.yaml"] {
+            assert!(parse_flow(bad, Some(&dir.join("x.yaml"))).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn files_are_checked_before_any_of_them_runs() {

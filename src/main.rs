@@ -12,10 +12,12 @@ mod config;
 mod device;
 mod evidence;
 mod explore;
+mod expr;
 mod findings;
 mod flow;
 mod flowreport;
 mod integrate;
+mod maestro;
 mod map;
 mod matrix;
 mod mcp;
@@ -115,7 +117,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Run YAML flows and/or plain-English scenario files (.md/.txt), or folders of them
+    /// Run YAML flows (graphene's or Maestro's) and/or plain-English scenario files (.md/.txt), or folders of them
     Run {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -128,6 +130,15 @@ enum Cmd {
         /// Split the files between devices and run the parts in parallel (with `-d "a,b"`, or every booted device)
         #[arg(long)]
         split: bool,
+        /// A value for `${NAME}` in the flows (repeatable)
+        #[arg(long = "env", short = 'e', value_name = "NAME=VALUE")]
+        env: Vec<String>,
+        /// Only flows with one of these `tags`
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        /// Not the flows with one of these `tags`
+        #[arg(long, value_delimiter = ',')]
+        exclude_tags: Vec<String>,
         #[command(flatten)]
         opts: RunOpts,
     },
@@ -494,11 +505,14 @@ fn flow_notes(data: &RunData) -> Vec<String> {
 fn real_main(cli: Cli) -> Result<i32> {
     let cfg = Config::load(cli.config.as_deref())?;
     // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
-    if let Cmd::Run { split: true, opts, paths, variants, .. } = &cli.cmd {
+    if let Cmd::Run { env, .. } = &cli.cmd {
+        util::give_vars(env)?;
+    }
+    if let Cmd::Run { split: true, opts, paths, variants, tags, exclude_tags, .. } = &cli.cmd {
         if std::env::var_os(queue::ENV).is_none() {
             let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or("all"), opts.platform)?;
             if devices.len() > 1 {
-                let files = flow::collect_files(paths);
+                let files = flow::with_tags(flow::collect_files(paths), tags, exclude_tags);
                 if files.is_empty() {
                     anyhow::bail!("no flow/scenario files found in {:?}", paths);
                 }
@@ -558,10 +572,16 @@ fn real_main(cli: Cli) -> Result<i32> {
             let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or_default(), opts.platform)?;
             matrix::run(&cfg, devices, opts.json, opts.pdf, None)
         }
-        Cmd::Run { paths, ai, variants, opts, .. } => {
-            let files = flow::collect_files(&paths);
+        Cmd::Run { paths, ai, variants, opts, tags, exclude_tags, .. } => {
+            let files = flow::with_tags(flow::collect_files(&paths), &tags, &exclude_tags);
             if files.is_empty() {
                 anyhow::bail!("no flow/scenario files found in {:?}", paths);
+            }
+            // Maestro flows say which app they test: no graphene.yaml is needed to run them.
+            let mut cfg = cfg;
+            if opts.app.is_none() && cfg.app.android.is_none() && cfg.app.ios.is_none() {
+                let app = files.iter().find_map(|f| flow::parse_flow(&std::fs::read_to_string(f).ok()?, Some(f)).ok()?.app);
+                cfg.app.set_both(app);
             }
             // Named after the whole set, so every device's part of a split run has the same name.
             let default_name =
@@ -575,6 +595,12 @@ fn real_main(cli: Cli) -> Result<i32> {
                     settings.map(|s| (v, s))
                 })
                 .collect::<Result<_>>()?;
+            // PIN pads are read with a recogniser that takes a while to load: start on it now.
+            let keypad =
+                |f: &PathBuf| std::fs::read_to_string(f).is_ok_and(|t| ["keypad", "pin:", "tap_keys"].iter().any(|k| t.contains(k)));
+            if files.iter().any(keypad) {
+                device::ocr::warm_up();
+            }
             let mut s = start(&cfg, &opts, &default_name, "flows")?;
             let mut results = vec![];
             // One device of a split run: flows come from the shared queue instead.

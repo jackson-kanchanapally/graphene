@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
-use crate::device::Element;
+use crate::device::{Element, Rect};
 
 /// How a step targets an element. In YAML a bare string is shorthand for
 /// "text, description or id equal to this (then contains, case-insensitive)".
@@ -22,6 +22,27 @@ pub struct Selector {
     pub point: Option<String>,
     /// Element number from the last `screen` listing (MCP / agent mode).
     pub element: Option<usize>,
+    /// A pattern (regular expression, or plain text) the whole text or description matches, whatever the case.
+    pub matches: Option<String>,
+    /// The same for the id.
+    pub id_matches: Option<String>,
+    pub enabled: Option<bool>,
+    pub checked: Option<bool>,
+    pub selected: Option<bool>,
+    pub focused: Option<bool>,
+    /// Where it is relative to another element; the nearest one is taken.
+    pub above: Option<Box<Selector>>,
+    pub below: Option<Box<Selector>>,
+    pub left_of: Option<Box<Selector>>,
+    pub right_of: Option<Box<Selector>>,
+    /// Inside this element.
+    pub child_of: Option<Box<Selector>>,
+    /// With all of these inside it.
+    pub has: Vec<Selector>,
+    /// Width, height and how far off each may be.
+    pub size: Option<(Option<i32>, Option<i32>, i32)>,
+    /// Where in the element to touch it ("90%,50%" or "10,10") instead of its middle.
+    pub offset: Option<String>,
     /// Internal: free-form shorthand.
     #[serde(skip)]
     pub any: Option<String>,
@@ -55,6 +76,12 @@ impl Selector {
         if let Some(v) = &self.desc {
             parts.push(format!("desc=\"{v}\""))
         }
+        if let Some(v) = &self.matches {
+            parts.push(format!("\"{v}\""))
+        }
+        if let Some(v) = &self.id_matches {
+            parts.push(format!("id={v}"))
+        }
         if let Some(v) = &self.class {
             parts.push(format!("class={v}"))
         }
@@ -67,10 +94,45 @@ impl Selector {
         if let Some(v) = &self.element {
             parts.push(format!("element #{v}"))
         }
+        for (yes, no, v) in [
+            ("enabled", "disabled", self.enabled),
+            ("checked", "unchecked", self.checked),
+            ("selected", "unselected", self.selected),
+            ("focused", "unfocused", self.focused),
+        ] {
+            if let Some(v) = v {
+                parts.push((if v { yes } else { no }).into());
+            }
+        }
+        for (word, v) in [
+            ("above", &self.above),
+            ("below", &self.below),
+            ("left of", &self.left_of),
+            ("right of", &self.right_of),
+            ("inside", &self.child_of),
+        ] {
+            if let Some(v) = v {
+                parts.push(format!("{word} ({})", v.describe()));
+            }
+        }
+        for h in &self.has {
+            parts.push(format!("containing ({})", h.describe()));
+        }
+        if let Some((w, h, _)) = self.size {
+            let n = |v: Option<i32>| v.map_or("any".to_string(), |v| v.to_string());
+            parts.push(format!("{}x{}", n(w), n(h)));
+        }
         if let Some(v) = self.index {
             parts.push(format!("[{v}]"))
         }
         parts.join(" ")
+    }
+
+    /// Where to touch the element found.
+    pub fn touch_point(&self, e: &Element) -> (i32, i32) {
+        let b = e.bounds;
+        let inside = Selector { point: self.offset.clone(), ..Default::default() }.resolve_point((b.w(), b.h()));
+        inside.map_or_else(|| e.touch_point(), |(x, y)| (b.x1 + x, b.y1 + y))
     }
 
     /// Resolve a point selector against the screen size.
@@ -119,6 +181,75 @@ fn visible(e: &Element, screen: (i32, i32)) -> bool {
     e.bounds.w() > 0 && e.bounds.h() > 0 && e.bounds.x2 > 0 && e.bounds.y2 > 0 && e.bounds.x1 < screen.0 && e.bounds.y1 < screen.1
 }
 
+/// Does a whole text match a pattern: as plain text, or as a regular expression?
+struct Pattern<'a>(&'a str, Option<regex_lite::Regex>);
+
+impl<'a> Pattern<'a> {
+    fn new(p: &'a str) -> Self {
+        let special = p.contains(|c: char| "\\.+*?()|[]{}^$".contains(c));
+        Pattern(p, special.then(|| regex_lite::Regex::new(&format!("(?is)^(?:{p})$")).ok()).flatten())
+    }
+
+    fn hit(&self, s: &str) -> bool {
+        !s.is_empty()
+            && (eq_ci(s, self.0) || self.1.as_ref().is_some_and(|r| r.is_match(s) || s.contains('\n') && r.is_match(&s.replace('\n', " "))))
+    }
+}
+
+/// The conditions of a selector beyond its text and id.
+fn fits(e: &Element, sel: &Selector, els: &[Element], screen: (i32, i32)) -> bool {
+    let flag = |want: Option<bool>, is: bool| want.is_none_or(|w| w == is);
+    // iOS does not say which field has the focus: the one that is typed into, when the keyboard is up and only one can be.
+    let focused = e.focused
+        || e.editable
+            && els.iter().any(|x| x.class == "Key")
+            && !els.iter().any(|x| x.focused)
+            && els.iter().filter(|x| x.editable && visible(x, screen)).count() == 1;
+    let near = |v: i32, want: Option<i32>, off: i32| want.is_none_or(|w| (v - w).abs() <= off);
+    flag(sel.enabled, e.enabled)
+        && flag(sel.checked, e.checked.unwrap_or(false))
+        && flag(sel.selected, e.selected)
+        && flag(sel.focused, focused)
+        && sel.size.is_none_or(|(w, h, off)| near(e.bounds.w(), w, off) && near(e.bounds.h(), h, off))
+        && sel
+            .child_of
+            .as_ref()
+            .is_none_or(|p| find_all(els, p, screen).iter().any(|p| p.bounds != e.bounds && p.bounds.contains(&e.bounds)))
+        && sel.has.iter().all(|c| find_all(els, c, screen).iter().any(|c| c.bounds != e.bounds && e.bounds.contains(&c.bounds)))
+}
+
+/// Keep what is above, below or beside the elements the selector names, the nearest first.
+fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &[Element], screen: (i32, i32)) -> Vec<&'a Element> {
+    let mut out: Vec<(i64, &Element)> = out.into_iter().map(|e| (0, e)).collect();
+    type Beside = fn(&Rect, &Rect) -> bool;
+    let sides: [(&Option<Box<Selector>>, Beside); 4] = [
+        (&sel.above, |e, o| e.y2 <= o.y1 || e.y1 < o.y1 && e.y2 < o.y2),
+        (&sel.below, |e, o| e.y1 >= o.y2 || e.y1 > o.y1 && e.y2 > o.y2),
+        (&sel.left_of, |e, o| e.x2 <= o.x1 || e.x1 < o.x1 && e.x2 < o.x2),
+        (&sel.right_of, |e, o| e.x1 >= o.x2 || e.x1 > o.x1 && e.x2 > o.x2),
+    ];
+    let mut placed = false;
+    for (other, beside) in sides.iter().filter_map(|(o, f)| o.as_ref().map(|o| (o, f))) {
+        placed = true;
+        let anchors = find_all(els, other, screen);
+        out = out
+            .into_iter()
+            .filter_map(|(far, e)| {
+                let (x, y) = e.bounds.center();
+                let d = |a: &&Element| {
+                    let (ax, ay) = a.bounds.center();
+                    i64::from(x - ax).pow(2) + i64::from(y - ay).pow(2)
+                };
+                anchors.iter().filter(|a| beside(&e.bounds, &a.bounds)).map(d).min().map(|d| (far + d, e))
+            })
+            .collect();
+    }
+    if placed {
+        out.sort_by_key(|(d, _)| *d);
+    }
+    out.into_iter().map(|(_, e)| e).collect()
+}
+
 /// Find matching elements, best first.
 pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Vec<&'a Element> {
     let vis: Vec<&Element> = els.iter().filter(|e| visible(e, screen)).collect();
@@ -138,8 +269,11 @@ pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> V
             }
         }
     } else {
+        let (text, id) = (sel.matches.as_deref().map(Pattern::new), sel.id_matches.as_deref().map(Pattern::new));
         vis.iter()
             .copied()
+            .filter(|e| text.as_ref().is_none_or(|p| p.hit(&e.text) || p.hit(&e.desc)))
+            .filter(|e| id.as_ref().is_none_or(|p| p.hit(&e.id) || p.hit(e.short_id())))
             .filter(|e| sel.text.as_ref().is_none_or(|t| eq_ci(&e.text, t)))
             .filter(|e| sel.id.as_ref().is_none_or(|t| id_matches(&e.id, t)))
             .filter(|e| sel.desc.as_ref().is_none_or(|t| eq_ci(&e.desc, t)))
@@ -147,8 +281,15 @@ pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> V
             .filter(|e| sel.contains.as_ref().is_none_or(|t| contains_ci(&e.text, t) || contains_ci(&e.desc, t) || contains_ci(&e.id, t)))
             .collect()
     };
+    out.retain(|e| fits(e, sel, els, screen));
     // Prefer clickable, then smaller (more specific) elements; keep document order otherwise.
     out.sort_by_key(|e| (!e.clickable && !e.editable, e.bounds.area() / 1000));
+    out = by_place(out, sel, els, screen);
+    // (A Maestro selector counts from the top of the screen down.)
+    if sel.index.is_some() && (sel.matches.is_some() || sel.id_matches.is_some()) {
+        out.sort_by_key(|e| (e.bounds.y1, e.bounds.x1));
+        out.dedup_by_key(|e| e.bounds);
+    }
     if let Some(i) = sel.index {
         return out.get(i).map(|e| vec![*e]).unwrap_or_default();
     }
@@ -172,6 +313,23 @@ pub fn fingerprint(els: &[Element]) -> u64 {
 
 pub fn find<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Option<&'a Element> {
     find_all(els, sel, screen).into_iter().next()
+}
+
+/// An element matching `sel` that is in the tree but above or below the screen (iOS lists the rows of a scrolled
+/// page with their positions), and only when it is clear which: one match, or the first below.
+pub fn find_beyond<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Option<&'a Element> {
+    let beyond = |e: &&Element| {
+        let b = e.bounds;
+        b.w() > 0 && b.h() > 0 && b.x1 < screen.0 && b.x2 > 0 && (b.y1 >= screen.1 || b.y2 <= 0)
+    };
+    // (`find` looks at what is on screen: shown to it one by one, as if each were.)
+    let on_screen = |e: &Element| {
+        let h = e.bounds.h().min(screen.1 - 2);
+        Element { bounds: Rect { y1: 1, y2: 1 + h, ..e.bounds }, ..e.clone() }
+    };
+    let found: Vec<&Element> = els.iter().filter(beyond).filter(|e| find(&[on_screen(e)], sel, screen).is_some()).collect();
+    // An exact match over one that merely contains the text.
+    found.iter().copied().find(|e| exact(e, sel)).or_else(|| found.first().copied())
 }
 
 /// Elements worth showing to a human / LLM: labelled or interactive, visible.
@@ -300,6 +458,40 @@ mod tests {
         assert_eq!(find(&els, &Selector::any("Google"), s).unwrap().text, "Login with Google");
         let by_id = Selector { id: Some("login".into()), ..Default::default() };
         assert!(find(&els, &by_id, s).is_some());
+    }
+
+    #[test]
+    fn patterns_states_and_places() {
+        let s = (400, 800);
+        let at = |text: &str, x: i32, y: i32| Element { bounds: Rect { x1: x, y1: y, x2: x + 80, y2: y + 40 }, ..el(text, "", true) };
+        let mut els =
+            vec![at("Order 7", 0, 100), at("Delete", 200, 100), at("Order 8", 0, 200), at("Delete", 200, 200), at("Total (INR)", 0, 300)];
+        els[3].enabled = false;
+        let sel = |m: &str| Selector { matches: Some(m.into()), ..Default::default() };
+        let y = |x: &Selector| find(&els, x, s).map(|e| e.bounds.y1);
+        assert_eq!(y(&sel("order 8")), Some(200));
+        assert_eq!(y(&sel("Order")), None, "the whole text has to match");
+        assert_eq!(y(&sel("Order.*")), Some(100));
+        assert_eq!(y(&sel("Total (INR)")), Some(300), "plain text with special characters");
+        assert_eq!(y(&Selector { right_of: Some(Box::new(sel("Order 8"))), ..sel("Delete") }), Some(200));
+        assert_eq!(y(&Selector { above: Some(Box::new(sel("Order 8"))), ..sel("Delete") }), Some(100));
+        assert_eq!(y(&Selector { index: Some(1), ..sel("Delete") }), Some(200));
+        assert_eq!(y(&Selector { enabled: Some(false), ..Default::default() }), Some(200));
+        let card = Element { bounds: Rect { x1: 0, y1: 190, x2: 400, y2: 250 }, clickable: false, ..el("card", "", false) };
+        els.push(card);
+        assert_eq!(find(&els, &Selector { child_of: Some(Box::new(sel("card"))), ..sel("Order.*") }, s).unwrap().text, "Order 8");
+        assert_eq!(find(&els, &Selector { has: vec![sel("Order 8")], ..Default::default() }, s).unwrap().text, "card");
+        let corner = Selector { offset: Some("100%,50%".into()), ..sel("Order 7") };
+        assert_eq!(corner.touch_point(&els[0]), (80, 120));
+    }
+
+    #[test]
+    fn finds_rows_beyond_the_screen() {
+        let s = (400, 800);
+        let row = |t: &str, y: i32| Element { bounds: Rect { x1: 0, y1: y, x2: 400, y2: y + 40 }, ..el(t, "", true) };
+        let els = vec![row("Terms of use", -300), row("Home", 10), row("Terms", 1500), row("Hidden", 900)];
+        assert_eq!(find_beyond(&els, &Selector::any("Terms"), s).unwrap().bounds.y1, 1500, "an exact match over one that contains it");
+        assert!(find_beyond(&els, &Selector::any("Home"), s).is_none());
     }
 
     #[test]

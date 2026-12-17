@@ -140,15 +140,20 @@ impl HierarchyServer {
     /// One dump: `Ok(xml)`, `Err(Some(msg))` when the device answered with an error, `Err(None)` when the server
     /// itself failed (then it must not be used again).
     fn dump(&mut self) -> std::result::Result<String, Option<String>> {
+        let line = self.ask("dump")?;
+        if line.starts_with("<?xml") { Ok(line) } else { Err(None) }
+    }
+
+    /// Send one command and wait for its answer (see the protocol in HierarchyServer.java).
+    fn ask(&mut self, command: &str) -> std::result::Result<String, Option<String>> {
         use std::io::Write;
         let stdin = self.stdin.as_mut().ok_or(None)?;
-        stdin.write_all(b"dump\n").and_then(|_| stdin.flush()).map_err(|_| None)?;
+        stdin.write_all(format!("{command}\n").as_bytes()).and_then(|_| stdin.flush()).map_err(|_| None)?;
         // A frozen app keeps the read waiting until it answers again: as long as the server runs, that is no failure.
         let line = self.lines.recv_timeout(std::time::Duration::from_secs(60)).map_err(|_| None)?;
         match line.strip_prefix("ERR ") {
             Some(msg) => Err(Some(msg.to_string())),
-            None if line.starts_with("<?xml") => Ok(line),
-            None => Err(None),
+            None => Ok(line),
         }
     }
 
@@ -194,6 +199,25 @@ impl Android {
             server_lost: 0,
             pids: Default::default(),
         })
+    }
+
+    /// A touch or text through the on-device helper. `false` when it isn't there or didn't take it: use `input`.
+    fn helper(&mut self, command: &str) -> Result<bool> {
+        let t0 = std::time::Instant::now();
+        let (adb, serial) = (self.adb.clone(), self.info.id.clone());
+        let server = self.hierarchy_server.get_or_insert_with(|| HierarchyServer::start(&adb, &serial));
+        match server.as_mut().map(|s| s.ask(command)) {
+            Some(Ok(answer)) => Ok(answer == "OK"),
+            Some(Err(None)) => {
+                self.hierarchy_server = None;
+                // (It may well have been taken in: sent again, it could press a button twice.)
+                if t0.elapsed() > std::time::Duration::from_secs(30) {
+                    bail!("the device did not answer after being touched");
+                }
+                Ok(false)
+            }
+            Some(Err(Some(_))) | None => Ok(false),
+        }
     }
 
     fn note_pid(&mut self, app: &str) -> Option<String> {
@@ -365,6 +389,8 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Element>> {
                 enabled: b("enabled"),
                 scrollable,
                 focused: b("focused"),
+                checked: b("checkable").then(|| b("checked")),
+                selected: b("selected"),
                 password: b("password"),
                 in_scroll,
                 depth,
@@ -375,6 +401,26 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Element>> {
     }
     walk(doc.root_element(), 0, false, &mut out);
     Ok(out)
+}
+
+/// The permissions an app asks the user for, from `dumpsys package`.
+fn runtime_permissions(dump: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut on = false;
+    for l in dump.lines() {
+        let t = l.trim();
+        if t.ends_with("runtime permissions:") {
+            on = true;
+        } else if on && t.contains(": granted=") {
+            let p = t.split(':').next().unwrap_or_default().to_string();
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        } else {
+            on = false;
+        }
+    }
+    out
 }
 
 /// Escape for `adb shell input text '<...>'`.
@@ -483,20 +529,37 @@ impl Device for Android {
     }
 
     fn tap(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.helper(&format!("tap {x} {y} 40"))? {
+            return Ok(());
+        }
         self.shell(&format!("input tap {x} {y}")).map(|_| ())
     }
 
     fn long_press(&mut self, x: i32, y: i32, ms: u64) -> Result<()> {
+        if self.helper(&format!("tap {x} {y} {ms}"))? {
+            return Ok(());
+        }
         self.shell(&format!("input swipe {x} {y} {x} {y} {ms}")).map(|_| ())
     }
 
+    fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<bool> {
+        self.helper(&format!("drag {} {} {} {}", from.0, from.1, to.0, to.1))
+    }
+
     fn swipe(&mut self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<()> {
+        if self.helper(&format!("swipe {} {} {} {} {ms}", from.0, from.1, to.0, to.1))? {
+            return Ok(());
+        }
         self.shell(&format!("input swipe {} {} {} {} {ms}", from.0, from.1, to.0, to.1)).map(|_| ())
     }
 
     fn input_text(&mut self, text: &str) -> Result<()> {
         if !text.is_ascii() {
-            bail!("adb `input text` only supports ASCII; install ADBKeyboard for unicode input");
+            // `input text` only knows ASCII: the field is given the text instead.
+            if self.helper(&format!("type {}", text.replace('\\', "\\\\").replace('\n', "\\n")))? {
+                return Ok(());
+            }
+            bail!("could not type text that is not ASCII: no field has the focus, or it does not take text");
         }
         // Long strings are sent in chunks: `input text` drops characters on very long input.
         for chunk in text.as_bytes().chunks(60) {
@@ -524,7 +587,7 @@ impl Device for Android {
 
     fn launch(&mut self, app: &str, clear_state: bool) -> Result<()> {
         if clear_state {
-            self.shell(&format!("pm clear {app}"))?;
+            self.clear_data(app)?;
         }
         let out = self.shell(&format!("monkey -p {app} -c android.intent.category.LAUNCHER 1"))?;
         if out.contains("No activities found") || out.contains("monkey aborted") {
@@ -542,6 +605,61 @@ impl Device for Android {
             self.shell(&format!("am force-stop {package}"))?;
         }
         Ok(())
+    }
+
+    fn clear_data(&mut self, app: &str) -> Result<()> {
+        let out = self.shell(&format!("pm clear {app}"))?;
+        if !out.contains("Success") {
+            bail!("could not clear the data of {app}: {}", out.trim());
+        }
+        Ok(())
+    }
+
+    fn set_permission(&mut self, app: &str, name: &str, to: &str) -> Result<()> {
+        let verb = match to {
+            "allow" => "grant",
+            "deny" | "unset" => "revoke",
+            o => bail!("unknown permission value `{o}` (allow, deny, unset)"),
+        };
+        let words: &[&str] = match name {
+            "all" => &[],
+            "location" => &["LOCATION"],
+            "camera" => &["CAMERA"],
+            "microphone" => &["RECORD_AUDIO"],
+            "contacts" => &["_CONTACTS"],
+            "calendar" => &["_CALENDAR"],
+            "notifications" => &["POST_NOTIFICATIONS"],
+            "bluetooth" => &["BLUETOOTH"],
+            "phone" => &["PHONE", "CALL"],
+            "sms" => &["SMS"],
+            "storage" | "medialibrary" | "photos" => &["STORAGE", "READ_MEDIA"],
+            _ if name.contains('.') => &[name],
+            _ => bail!("unknown permission `{name}`"),
+        };
+        // What the app asks for while it runs; the others were settled when it was installed.
+        let dump = self.shell(&format!("dumpsys package {app}"))?;
+        let cmds: Vec<String> = runtime_permissions(&dump)
+            .into_iter()
+            .filter(|p| words.is_empty() || words.iter().any(|w| p.contains(w)))
+            // (One that cannot be changed says so on its own, and the rest go on.)
+            .map(|p| format!("pm {verb} {app} {p} 2>/dev/null"))
+            .collect();
+        if !cmds.is_empty() {
+            self.shell(&format!("{}; true", cmds.join("; ")))?;
+        }
+        Ok(())
+    }
+
+    fn set_location(&mut self, lat: &str, lon: &str) -> Result<()> {
+        // (The emulator's console takes the longitude first.)
+        self.raw(&["emu", "geo", "fix", lon, lat]).map(|_| ()).context("the location can only be set on an emulator")
+    }
+
+    fn add_media(&mut self, file: &std::path::Path) -> Result<()> {
+        let name = file.file_name().map(|n| n.to_string_lossy().replace(['\'', ' '], "_")).unwrap_or_default();
+        let to = format!("/sdcard/Pictures/{name}");
+        self.raw(&["push", &file.to_string_lossy(), &to])?;
+        self.shell(&format!("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://{to}'")).map(|_| ())
     }
 
     fn save_app_data(&mut self, app: &str, to: &std::path::Path) -> Result<bool> {
@@ -747,6 +865,12 @@ mod tests {
   <node index="0" text="Login" resource-id="com.x:id/login" class="android.widget.Button" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,200][980,320]" />
   <node index="1" text="" resource-id="com.x:id/email" class="android.widget.EditText" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,400][980,520]" />
 </node></hierarchy>"#;
+
+    #[test]
+    fn lists_the_permissions_an_app_asks_for() {
+        let dump = "    install permissions:\n      android.permission.INTERNET: granted=true\n    User 0: installed=true\n      runtime permissions:\n        android.permission.CAMERA: granted=false, flags=[ USER_SENSITIVE]\n        android.permission.POST_NOTIFICATIONS: granted=true\n\n  Queries:\n";
+        assert_eq!(runtime_permissions(dump), ["android.permission.CAMERA", "android.permission.POST_NOTIFICATIONS"]);
+    }
 
     #[test]
     fn finds_the_keyboard() {

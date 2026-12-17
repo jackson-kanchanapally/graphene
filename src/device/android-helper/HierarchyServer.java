@@ -1,20 +1,26 @@
 // graphene hierarchy server: a long-lived UiAutomation connection that dumps the screen's accessibility
-// hierarchy in the same XML format as `uiautomator dump --compressed`, once per line read from stdin.
+// hierarchy in the same XML format as `uiautomator dump --compressed`, and puts in touches and text.
 //
 // `uiautomator dump` starts a new process and waits for the UI to be idle for a second on every call (~2.5 s);
-// this answers in tens of milliseconds. graphene waits for the screen to settle itself.
+// this answers in tens of milliseconds. graphene waits for the screen to settle itself. `input tap` also starts a
+// process each time, cannot rest the finger before lifting it (which stops a list where it is), and types ASCII only.
 //
 // Built by build.sh into graphene-hierarchy.jar (checked in, so graphene builds without Java or the Android SDK).
 // Run: CLASSPATH=/system/framework/uiautomator.jar:/data/local/tmp/graphene-hierarchy.jar \
 //      app_process /system/bin dev.graphene.HierarchyServer
-// Protocol: each input line asks for one dump; each answer is one line, the XML, or "ERR <message>".
+// Protocol: one command per line, one line as the answer: the XML for "dump", "OK" for the others, or "ERR <message>".
+//   dump | tap <x> <y> <ms> | swipe <x1> <y1> <x2> <y2> <ms> | drag <x1> <y1> <x2> <y2> | type <text, \n and \\ escaped>
 package dev.graphene;
 
 import android.app.UiAutomation;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Xml;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -37,10 +43,11 @@ public final class HierarchyServer {
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, "UTF-8"));
         out.print("READY\n");
         out.flush();
-        while (in.readLine() != null) {
+        String line;
+        while ((line = in.readLine()) != null) {
             String answer;
             try {
-                answer = dump(automation);
+                answer = line.equals("dump") ? dump(automation) : act(automation, line);
             } catch (Throwable t) {
                 answer = "ERR " + String.valueOf(t).replace('\n', ' ');
             }
@@ -52,6 +59,74 @@ public final class HierarchyServer {
             wrapperClass.getMethod("disconnect").invoke(wrapper);
         } catch (Throwable ignored) {
         }
+    }
+
+    private static String act(UiAutomation automation, String line) throws Exception {
+        if (line.startsWith("type ")) {
+            StringBuilder text = new StringBuilder();
+            for (int i = 5; i < line.length(); i++) {
+                char c = line.charAt(i);
+                if (c == '\\' && i + 1 < line.length()) c = line.charAt(++i) == 'n' ? '\n' : line.charAt(i);
+                text.append(c);
+            }
+            return type(automation, text.toString());
+        }
+        String[] w = line.trim().split(" +");
+        float[] n = new float[w.length];
+        for (int i = 1; i < w.length; i++) n[i] = Float.parseFloat(w[i]);
+        long down = SystemClock.uptimeMillis();
+        if (w[0].equals("tap") && w.length == 4) {
+            touch(automation, down, MotionEvent.ACTION_DOWN, n[1], n[2]);
+            Thread.sleep((long) n[3]);
+            touch(automation, down, MotionEvent.ACTION_UP, n[1], n[2]);
+        } else if (w[0].equals("swipe") && w.length == 6) {
+            touch(automation, down, MotionEvent.ACTION_DOWN, n[1], n[2]);
+            long now;
+            while ((now = SystemClock.uptimeMillis()) < down + (long) n[5]) {
+                float a = (now - down) / n[5];
+                touch(automation, down, MotionEvent.ACTION_MOVE, n[1] + (n[3] - n[1]) * a, n[2] + (n[4] - n[2]) * a);
+                Thread.sleep(8);
+            }
+            touch(automation, down, MotionEvent.ACTION_MOVE, n[3], n[4]);
+            touch(automation, down, MotionEvent.ACTION_UP, n[3], n[4]);
+        } else if (w[0].equals("drag") && w.length == 5) {
+            touch(automation, down, MotionEvent.ACTION_DOWN, n[1], n[2]);
+            for (int i = 1; i <= 24; i++) {
+                Thread.sleep(9);
+                float t = i / 24f, a = t * t * (3 - 2 * t);
+                touch(automation, down, MotionEvent.ACTION_MOVE, n[1] + (n[3] - n[1]) * a, n[2] + (n[4] - n[2]) * a);
+            }
+            // The finger rests: lifted now, it leaves the list where it is.
+            for (int i = 0; i < 8; i++) {
+                Thread.sleep(16);
+                touch(automation, down, MotionEvent.ACTION_MOVE, n[3], n[4] + (i % 2));
+            }
+            touch(automation, down, MotionEvent.ACTION_UP, n[3], n[4]);
+        } else {
+            return "ERR unknown command";
+        }
+        return "OK";
+    }
+
+    private static void touch(UiAutomation automation, long down, int action, float x, float y) {
+        MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 1f, 1f, 0, 1f, 1f, 0, 0);
+        e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        // Waits for the app to take it in, except while the finger moves (the next position is already on its way).
+        boolean done = automation.injectInputEvent(e, action != MotionEvent.ACTION_MOVE);
+        e.recycle();
+        if (!done && action != MotionEvent.ACTION_MOVE) throw new IllegalStateException("the touch was not accepted");
+    }
+
+    /** Add text to the field that has the focus. */
+    private static String type(UiAutomation automation, String text) {
+        AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+        AccessibilityNodeInfo field = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (field == null) return "ERR no field has the focus";
+        boolean hint = android.os.Build.VERSION.SDK_INT >= 26 && field.isShowingHintText();
+        String before = hint || field.getText() == null ? "" : field.getText().toString();
+        Bundle args = new Bundle();
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, before + text);
+        return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) ? "OK" : "ERR the field does not take text";
     }
 
     private static String dump(UiAutomation automation) throws Exception {
