@@ -377,4 +377,29 @@ mod tests {
         assert!(!c.complete());
         assert_eq!(c.unresolved(), vec!["Complete onboarding using any valid details"]);
     }
+
+    #[test]
+    fn what_the_readme_shows_works_without_ai() {
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
+        let block = |from: &str, lang: &str| {
+            let rest = &readme[readme.find(from).unwrap()..];
+            let rest = &rest[rest.find(&format!("```{lang}\n")).unwrap() + lang.len() + 4..];
+            rest[..rest.find("```").unwrap()].to_string()
+        };
+        let table = &readme[readme.find("| To | Write |").unwrap()..];
+        let phrases = table[..table.find("\n\n").unwrap()].lines().skip(2).flat_map(|l| l.split('`').skip(1).step_by(2));
+        let quoted = readme
+            .lines()
+            .filter(|l| l.trim_start_matches("$ ").starts_with("graphene test \"") && !l.contains("new user"))
+            .map(|l| l.split('"').nth(1).unwrap());
+        for text in phrases.chain(quoted) {
+            let c = compile(text);
+            assert!(c.complete() && !c.clauses.is_empty(), "{text}: {}", c.plan());
+        }
+        let file = compile(&meta(&block("use a text file such as", "markdown")).3);
+        assert!(file.complete(), "{}", file.plan());
+        assert_eq!(crate::flow::parse_flow(&block("### 2. Write a YAML flow", "yaml"), None).unwrap().steps.len(), 6);
+        let taps = format!("steps:\n{}", block("**Choosing an element.**", "yaml"));
+        assert_eq!(crate::flow::parse_flow(&taps, None).unwrap().steps.len(), 3);
+    }
 }

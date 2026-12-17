@@ -10,6 +10,8 @@
 ![iOS](https://img.shields.io/badge/iOS-simctl%20%2B%20idb-black.svg)
 ![MCP](https://img.shields.io/badge/MCP-ready-8A2BE2.svg)
 
+**Works without AI. Works better with it, if you want it.**
+
 </div>
 
 ```text
@@ -23,126 +25,345 @@ $ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and 
     4. Verify "Welcome" is visible
 
 ❌ FAILED — 4 steps, 2 findings (3.1s)
-  GF-001 high  BACKEND  Server error 500: GET /v1/feed          → logs: api/GF-001/request.http
-  GF-002 high  client   Placeholder/unbound value rendered…    → fix prompt: graphene results GF-002
-
-results:  graphene-results.xlsx
 ```
 
-graphene drives your app on an emulator, simulator or phone, and checks every step for crashes, broken API calls, UI glitches and accessibility gaps. Each issue comes with a screenshot and is sorted into **client** issues, which get a ready-to-paste fix prompt, and **backend** issues, which get the exact request and response.
+graphene drives your app on an emulator, simulator or phone and checks every step for crashes, broken API calls, UI glitches and accessibility gaps. Each issue comes with a screenshot and is sorted into **client** issues, which get a ready-to-paste fix prompt, and **backend** issues, which get the exact request and response.
 
-One ~6 MB Rust binary. Nothing to install on the device. No telemetry.
+It is one program of about 12 MB, with no app to install on the device and no telemetry.
 
-## Why it's different
+## Contents
 
-- 🗣️ **Plain English in, test out.** Clear steps compile straight to actions, with no LLM involved.
-- 🎥 **Record once, replay forever.** Every session becomes a YAML flow that replays without AI and fixes itself when a button is renamed.
-- 🧭 **No test cases? It explores.** It taps through every screen and maps the app as it goes.
-- ⚡ **The AI works before and after the run, not during it.** The run itself goes at device speed.
-- 🔀 **Client or backend, decided for you.** A "Something went wrong" on screen is traced back to the 500 that caused it.
-- 🤖 **Works with your coding agent.** Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Antigravity, or anything that speaks MCP.
+- [Do I need AI?](#do-i-need-ai)
+- [Install and set up](#install-and-set-up)
+- **[Using graphene without AI](#using-graphene-without-ai)**
+- **[Using graphene with AI](#using-graphene-with-ai)**
+- [The best of both](#the-best-of-both)
+- [Reading the results](#reading-the-results)
+- [What it catches](#what-it-catches)
+- [Commands at a glance](#commands-at-a-glance)
+- [When something does not work](#when-something-does-not-work)
+- [More documentation](#more-documentation)
 
-## Install
+## Do I need AI?
+
+No. Running tests, finding bugs, taking screenshots and writing the report never use AI. AI is an optional helper for the work around a test run.
+
+| | Without AI | With AI |
+|---|---|---|
+| **Who writes the tests** | You do, in plain English or YAML | The AI writes them from your code and your app's screens |
+| **How exact must steps be** | Clear: "tap Login", "verify Welcome is shown" | Loose is fine: "check that checkout works" |
+| **Who runs them** | graphene | graphene, or the AI step by step for screens no test covers yet |
+| **Finding bugs** | graphene's built-in checks | The same checks, plus what the AI notices on the screen |
+| **Fixing bugs** | You read the issue and fix it | The AI can fix the code, and graphene tests it again |
+| **Needs** | Nothing else | A coding agent such as Claude Code or Cursor, or an API key, or a local model |
+| **Good for** | Regression tests, CI, repeatable runs | New features, first tests for an app, investigating a bug |
+
+A test that AI helped you write is saved as an ordinary file. From then on it runs without AI.
+
+## Install and set up
+
+You do this once, whether you use AI or not.
+
+**1. Install graphene** (needs [Rust](https://rustup.rs)):
 
 ```sh
 cargo install --git https://github.com/jackson-kanchanapally/graphene
 ```
 
-Then add the device tooling you need:
+**2. Install the tools for your device:**
 
-- **Android** (macOS, Linux or Windows): [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`). graphene finds it on PATH or in the Android SDK (`ANDROID_HOME`, or where Android Studio installs it on each OS).
-- **iOS** (macOS only, as Xcode is): Xcode, plus [idb](https://fbidb.io): `brew tap facebook/fb && brew install idb-companion && pipx install fb-idb`. Reading text that is not in the accessibility tree (secure PIN pads) uses macOS's own text recognition.
+| To test | On | You need |
+|---|---|---|
+| Android | macOS, Linux, Windows | [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`). If you have Android Studio, graphene finds the one it installed |
+| iOS | macOS | Xcode, plus [idb](https://fbidb.io): `brew tap facebook/fb && brew install idb-companion && pipx install fb-idb` |
 
-`graphene doctor` checks everything. Once a version is tagged, prebuilt binaries for macOS, Linux and Windows appear under [Releases](../../releases).
-
-## 60-second start
+**3. Set up your project:**
 
 ```sh
 cd your-app-repo
-graphene init        # config with your app ids detected, example flows, AI wiring
-graphene smoke       # launch and health check
-graphene test "tap 'Sign in', enter 'qa@x.com' into Email and verify 'Home' is shown"
-graphene explore     # no test cases at all
+graphene init
 ```
 
-From your coding agent:
-
-```text
-/graphene test "the checkout flow on iOS"
-/graphene fix GF-002
-/graphene pdf "test report for Checkout"
-```
-
-## Four ways to test
-
-**Say it.** Plain English, as a command or a `.md` file:
-
-```sh
-graphene test "Open the app fresh. Tap 'Shop', scroll to 'Running shoes' and tap it. Tap 'Add to cart' and verify 'Added' is shown."
-```
-
-**Write it.** YAML flows, replayed the same way every time:
+This writes `.graphene/graphene.yaml` and tries to fill in your app's id. Open the file and check it:
 
 ```yaml
-name: Add to cart
-setup: logged-in            # log in once per run, not once per flow
+app:
+  android:
+    package: com.example.app       # Android application id
+  ios:
+    bundle_id: com.example.app     # iOS bundle id
+```
+
+**4. Start a device and check everything.** Boot an emulator or simulator (or plug in a phone), install your app on it, then:
+
+```sh
+graphene doctor      # what is installed, what is missing
+graphene devices     # the devices graphene can see
+graphene smoke       # opens your app and checks its first screen
+```
+
+If `graphene smoke` opens your app, you are ready. `doctor` may show an ✗ for the built-in AI agent. That is optional: ignore it unless you want it.
+
+**5. iOS simulators only, optional:** to see your app's API calls, run this once for each simulator:
+
+```sh
+graphene setup-capture
+```
+
+---
+
+## Using graphene without AI
+
+There are four ways to test without AI. graphene needs no account, API key or internet connection for any of them.
+
+### 1. Describe the test in plain English
+
+Write the steps in quotes:
+
+```sh
+graphene test "open the app, tap 'General', tap 'About' and verify 'Model Name' is shown"
+```
+
+graphene turns each phrase into an action by itself. These phrases work:
+
+| To | Write |
+|---|---|
+| Open or close the app | `open the app` · `open the app fresh` · `close the app` |
+| Tap | `tap 'Sign in'` · `press the Save button` |
+| Type | `enter 'qa@example.com' into Email` · `search for 'shoes'` |
+| Check | `verify 'Welcome' is shown` · `make sure 'Error' is not shown` |
+| Move | `scroll to 'Terms'` · `scroll down` · `swipe left` · `go back` |
+| Wait | `wait for 'Home'` · `wait 2 seconds` |
+| Check an API call | `check that the API /login returns 200` |
+
+Put the exact text from the screen in quotes. If graphene does not understand a phrase, it stops before testing and shows you which one to rewrite.
+
+For a longer test, use a text file such as `checkout.md` and run it with `graphene run checkout.md`:
+
+```markdown
+# Buy running shoes
+Feature: Checkout
+
+1. Open the app fresh
+2. Tap "Shop"
+3. Scroll to "Running shoes" and tap "Running shoes"
+4. Tap "Add to cart"
+5. Verify "Added" is shown
+```
+
+Plain-English tests are also saved as YAML flows in `.graphene/flows/`, ready to run again.
+
+### 2. Write a YAML flow
+
+Use flows for tests you keep. They give you more control and run the same way every time. Save this as `.graphene/flows/login.yaml`:
+
+```yaml
+name: Sign in
+feature: Login
+tags: [smoke]
 steps:
-  - tap: "Shop"
-  - tap: "Add to cart"
-  - assert_visible: "Added"
-  - expect_api: { url_contains: /cart, status: 200 }
+  - launch: { clear_state: true }
+  - input: { into: "Email", text: "qa@example.com" }
+  - input: { into: "Password", text: "${TEST_PASSWORD}" }
+  - tap: "Sign in"
+  - assert_visible: "Welcome"
+  - expect_api: { url_contains: /login, status: 200 }
 ```
 
-**Bring it.** Already have [Maestro](https://maestro.dev) flows? `graphene run .maestro/` runs them unchanged, with graphene's checks and evidence on top ([what is supported](docs/compatible-flows.md)).
+Run it:
 
-**Skip it.** `graphene explore` taps through the app on its own, staying away from log out, delete and pay. It also leaves you a screen map (`.graphene/map.md`) to write flows from.
+```sh
+graphene run .graphene/flows/login.yaml      # one test
+graphene run .graphene/flows                 # every test in the folder
+```
 
-## Built for speed
+`launch` opens the app where it was left. Put `- stop` before it to start from the app's first screen, or use `clear_state: true` to start as after a fresh install.
 
-An AI that taps through an app one step at a time spends most of its time waiting for the model. graphene keeps the model out of the run:
+You do not need to add waits. graphene waits until the screen stops moving and the element is there.
 
-| | Who | What happens |
+**Choosing an element.** Text is usually enough. When it is not:
+
+```yaml
+  - tap: { id: login_button }                                  # by its id
+  - tap: { text: "Buy", index: 1 }                             # the second "Buy"
+  - tap: { text: "Delete", right_of: { text: "Order 7" } }     # next to something else
+```
+
+To see what is on the screen and what to call it, open that screen in your app and run `graphene inspect`.
+
+**Passwords and PINs.** Never write them in a test. Use a name like `${TEST_PASSWORD}` and set the value outside the file:
+
+```sh
+export TEST_PASSWORD='...'                                             # macOS, Linux
+$env:TEST_PASSWORD = '...'                                             # Windows PowerShell
+security add-generic-password -U -s graphene -a TEST_PASSWORD -w       # macOS: kept in the Keychain
+```
+
+graphene shows such values as `••••••` in its output, logs and reports.
+
+**Signing in once.** If most tests start with a login, put it in `.graphene/setup/logged-in.yaml` and add `setup: logged-in` to each test. graphene signs in once and restores that state for the other tests where the device allows it. See [setup flows](docs/flows.md#setup-flows-log-in-once-not-in-every-flow).
+
+All steps, including conditions, loops, offline mode, video and screenshot comparison: [docs/flows.md](docs/flows.md).
+
+### 3. Run the tests you already have
+
+Tests written for [Maestro](https://maestro.dev) run as they are. Point graphene at their folder:
+
+```sh
+graphene run tests/
+```
+
+You do not convert or change the files, and Maestro does not have to be installed. [What is supported](docs/compatible-flows.md).
+
+### 4. Let graphene explore
+
+No tests yet? graphene can tap through the app on its own and report what it finds:
+
+```sh
+graphene explore                                   # up to 10 minutes or 60 actions
+graphene explore --minutes 3 --focus "checkout"    # look at one area first
+```
+
+It avoids buttons such as log out, delete and pay. It also writes a map of your screens to `.graphene/map.md`, which helps when you write your own tests. Use a test account all the same.
+
+### Useful options
+
+```sh
+graphene run .graphene/flows -d "iPhone 17"                 # on one device
+graphene run .graphene/flows --split                        # share the tests between all running devices
+graphene run .graphene/flows --tags smoke                   # only the tests with this tag
+graphene run .graphene/flows --variants normal,dark,large-text   # once per device setting
+graphene run .graphene/flows -e ENV=staging                 # pass a value to the tests
+graphene run .graphene/flows --pdf                          # also write a PDF report
+```
+
+### In CI
+
+graphene needs no AI in CI either. It writes `junit.xml` for your CI's test page, and its exit code says how the run went: `0` passed, `1` problems found, `2` the test could not run.
+
+```yaml
+# GitHub Actions, on a runner with an emulator or simulator started
+- run: graphene run .graphene/flows --json
+- uses: mikepenz/action-junit-report@v5
+  if: always()
+  with: { report_paths: ".graphene/runs/*/junit.xml" }
+```
+
+---
+
+## Using graphene with AI
+
+There are two ways. Most people want the first.
+
+| | Coding agent (recommended) | Built-in AI |
 |---|---|---|
-| **1. Plan** | AI | Writes flows from your code and the screen map, with no device needed |
-| **2. Run** | graphene | `graphene run .graphene/flows --split` shares the flows between every booted device, logs in once per device, and keeps going past broken steps |
-| **3. Analyse** | AI | Gets the run's analysis in one read from `graphene_finish` (or `graphene results`): issues grouped by root cause, what's new since the last run, flows to repair, and what to re-run. Then it evaluates the run one test case at a time from each test case's result file |
+| **What it is** | Claude Code, Codex, Cursor, Gemini CLI, OpenCode or Antigravity uses graphene as a tool | graphene itself asks a model what to do next |
+| **API key** | None beyond the agent you already use | An API key, or a local model |
+| **Can it** | Write tests, run them, explain bugs and fix your code | Carry out a loosely worded test |
 
-## What you get
+### 1. With your coding agent
 
-All results go into **one Excel workbook**, `graphene-results.xlsx` in your project folder, laid out like a hand-written test-case sheet (bold header row, borders, wrapped text, filters) and rebuilt after every run. It sits in plain view but stays out of git: graphene lists it in the clone's `.git/info/exclude` (local, never committed), so your `.gitignore` is not changed.
+**Connect it once**, in your project folder:
 
-| Sheet | One row per | Columns |
-|---|---|---|
-| **Test Cases** | test case (flow or scenario), with its latest result | Test Case ID · Module · Scenario · Pre-Condition · Test Steps · Expected Result · Priority · Status (Pass, Fail, Flaky, Blocked) · Actual Result · **Evidence** (the screenshot, in the cell) · Defects · Executed On · Device · Earlier Results |
-| **Defects** | issue, once however many runs found it | Defect ID · Test Case ID · Summary · Severity · Status (open, new, fixed and verified, still there after a fix, not seen in the latest run) · Times Seen · Owner (client or backend) · Details · Steps to Reproduce · Fix Prompt · API Call · Evidence (screenshot) · API Logs |
-| **Runs** | run | status, device, test cases passed and failed, defects, new and fixed since the last run |
-| **Run History** | test case run | every execution, so you can see when a test case started failing |
-| **Changes** | change since the last run | new and fixed defects, broken steps, changed screens, slower calls, changed API responses |
-
-Flows fill the test-case columns with `id`, `precondition`, `expected` and `priority` (all optional). Without them, graphene numbers test cases per module (`CO_001` for Checkout) and takes the expected results from the flow's checks. Passing flows save a screenshot of the screen they end on, so every test case has evidence. Screenshots show in the Evidence cells (on Run History, for the newest 100 rows; older rows link to them), and a click on one opens the full-size file.
-
-Everything else is in the hidden `.graphene/` folder, which git ignores:
-
-```
-graphene-results.xlsx                  ← open this
-.graphene/
-├── test-cases.json                    ← the ids graphene gave test cases
-└── runs/20261208-184024-checkout/
-    ├── screenshots/                   ← the tapped element boxed on every failure
-    ├── api/GF-001/                    ← backend issues: request, response, curl.sh
-    ├── flows/01-checkout.json         ← one result file per test case, for an AI to evaluate
-    ├── run.json                       ← the run's data (comparisons, PDF, verify)
-    ├── junit.xml                      ← for CI
-    └── report-checkout.pdf            ← with --pdf, branded your way
+```sh
+graphene init                           # Claude Code, Codex, Cursor, Gemini CLI and OpenCode
+graphene init --harness claude          # or only one of them
+graphene init --harness antigravity     # Antigravity
 ```
 
-Your AI agent gets the same results from graphene's tools: `graphene_finish` returns the analysis, `graphene results GF-002` (MCP: `graphene_results`) gives one issue with its fix prompt, and `graphene results --flow 3` (MCP: `graphene_results {flow}`) gives one test case's result file.
+Restart the agent so that it finds graphene. If it does not, see the [manual setup for each agent](docs/integrations.md#manual-setup).
 
-Each result file (`flows/NN-<test case>.json` in the run folder) says what the Test Cases sheet says about one test case, and everything behind it, so an AI can judge a run it did not drive: status and the Actual Result first, then the failed step with the elements on screen, every step (time, screen, error, screenshot), its issues with evidence and API logs, the API calls it made, and the steps to repair. Paths are absolute. PINs and passwords stay masked. `report.markdown: true` brings back the per-run Markdown files of earlier versions.
+**Then ask for what you want**, in your own words or with the `/graphene` shortcut (`$graphene` in Codex):
 
-Exit codes: `0` passed · `1` issues found · `2` setup error.
+| You type | What happens |
+|---|---|
+| `/graphene test "the checkout flow on iOS"` | Reads your code, writes the tests, runs them and explains the results |
+| `/graphene explore "settings"` | Looks around an area of the app for problems |
+| `/graphene run ".graphene/flows"` | Runs your saved tests and explains the results |
+| `/graphene bug "the total is wrong after removing an item"` | Reproduces the bug and collects proof |
+| `/graphene fix GF-002` | Fixes the code, rebuilds the app and checks that the issue is gone |
+| `/graphene findings` | Explains the issues of the last run, worst first |
+| `/graphene pdf "test report for Checkout"` | Writes a PDF |
 
-Everything graphene writes stays in the hidden `.graphene/` folder: the workbook, runs, recorded flows, the screen map and its config. The folder ignores itself in git, so your project tree and `git status` stay clean. To share recorded flows with your team, run `git add -f .graphene/flows` once.
+**Keep it fast.** An AI that looks at every screen before every tap is slow. Ask it to write all the tests first, run them in one go and read the results afterwards:
+
+```text
+Write graphene tests for the checkout feature: the normal path, an empty cart and a failed
+payment. Run them all in one go, then tell me what is broken and whether it is the app or the server.
+```
+
+### 2. With the built-in AI
+
+This lets `graphene test` carry out steps that are too loose for graphene alone. Choose a model:
+
+```sh
+export ANTHROPIC_API_KEY='...'          # Claude
+```
+
+Or use any service with an OpenAI-compatible API, or a model on your own computer. In `.graphene/graphene.yaml`:
+
+```yaml
+ai:
+  provider: openai
+  base_url: http://localhost:11434/v1    # for example Ollama
+  model: your-model-name
+```
+
+Then run:
+
+```sh
+graphene test "check that a new user can finish the sign-up and that nothing looks broken"
+```
+
+graphene uses the AI only when it cannot work out every step itself. Add `--ai` to use it anyway.
+
+### What the AI gets to see
+
+- **Without AI**, nothing is sent to a model.
+- **The built-in AI** gets your test, the text of the elements on the screen, the issues found and screenshots. Turn screenshots off with `ai.screenshots: false`.
+- **A coding agent** gets the results graphene gives it, including screen text and some screenshots, and whatever else you let that agent read.
+
+Use test accounts and test data. Never paste a PIN or password into a chat: store it as shown in [Passwords and PINs](#2-write-a-yaml-flow) and tell the AI its name, for example `${APP_PIN}`. graphene fills in the value without showing it to the AI.
+
+---
+
+## The best of both
+
+Use AI to create tests, and graphene alone to run them:
+
+1. **Create, with AI.** Ask your agent to write tests for a feature. They land in `.graphene/flows/`.
+2. **Run, without AI.** `graphene run .graphene/flows --split` runs them on every device you have started, and again in CI on every change.
+3. **Understand and fix, with AI.** When something breaks, `/graphene fix GF-002` takes the issue from report to checked fix.
+
+If a button is only renamed, graphene finds it by its other details, goes on and updates that step in its own flow files. No AI is needed for that.
+
+To share the tests with your team, add them to git once: `git add -f .graphene/flows`. The rest of `.graphene/` stays out of git.
+
+## Reading the results
+
+Open **`graphene-results.xlsx`** in your project folder. It has every test case and issue from all runs, with screenshots in the cells:
+
+| Sheet | Shows |
+|---|---|
+| **Test Cases** | Each test with its latest result, what went wrong and a screenshot |
+| **Defects** | Each issue once, with severity, steps to reproduce, and whether it belongs to the app or the server |
+| **Runs** and **Run History** | Every run, and when a test started to fail |
+| **Changes** | What is new, fixed, slower or different since the last run |
+
+Or stay in the terminal:
+
+```sh
+graphene results                 # what went wrong in the last run, grouped by cause
+graphene results GF-002          # everything about one issue, with a prompt for fixing it
+graphene verify GF-002           # after your fix: is it really gone?
+graphene compare                 # what changed since the run before
+graphene report                  # a PDF of the last run
+graphene publish github --dry-run    # show the issues it would open; leave out --dry-run to open them
+```
+
+**`PASSED_WITH_ISSUES`** means that every step worked but graphene noticed something, such as a button that is too small.
+
+Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<name>/`. Git ignores both that folder and the workbook.
 
 ## What it catches
 
@@ -156,15 +377,56 @@ Everything graphene writes stays in the hidden `.graphene/` folder: the workbook
 | **Security** | Secrets and card numbers in logs, plain HTTP, tokens in URLs |
 | **Regressions** | New issues, steps that now fail, slower screens, API responses that changed shape |
 
-Then send the results where your team works: GitHub or Jira issues, a Slack summary, and `graphene verify GF-003` to confirm a fix.
+## Commands at a glance
 
-## Docs
+| Command | What it does | Uses AI |
+|---|---|---|
+| `graphene init` | Sets up a project | No |
+| `graphene doctor` | Checks that everything is installed | No |
+| `graphene devices` | Lists devices | No |
+| `graphene smoke` | Opens the app and checks the first screen | No |
+| `graphene test "…"` | Runs a test written in plain English | Only if a step is unclear and you set up a model, or with `--ai` |
+| `graphene run <path>` | Runs test files or folders | Only for unclear plain-English files with a model set up, or with `--ai` |
+| `graphene explore` | Taps through the app by itself | No |
+| `graphene inspect` | Lists what is on the screen | No |
+| `graphene results` | Shows the last run's issues | No |
+| `graphene verify GF-…` | Checks whether an issue is fixed | No |
+| `graphene compare` | Compares two runs | No |
+| `graphene report` | Writes a PDF | No |
+| `graphene publish` | Sends results to GitHub, Jira or Slack | No |
+| `graphene mcp` | Lets a coding agent use graphene (the agent starts it) | The agent does |
 
-[Flow steps](docs/flows.md) · [Maestro flows](docs/compatible-flows.md) · [Configuration](docs/configuration.md) · [AI harnesses, CI & team tools](docs/integrations.md) · [Network capture & triage](docs/network.md) · [Architecture](docs/architecture.md)
+`graphene <command> --help` lists every option.
+
+## When something does not work
+
+| You see | Try |
+|---|---|
+| `no devices found` | Start an emulator or simulator, or plug in a phone with USB debugging on. Then `graphene devices` |
+| `could not launch …: is it installed …?` | Install the app on that device and check its id in `.graphene/graphene.yaml` |
+| An element was `not found` | The message lists what was on the screen. Use that text, or run `graphene inspect` |
+| `these scenario lines need AI interpretation` | Write those steps more clearly (`tap 'Save'`), or [set up AI](#using-graphene-with-ai) |
+| `… has no value`, or `not set for graphene` | The test needs a variable: see [Passwords and PINs](#2-write-a-yaml-flow) |
+| No API calls in the results (iOS) | Run `graphene setup-capture` once for that simulator |
+| The device is in use by another run | Wait for that run, or choose another device with `-d` |
+| The agent does not know `/graphene` | Run `graphene init` in that project and restart the agent |
+
+`graphene doctor` is the first thing to run when you are not sure.
+
+**Limits to know about:** iOS testing needs a Mac. On physical iPhones graphene cannot record video or clear an app's data. Text that an app hides from accessibility, such as some PIN pads, can be read only on macOS.
+
+## More documentation
+
+- [All flow steps](docs/flows.md)
+- [Running Maestro tests](docs/compatible-flows.md)
+- [Every setting](docs/configuration.md)
+- [AI agents, CI and team tools](docs/integrations.md)
+- [API capture and security checks](docs/network.md)
+- [How graphene is built](docs/architecture.md)
 
 ## Contributing
 
-PRs welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: more plain-English phrasings, more UI checks, new report sections, or a new platform (implement the `Device` trait).
+PRs are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: more plain-English phrasings, more UI checks, new report sections, or a new platform (implement the `Device` trait).
 
 ## License
 

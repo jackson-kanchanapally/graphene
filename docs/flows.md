@@ -129,10 +129,10 @@ steps:
 To run whole flows once per setting, use `--variants`:
 
 ```sh
-graphene run .graphene/flows --variants dark,large-text,landscape
+graphene run .graphene/flows --variants normal,dark,large-text,landscape
 ```
 
-That runs every flow with normal settings, then again in each variant. Steps and findings carry the variant in their flow name (`Login [dark]`), so an issue that only shows in dark mode is easy to spot.
+That runs every flow once in each setting named (`normal` is the device as it is). Steps and findings carry the variant in their flow name (`Login [dark]`), so an issue that only shows in dark mode is easy to spot.
 
 On failure the remaining steps are skipped (marked `skipped`), unless `continue_on_failure: true`.
 
