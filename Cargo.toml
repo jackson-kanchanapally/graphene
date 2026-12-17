@@ -16,12 +16,14 @@ name = "graphene"
 path = "src/main.rs"
 
 [features]
-default = ["proxy", "ai"]
+default = ["proxy", "ai", "js"]
 # Built-in HTTP(S) MITM proxy used to capture API request/response logs.
 proxy = ["dep:rustls", "dep:rcgen", "dep:webpki-roots"]
 # Built-in AI agent for free-form plain-English scenarios (optional: AI
 # harnesses can drive graphene over MCP without it).
 ai = ["dep:ureq", "dep:rustls"]
+# JavaScript in Maestro flows (`runScript`, `evalScript`, `${…}` beyond plain names).
+js = ["dep:boa_engine", "dep:ureq", "dep:rustls"]
 
 [dependencies]
 anyhow = "1"
@@ -41,6 +43,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"], optional = true }
 webpki-roots = { version = "0.26", optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"], optional = true }
+boa_engine = { version = "0.20", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3

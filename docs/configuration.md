@@ -25,6 +25,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `evidence.screenshots` | `on_issue` | `on_issue`: failed steps and steps with findings. `every_step`: a screenshot of every step (slower). `off`: none except `screenshot` steps and findings. `--screenshots every-step` on the command line, or `screenshots` in `graphene_start`, overrides it for one run |
 | `evidence.annotate` | true | Box the element acted on |
 | `evidence.pass_screenshot` | true | A screenshot of the screen each passing flow ends on, as the evidence of a passed test case |
+| `evidence.video` | false | Film every flow into `videos/` of the run's folder (simulators, emulators and Android devices) |
 | `network.capture` | `auto` | `auto` / `proxy` / `logcat` / `off` |
 | `network.proxy_port` | 8899 | The first port tried: when another run has it, the next free one is used |
 | `network.mitm` | true | Decrypt HTTPS in proxy mode |

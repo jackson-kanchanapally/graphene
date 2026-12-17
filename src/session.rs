@@ -251,8 +251,14 @@ pub struct Session {
     step_mark: Option<(usize, Rect)>,
     /// This session's steps as a replayable flow (see record.rs).
     recorded: Vec<(serde_yaml::Value, bool)>,
-    /// Values the flow being run has set (`output.x`, `maestro.copiedText`).
-    pub vars: crate::expr::Vars,
+    /// Values of the flow being run (`maestro.copiedText`, …) and its JavaScript.
+    pub live: crate::maestro::Live,
+    /// While a flow is in another app than its own: its own.
+    away: Option<String>,
+    /// The picture the current step took itself.
+    own_shot: Option<String>,
+    /// The screen is being filmed.
+    filming: bool,
     /// The current step may fail without failing the flow (an optional one, or one that will be retried).
     pub lenient: bool,
     /// Wait this long for an element to act on, instead of `timeouts.element_ms`.
@@ -414,7 +420,10 @@ impl Session {
             shot: None,
             step_mark: None,
             recorded: vec![],
-            vars: Default::default(),
+            live: Default::default(),
+            away: None,
+            own_shot: None,
+            filming: false,
             lenient: false,
             patience: None,
             app_fixed: opts.app.is_some(),
@@ -1101,7 +1110,7 @@ impl Session {
                 if let Ok(Some(mb)) = self.device.memory_mb(&app) {
                     self.meta.metrics.memory_mb.push(mb);
                 }
-                if ms > 5000 {
+                if ms > 5000 && self.away.is_none() {
                     let f = Finding::new(
                         format!("Slow app launch ({:.1}s to first screen)", ms as f64 / 1000.0),
                         Severity::Low,
@@ -1411,24 +1420,56 @@ impl Session {
                 let (el, _) = self.resolve(target, el_timeout, false)?;
                 let el = el.context("a point has no text to copy")?;
                 let text = if el.text.is_empty() { el.label() } else { el.text.clone() };
-                self.vars.insert("maestro.copiedText".into(), text);
+                self.live.values.insert("maestro.copiedText".into(), text);
                 Ok(Some(el.bounds))
             }
             Action::Script(x) => {
-                let mut set = std::mem::take(&mut self.vars);
-                let done = crate::expr::run(&x.code, &|n| crate::maestro::lookup(n, &x.vars, None), &mut set);
-                self.vars = set;
-                done.map(|_| None)
+                self.run_script(x)?;
+                Ok(None)
             }
             Action::Check(x) => {
-                let v = self.value_of(x)?;
-                if !v.truthy() {
-                    bail!("`{}` is not true (it is {})", x.code, if v.text().is_empty() { "empty".into() } else { v.text() });
+                let v = self.run_script(x)?;
+                if !v.truthy {
+                    bail!("`{}` is not true (it is {})", x.code, if v.text.is_empty() { "empty".into() } else { v.text });
                 }
                 Ok(None)
             }
             Action::Invalid(_, why) => bail!("{why}"),
-            Action::Block(_) | Action::Late(_) => bail!("this step is run by its flow"),
+            Action::Arguments(a) => {
+                self.device.next_launch(a);
+                Ok(None)
+            }
+            Action::ScreenshotOf(name, target) => {
+                let (el, _) = self.resolve(target, el_timeout, false)?;
+                let el = el.context("a point is not a part of the screen")?;
+                let png = self.part_of_screen(Some(el.bounds))?;
+                self.own_picture(&format!("{:03}-{}", self.steps.len() + 1, util::slug(name)), png);
+                Ok(None)
+            }
+            Action::SameScreenshot { path, crop, least } => self.same_screenshot(path, crop.as_ref(), *least, el_timeout).map(|_| None),
+            Action::Record(Some(name)) => self.start_recording(name).map(|_| None),
+            Action::Record(None) => self.stop_recording().map(|_| None),
+            Action::ToggleNetwork => {
+                let off = matches!(self.net_condition, Some(network::Condition::Offline));
+                self.set_network(if off { network::Condition::Normal } else { network::Condition::Offline }).map(|_| None)
+            }
+            Action::Travel { points, speed } => {
+                for w in points.windows(2) {
+                    let far = metres(w[0], w[1]);
+                    let t0 = Instant::now();
+                    loop {
+                        let done = (t0.elapsed().as_secs_f64() * speed / far.max(0.1)).min(1.0);
+                        let at = |a: f64, b: f64| format!("{:.6}", a + (b - a) * done);
+                        self.device.set_location(&at(w[0].0, w[1].0), &at(w[0].1, w[1].1))?;
+                        if done >= 1.0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+                Ok(None)
+            }
+            Action::Block(_) | Action::Late(_) | Action::InApp(..) => bail!("this step is run by its flow"),
             Action::Network(c) => self.set_network(c.clone()).map(|_| None),
             Action::Device(changes) => {
                 for (s, v) in changes {
@@ -1493,6 +1534,7 @@ impl Session {
         self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
         let profile = std::env::var_os("GRAPHENE_PROFILE").is_some();
         let mut marks: Vec<(&str, Instant)> = vec![("start", t0)];
+        self.own_shot = None;
         let mut res = self.exec(action);
         marks.push(("action", Instant::now()));
         self.healable = false;
@@ -1526,7 +1568,11 @@ impl Session {
             Action::Screenshot(Some(n)) => format!("{index:03}-{}", util::slug(n)),
             _ => format!("{index:03}-{}", util::slug(&desc)),
         };
-        let screenshot = if want_shot { self.capture(&shot_name, mark) } else { None };
+        let screenshot = match self.own_shot.take() {
+            Some(s) => Some(s),
+            None if want_shot => self.capture(&shot_name, mark),
+            None => None,
+        };
         // A finding on this step takes the screenshot then, with the same box around the element acted on.
         self.step_mark = mark.map(|m| (index, m));
         let controls = self.controls(&els);
@@ -1589,7 +1635,8 @@ impl Session {
         marks.push(("crashes", Instant::now()));
         // UI heuristics once per distinct screen (or when asked).
         // (and not of the home screen or another app, when this one is gone).
-        if !els.is_empty() && !gone {
+        // (What another app looks like is its own business.)
+        if !els.is_empty() && !gone && self.away.is_none() {
             let sig = ui::signature(&els) + &texts(&els);
             if matches!(action, Action::CheckUi) || self.checked_screens.insert(sig) {
                 new_findings.extend(self.run_ui_checks(&els, index, matches!(action, Action::CheckUi)));
@@ -1597,7 +1644,7 @@ impl Session {
         }
         marks.push(("ui checks", Instant::now()));
         // Security and speed.
-        if !failed {
+        if !failed && self.away.is_none() {
             new_findings.extend(self.step_checks(action, &els, index, t0.elapsed().as_millis() as u64));
         }
         // Functional failure, attributed to the backend when an API failure explains it.
@@ -2102,8 +2149,144 @@ impl Session {
 
     /// Numbered listing of the current screen; stores it for element selectors.
     /// Is `sel` on screen within `ms`? Records no step and no finding.
-    fn value_of(&self, x: &crate::flow::Script) -> Result<crate::expr::Val> {
-        crate::expr::eval(&x.code, &|n| crate::maestro::lookup(n, &x.vars, Some(&self.vars)))
+    /// Run JavaScript: its value. What it prints goes to the log.
+    fn run_script(&mut self, x: &crate::flow::Script) -> Result<crate::expr::Val> {
+        let done = x.run(&self.live)?;
+        for line in &done.logs {
+            self.log(&format!("       {line}"));
+        }
+        self.live.values.insert("maestro.copiedText".into(), done.copied);
+        Ok(done.val)
+    }
+
+    /// Do a step on another app, or (`None`) on the flow's own while it is in another. A launched app is where the flow
+    /// stays.
+    pub fn in_app(&mut self, app: Option<&str>, a: &Action, label: Option<String>) -> StepOutcome {
+        let was = (self.app.clone(), self.away.clone(), self.stopped);
+        let own = self.away.clone().unwrap_or_else(|| self.app.clone());
+        let to = app.unwrap_or(&own).to_string();
+        self.away = (to != own).then(|| own.clone());
+        let permissions = self.away.is_some().then(|| std::mem::take(&mut self.permissions));
+        let label = label.or_else(|| app.map(|app| format!("{} ({app})", a.describe())));
+        self.app = to;
+        let out = self.perform_labeled(a, label);
+        if let Some(p) = permissions {
+            self.permissions = p;
+        }
+        // (Stopping an app that is not in front leaves the one that is.)
+        if !matches!(a, Action::Launch { .. }) && was.0 != self.app {
+            (self.app, self.away, self.stopped) = was;
+        }
+        out
+    }
+
+    /// Is the flow in another app than its own?
+    pub fn is_away(&self) -> bool {
+        self.away.is_some()
+    }
+
+    /// Back to the flow's own app, for the next flow.
+    pub fn end_flow(&mut self) {
+        if let Some(own) = self.away.take() {
+            self.app = own;
+        }
+        if self.filming {
+            if let Err(e) = self.stop_recording() {
+                self.log(&format!("       (recording: {e:#})"));
+            }
+        }
+    }
+
+    /// The screen, or a part of it (in element units), as PNG in full size.
+    fn part_of_screen(&mut self, part: Option<Rect>) -> Result<Vec<u8>> {
+        let png = self.device.screenshot()?;
+        match part {
+            Some(r) => {
+                let scale = self.device.screenshot_scale();
+                crate::evidence::crop(&png, r.scale(scale))
+            }
+            None => Ok(png),
+        }
+    }
+
+    /// Keep a picture as the current step's screenshot.
+    fn own_picture(&mut self, name: &str, png: Vec<u8>) {
+        let rel = format!("screenshots/{name}.jpg");
+        self.evidence.save(png, self.dir.join(&rel), None);
+        self.own_shot = Some(rel);
+    }
+
+    fn same_screenshot(&mut self, path: &Path, crop: Option<&Selector>, least: f64, wait: u64) -> Result<()> {
+        let mut path = self.cfg.resolve(&path.to_string_lossy());
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        let part = match crop {
+            Some(c) => Some(self.resolve(c, wait, false)?.0.context("a point is not a part of the screen")?.bounds),
+            None => None,
+        };
+        let renew = std::env::var_os(RENEW_SCREENSHOTS).is_some();
+        if !renew && !path.is_file() {
+            bail!("there is no picture to compare with at {}: `graphene run … --update-screenshots` takes it", path.display());
+        }
+        // The screen may still be changing into what it should look like.
+        let deadline = Instant::now() + Duration::from_millis(3000);
+        let before = if path.is_file() { Some(std::fs::read(&path)?) } else { None };
+        loop {
+            let now = self.part_of_screen(part)?;
+            let seen = before.as_ref().map(|b| crate::evidence::alike(b, &now));
+            match seen {
+                Some(Ok((same, _))) if same >= least => return Ok(()),
+                _ if renew => {
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    std::fs::write(&path, now).with_context(|| path.display().to_string())?;
+                    self.meta.notes.push(format!("Updated the picture {}", path.display()));
+                    return Ok(());
+                }
+                _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(400)),
+                Some(Ok((same, marked))) => {
+                    self.own_picture(&format!("{:03}-differences", self.steps.len() + 1), marked);
+                    bail!(
+                        "only {same:.1}% looks like {} ({least}% is needed); what differs is red in the screenshot. If the new look is \
+                         right: `graphene run … --update-screenshots`",
+                        path.display()
+                    );
+                }
+                Some(Err(e)) => return Err(e.context(path.display().to_string())),
+                None => bail!("{} could not be read", path.display()),
+            }
+        }
+    }
+
+    /// Film the screen into `videos/<name>.mp4` of this run.
+    pub fn start_recording(&mut self, name: &str) -> Result<()> {
+        if self.filming {
+            bail!("the screen is being recorded already (stop that recording first)");
+        }
+        let name = name.trim().trim_end_matches(".mp4");
+        let rel = Path::new(name);
+        let inside = rel.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
+        if name.is_empty() || name.ends_with('/') || !inside {
+            bail!("invalid path `{name}`: a file name is needed, inside the run's folder");
+        }
+        let to = self.dir.join("videos").join(format!("{name}.mp4"));
+        std::fs::create_dir_all(to.parent().unwrap_or(&self.dir))?;
+        self.device.start_recording(&to)?;
+        self.filming = true;
+        Ok(())
+    }
+
+    pub fn stop_recording(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.filming) {
+            return Ok(());
+        }
+        for f in self.device.stop_recording()? {
+            self.log(&format!("       video: {}", f.display()));
+            self.meta.notes.push(format!("Video: {}", f.strip_prefix(&self.dir).unwrap_or(&f).display()));
+        }
+        Ok(())
     }
 
     /// Test another app from here on (a flow names its own), unless the command line named one.
@@ -2120,9 +2303,9 @@ impl Session {
     /// Start a flow with no values of an earlier one, waiting as long for elements as it expects.
     pub fn begin_flow_vars(&mut self, patience: Option<u64>) {
         self.patience = patience;
-        self.vars.clear();
-        self.vars.insert("maestro.platform".into(), self.device.platform().to_string());
-        self.vars.insert("MAESTRO_DEVICE_UDID".into(), self.meta.device_id.clone());
+        self.live = Default::default();
+        self.live.values.insert("maestro.platform".into(), self.device.platform().to_string());
+        self.live.values.insert("MAESTRO_DEVICE_UDID".into(), self.meta.device_id.clone());
     }
 
     /// Are these permissions set already?
@@ -2136,7 +2319,15 @@ impl Session {
             Cond::Visible(s) => self.shows(s, true),
             Cond::NotVisible(s) => self.shows(s, false),
             Cond::Platform(p) => self.device.platform().to_string().eq_ignore_ascii_case(p),
-            Cond::True(x) => self.value_of(x)?.truthy(),
+            Cond::True(x) => self.run_script(x)?.truthy,
+            Cond::Late(l) => {
+                for c in l.conditions(&self.live)? {
+                    if !self.holds(&c)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
         })
     }
 
@@ -2517,6 +2708,7 @@ impl Session {
         if self.finished {
             return self.data();
         }
+        self.end_flow();
         self.poll_network(None);
         self.await_crash_report();
         self.report_uncaptured();
@@ -2588,6 +2780,17 @@ impl Drop for Session {
             let _ = self.finish();
         }
     }
+}
+
+/// Set to renew the pictures screens are compared with, instead of comparing.
+pub const RENEW_SCREENSHOTS: &str = "GRAPHENE_UPDATE_SCREENSHOTS";
+
+/// The distance between two places on earth.
+fn metres(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (la, lb) = (a.0.to_radians(), b.0.to_radians());
+    let (dla, dlo) = ((lb - la) / 2.0, (b.1 - a.1).to_radians() / 2.0);
+    let h = dla.sin().powi(2) + la.cos() * lb.cos() * dlo.sin().powi(2);
+    2.0 * 6_371_000.0 * h.sqrt().min(1.0).asin()
 }
 
 /// "Crash: NullPointerException in HomeViewModel.onCrashClicked"

@@ -192,11 +192,16 @@ pub fn give_vars(list: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A variable given to this run: from `vars` or the command line.
+pub fn given_var(name: &str, vars: &std::collections::HashMap<String, String>) -> Option<String> {
+    vars.get(name).cloned().or_else(|| GIVEN.get()?.get(name).cloned())
+}
+
 /// A variable's value: from `vars`, the command line, then graphene's environment, then (macOS) the Keychain item with service
 /// `graphene` and the variable's name as account. The Keychain works for harnesses that started graphene before
 /// the variable was exported, and keeps secrets such as PINs out of config files.
 pub fn lookup_var(name: &str, vars: &std::collections::HashMap<String, String>) -> Option<String> {
-    vars.get(name).cloned().or_else(|| GIVEN.get()?.get(name).cloned()).or_else(|| std::env::var(name).ok()).or_else(|| keychain(name))
+    given_var(name, vars).or_else(|| std::env::var(name).ok()).or_else(|| keychain(name))
 }
 
 fn keychain(name: &str) -> Option<String> {

@@ -224,6 +224,92 @@ pub enum Key {
     Home,
     Enter,
     Delete,
+    Tab,
+    Lock,
+    Power,
+    VolumeUp,
+    VolumeDown,
+    /// A key of an Android TV remote: its key code.
+    Remote(u16),
+}
+
+const REMOTE: &[(&str, u16)] = &[
+    ("remote dpad up", 19),
+    ("remote dpad down", 20),
+    ("remote dpad left", 21),
+    ("remote dpad right", 22),
+    ("remote dpad center", 23),
+    ("remote media play pause", 85),
+    ("remote media stop", 86),
+    ("remote media next", 87),
+    ("remote media previous", 88),
+    ("remote media rewind", 89),
+    ("remote media fast forward", 90),
+    ("remote system navigation up", 280),
+    ("remote system navigation down", 281),
+    ("remote button a", 96),
+    ("remote button b", 97),
+    ("remote menu", 82),
+    ("tv input", 178),
+    ("tv input hdmi 1", 243),
+    ("tv input hdmi 2", 244),
+    ("tv input hdmi 3", 245),
+];
+
+impl Key {
+    pub fn parse(name: &str) -> Result<Key> {
+        let n = name.trim().to_lowercase().replace(['_', '-'], " ");
+        Ok(match n.as_str() {
+            "back" => Key::Back,
+            "home" => Key::Home,
+            "enter" | "return" => Key::Enter,
+            "backspace" | "delete" => Key::Delete,
+            "tab" => Key::Tab,
+            "lock" => Key::Lock,
+            "power" => Key::Power,
+            "volume up" => Key::VolumeUp,
+            "volume down" => Key::VolumeDown,
+            _ => match REMOTE.iter().find(|(k, _)| *k == n) {
+                Some((_, code)) => Key::Remote(*code),
+                None => bail!("unknown key `{name}` (back, home, enter, backspace, tab, lock, power, volume up, volume down, remote …)"),
+            },
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Key::Back => "Back",
+            Key::Home => "Home",
+            Key::Enter => "Enter",
+            Key::Delete => "Delete",
+            Key::Tab => "Tab",
+            Key::Lock => "Lock",
+            Key::Power => "Power",
+            Key::VolumeUp => "Volume up",
+            Key::VolumeDown => "Volume down",
+            Key::Remote(c) => REMOTE.iter().find(|(_, code)| code == c).map_or("remote key", |(n, _)| n),
+        }
+    }
+}
+
+/// A value the app is launched with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    Text(String),
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+}
+
+impl std::fmt::Display for Arg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Arg::Text(s) => f.write_str(s),
+            Arg::Bool(b) => write!(f, "{b}"),
+            Arg::Int(n) => write!(f, "{n}"),
+            Arg::Real(n) => write!(f, "{n}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +362,15 @@ pub trait Device: Send {
     fn clear_text(&mut self, chars: usize) -> Result<()>;
     fn press(&mut self, key: Key) -> Result<()>;
     fn launch(&mut self, app: &str, clear_state: bool) -> Result<()>;
+    /// What the next launch tells the app.
+    fn next_launch(&mut self, args: &[(String, Arg)]);
+    /// Film the screen into `to` (an .mp4) until [`Device::stop_recording`], which gives the files written.
+    fn start_recording(&mut self, _to: &std::path::Path) -> Result<()> {
+        bail!("the screen can only be filmed on simulators, emulators and Android devices")
+    }
+    fn stop_recording(&mut self) -> Result<Vec<std::path::PathBuf>> {
+        Ok(vec![])
+    }
     fn stop(&mut self, app: &str) -> Result<()>;
     fn install(&mut self, path: &str) -> Result<()>;
     fn open_link(&mut self, url: &str) -> Result<()>;

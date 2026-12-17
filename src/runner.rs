@@ -28,12 +28,17 @@ pub fn run_flow(s: &mut Session, f: &Flow) -> FlowResult {
 fn run_step(s: &mut Session, a: &Action, label: Option<&str>) -> StepOutcome {
     match a {
         Action::Block(b) => run_block(s, b),
-        Action::Late(l) => match l.resolve(&s.vars) {
+        Action::Late(l) => match l.resolve(&s.live) {
             Ok(steps) => run_steps(s, &steps, label),
             Err(e) => s.perform(&Action::Invalid(l.describe(), format!("{e:#}"))),
         },
         // Set earlier in this run, and nothing has undone them.
         Action::Permissions(p) if s.has_permissions(p) => fine(s, a.describe()),
+        Action::InApp(app, a) => s.in_app(Some(app), a, label.map(str::to_string)),
+        // (These are about the flow's own app, also while it is in another.)
+        Action::Launch { .. } | Action::Stop | Action::ClearState | Action::Permissions(_) if s.is_away() => {
+            s.in_app(None, a, label.map(str::to_string))
+        }
         a => s.perform_labeled(a, label.map(str::to_string)),
     }
 }
@@ -143,6 +148,11 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
             f.setup.as_ref().map(|x| format!("  (from setup \"{x}\")")).unwrap_or_default()
         );
     }
+    if s.cfg.evidence.video {
+        if let Err(e) = s.start_recording(&crate::util::slug(&f.name)) {
+            s.log(&format!("       (no video: {e:#})"));
+        }
+    }
     let mut failed: Option<String> = None;
     let mut ran = 0;
     for (i, a) in f.steps.iter().enumerate().skip(start) {
@@ -198,6 +208,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
     if failed.is_none() && ran > 0 {
         s.flow_evidence();
     }
+    s.end_flow();
     FlowResult { name: f.name.clone(), passed: failed.is_none(), steps: ran, failed_step: failed, mode: "flow".into() }
 }
 

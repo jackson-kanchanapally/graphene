@@ -273,13 +273,22 @@ pub struct Ios {
     log_stream: Option<(std::process::Child, std::path::PathBuf)>,
     /// Data folders looked up, by app (a lookup costs a simctl call).
     containers: std::collections::HashMap<String, std::path::PathBuf>,
+    /// What the next launch passes to the app.
+    next_args: Vec<String>,
+    /// The recording going on, and its file.
+    film: Option<(std::process::Child, std::path::PathBuf)>,
 }
 
 /// Stop a `simctl spawn` so that it also stops what it runs in the simulator: killed outright it leaves that behind,
 /// running for as long as the simulator does.
 fn stop_gently(c: &mut std::process::Child) {
-    let _ = Command::new("kill").args(["-TERM", &c.id().to_string()]).output();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    end_with(c, "-TERM", 2);
+}
+
+/// Send a signal, and wait up to `secs` for the process to end before it is made to.
+fn end_with(c: &mut std::process::Child, signal: &str, secs: u64) {
+    let _ = Command::new("kill").args([signal, &c.id().to_string()]).output();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while std::time::Instant::now() < until {
         if !matches!(c.try_wait(), Ok(None)) {
             return;
@@ -312,6 +321,7 @@ fn leftover_streams(ps: &str, udid: &str) -> Vec<String> {
 
 impl Drop for Ios {
     fn drop(&mut self) {
+        let _ = self.stop_recording();
         if let Some((mut c, p)) = self.log_stream.take() {
             stop_gently(&mut c);
             let _ = std::fs::remove_file(p);
@@ -325,6 +335,8 @@ impl Drop for Ios {
 impl Ios {
     pub fn new(info: DeviceInfo) -> Result<Self> {
         Ok(Self {
+            next_args: vec![],
+            film: None,
             info,
             size: None,
             shot_scale: None,
@@ -575,7 +587,8 @@ fn hid_key(key: Key) -> &'static str {
     match key {
         Key::Enter => "40",
         Key::Delete => "42",
-        Key::Back | Key::Home => "",
+        Key::Tab => "43",
+        _ => "",
     }
 }
 
@@ -697,6 +710,8 @@ impl Device for Ios {
     fn press(&mut self, key: Key) -> Result<()> {
         match key {
             Key::Home => self.idb(&["ui", "button", "HOME"]).map(|_| ()),
+            Key::Lock | Key::Power => self.idb(&["ui", "button", "LOCK"]).map(|_| ()),
+            Key::VolumeUp | Key::VolumeDown | Key::Remote(_) => bail!("the key `{}` can't be pressed on iOS", key.name()),
             Key::Back => {
                 // iOS has no system back: use a nav-bar back button, else the edge swipe.
                 let els = self.hierarchy()?;
@@ -726,15 +741,78 @@ impl Device for Ios {
             let (out_arg, err_arg) = (format!("--stdout={}", console.display()), format!("--stderr={}", console.display()));
             self.console_files.push(console);
             // Prints "<bundle id>: <pid>".
-            let out = self.simctl(&["launch", &out_arg, &err_arg, &self.info.id.clone(), app])?;
+            let udid = self.info.id.clone();
+            let mut cmd = vec!["launch", &out_arg, &err_arg, &udid, app];
+            let args = std::mem::take(&mut self.next_args);
+            cmd.extend(args.iter().map(String::as_str));
+            let out = self.simctl(&cmd)?;
             self.app_pid = out.trim().rsplit(':').next().and_then(|p| p.trim().parse().ok()).map(|pid| (app.to_string(), pid));
             Ok(())
         } else {
             if clear_state {
                 self.clear_data(app)?;
             }
-            self.idb(&["launch", app]).map(|_| ())
+            let args = std::mem::take(&mut self.next_args);
+            let mut cmd = vec!["launch", app];
+            cmd.extend(args.iter().map(String::as_str));
+            self.idb(&cmd).map(|_| ())
         }
+    }
+
+    fn next_launch(&mut self, args: &[(String, super::Arg)]) {
+        // `-name value` is what UserDefaults reads; a yes or no is looked for by its name.
+        self.next_args = args
+            .iter()
+            .flat_map(|(k, v)| {
+                let plain = matches!(v, super::Arg::Bool(_)) || k.starts_with('-');
+                [if plain { k.clone() } else { format!("-{k}") }, v.to_string()]
+            })
+            .collect();
+    }
+
+    fn start_recording(&mut self, to: &std::path::Path) -> Result<()> {
+        use std::io::BufRead;
+        if !self.sim() {
+            bail!("the screen of a physical iPhone can't be filmed");
+        }
+        let mut c = Command::new("xcrun")
+            .args(["simctl", "io", &self.info.id, "recordVideo", "--codec=h264", "--force"])
+            .arg(to)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("failed to run xcrun simctl")?;
+        // It says when the first picture is in. (Read to the end, or it would stop at a full pipe.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(err) = c.stderr.take() {
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut said = String::new();
+        while let Ok(line) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            if line.contains("Recording started") {
+                self.film = Some((c, to.to_path_buf()));
+                return Ok(());
+            }
+            said.push_str(&line);
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+        bail!("the recording did not start: {}", said.trim())
+    }
+
+    fn stop_recording(&mut self) -> Result<Vec<std::path::PathBuf>> {
+        let Some((mut c, to)) = self.film.take() else { return Ok(vec![]) };
+        // (As Ctrl+C: it finishes the file then.)
+        end_with(&mut c, "-INT", 15);
+        if !to.is_file() {
+            bail!("the recording was not written to {}", to.display());
+        }
+        Ok(vec![to])
     }
 
     fn stop(&mut self, app: &str) -> Result<()> {

@@ -5,12 +5,14 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_yaml::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::device::{Key, Setting};
-use crate::expr::{self, Vars};
+use crate::expr::{self, Val, Vars};
 use crate::flow::{Action, Block, Cond, Dir, Flow, Script, get, get_bool, get_str, parse_ms};
+use crate::js::{Done, Job, Js};
 use crate::ui::Selector;
 
 /// How long Maestro waits for an element to act on, to check, and for one that may not be there.
@@ -25,7 +27,17 @@ pub struct Scope {
     pub vars: Vars,
     pub dir: PathBuf,
     pub app: String,
+    /// Variables whose value depends on the run (`env: BUTTON: ${maestro.platform == 'ios' ? … }`): the text, and what
+    /// it was written among.
+    later: HashMap<String, (String, Arc<Scope>)>,
     depth: usize,
+}
+
+/// What exists only while a flow runs: values by name (`maestro.copiedText`, …) and its JavaScript with `output`.
+#[derive(Default)]
+pub struct Live {
+    pub values: Vars,
+    pub js: Js,
 }
 
 /// A command that uses a value only known once the flow runs (`${output.x}`, `${maestro.copiedText}`).
@@ -45,8 +57,13 @@ impl Late {
     }
 
     /// The steps it stands for, now that the flow has run up to it.
-    pub fn resolve(&self, runtime: &Vars) -> Result<Vec<Action>> {
+    pub fn resolve(&self, runtime: &Live) -> Result<Vec<Action>> {
         step(&self.step, &self.scope, Some(runtime))
+    }
+
+    /// The conditions it stands for.
+    pub fn conditions(&self, runtime: &Live) -> Result<Vec<Cond>> {
+        conditions(&command(&self.step)?.1, &self.scope, Some(runtime))
     }
 }
 
@@ -89,8 +106,14 @@ fn load(text: &str, mut scope: Scope, source: Option<&Path>) -> Result<Flow> {
             let Some(k) = k.as_str() else { continue };
             let v = plain(v).with_context(|| format!("env {k} must be a text or a number"))?;
             // `X: ${X || "default"}` sees the value passed in.
-            let v = expand(&v, &scope, None).with_context(|| format!("env {k}"))?;
-            scope.vars.insert(k.into(), v);
+            if uses_run(&v, &scope) {
+                let before = Arc::new(scope.clone());
+                scope.later.insert(k.into(), (v, before));
+            } else {
+                let v = expand(&v, &scope, None).with_context(|| format!("env {k}"))?;
+                scope.later.remove(k);
+                scope.vars.insert(k.into(), v);
+            }
         }
     }
     if get(&head, "url").is_some() {
@@ -102,13 +125,13 @@ fn load(text: &str, mut scope: Scope, source: Option<&Path>) -> Result<Flow> {
     let hook = |name: &str| -> Result<Vec<Action>> {
         match get(&head, name) {
             None | Some(Value::Null) => Ok(vec![]),
-            Some(Value::Sequence(s)) => steps(s, &scope, None),
+            Some(Value::Sequence(s)) => steps(s, &scope),
             Some(one) => step(one, &scope, None),
         }
         .context(name.to_string())
     };
     let mut all = hook("onFlowStart")?;
-    all.extend(steps(&body, &scope, None)?);
+    all.extend(steps(&body, &scope)?);
     let name = source.and_then(Path::file_stem).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "inline flow".into());
     Ok(Flow {
         name: get_str(&head, "name").unwrap_or(name),
@@ -122,11 +145,11 @@ fn load(text: &str, mut scope: Scope, source: Option<&Path>) -> Result<Flow> {
     })
 }
 
-fn steps(list: &[Value], scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
+fn steps(list: &[Value], scope: &Scope) -> Result<Vec<Action>> {
     let mut out = vec![];
     for (i, s) in list.iter().enumerate() {
         let name = || command(s).map(|c| c.0).unwrap_or_default();
-        out.extend(step(s, scope, rt).with_context(|| format!("command {} ({})", i + 1, name()))?);
+        out.extend(step(s, scope, None).with_context(|| format!("command {} ({})", i + 1, name()))?);
     }
     Ok(out)
 }
@@ -160,18 +183,58 @@ fn strings(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-pub fn lookup(name: &str, scope: &Vars, rt: Option<&Vars>) -> Option<String> {
-    rt.and_then(|r| r.get(name).cloned()).or_else(|| {
-        // (`output.x` is never in the environment.)
-        if name.contains('.') { None } else { crate::util::lookup_var(name, scope) }
-    })
+/// A variable's value, if it has one. Names in capitals are also looked for in the environment.
+fn lookup(name: &str, scope: &Scope, rt: Option<&Live>) -> Result<Option<String>> {
+    if let Some(v) = rt.and_then(|r| r.values.get(name)) {
+        return Ok(Some(v.clone()));
+    }
+    if let Some((text, among)) = scope.later.get(name) {
+        return expand(text, among, rt).map(Some);
+    }
+    let shouted = !name.chars().any(|c| c.is_lowercase());
+    Ok(if shouted { crate::util::lookup_var(name, &scope.vars) } else { crate::util::given_var(name, &scope.vars) })
 }
 
-fn expand(s: &str, scope: &Scope, rt: Option<&Vars>) -> Result<String> {
-    expr::expand(s, &|n| lookup(n, &scope.vars, rt))
+/// Run a piece of JavaScript. Before the flow runs (`rt` is none) it has an engine of its own.
+fn javascript(code: &str, file: Option<&Path>, scope: &Scope, rt: Option<&Live>) -> Result<Done> {
+    let mut vars = vec![];
+    for n in expr::names(code) {
+        match lookup(&n, scope, rt)? {
+            Some(v) => vars.push((n, Some(v))),
+            // (Maestro's variables are in capitals; another name is the script's own business.)
+            None if !n.chars().any(char::is_lowercase) => vars.push((n, None)),
+            None => {}
+        }
+    }
+    let value = |k: &str| rt.and_then(|r| r.values.get(k).cloned()).unwrap_or_default();
+    let (copied, platform) = (value("maestro.copiedText"), value("maestro.platform"));
+    let job = Job { code: code.into(), file: file.map(Path::to_path_buf), vars, copied, platform, check: false };
+    match rt {
+        Some(r) => r.js.run(job),
+        None => Js::default().run(job),
+    }
 }
 
-fn expand_all(v: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Value> {
+fn eval(code: &str, scope: &Scope, rt: Option<&Live>) -> Result<Val> {
+    if expr::is_name(code) {
+        let v = lookup(code, scope, rt)?;
+        return Ok(Val { truthy: v.as_ref().is_some_and(|v| !v.is_empty()), missing: v.is_none(), text: v.unwrap_or_default() });
+    }
+    Ok(javascript(code, None, scope, rt)?.val)
+}
+
+impl Script {
+    /// Run it: its value, and what it printed and copied.
+    pub fn run(&self, live: &Live) -> Result<Done> {
+        javascript(&self.code, self.file.as_deref(), &self.scope, Some(live))
+    }
+}
+
+fn expand(s: &str, scope: &Scope, rt: Option<&Live>) -> Result<String> {
+    expr::expand(s, &|e| eval(e, scope, rt))
+}
+
+fn expand_all(v: &Value, scope: &Scope, rt: Option<&Live>) -> Result<Value> {
     Ok(match v {
         Value::String(s) if s.contains("${") => Value::String(expand(s, scope, rt)?),
         Value::Sequence(s) => Value::Sequence(s.iter().map(|x| expand_all(x, scope, rt)).collect::<Result<_>>()?),
@@ -182,15 +245,19 @@ fn expand_all(v: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Value> {
     })
 }
 
-/// Does a text in `v` use a value that only exists once the flow runs?
-fn needs_run(v: &Value) -> bool {
+/// Does a text use something that only exists once the flow runs?
+fn uses_run(s: &str, scope: &Scope) -> bool {
+    let known = ["output", "maestro.", "MAESTRO_DEVICE_UDID"];
+    expr::parts(s).iter().any(|e| known.iter().any(|n| e.contains(n)) || expr::names(e).iter().any(|n| scope.later.contains_key(n)))
+}
+
+/// Does a text in `v` have to be worked out when the flow gets there? (So does a call: it may give something else
+/// each time.)
+fn needs_run(v: &Value, scope: &Scope) -> bool {
     match v {
-        Value::String(s) => {
-            let names = ["output.", "maestro.", "MAESTRO_DEVICE_UDID"];
-            expr::parts(s).iter().any(|e| names.iter().any(|n| e.contains(n)))
-        }
-        Value::Sequence(s) => s.iter().any(needs_run),
-        Value::Mapping(m) => m.values().any(needs_run),
+        Value::String(s) => uses_run(s, scope) || expr::parts(s).iter().any(|e| e.contains('(')),
+        Value::Sequence(s) => s.iter().any(|x| needs_run(x, scope)),
+        Value::Mapping(m) => m.values().any(|x| needs_run(x, scope)),
         _ => false,
     }
 }
@@ -208,22 +275,50 @@ fn own_part(v: &Value) -> (Value, serde_yaml::Mapping) {
     (Value::Mapping(own), kept)
 }
 
-fn script(code: &str, scope: &Scope) -> Script {
+fn script(code: &str, scope: &Scope) -> Result<Script> {
     let t = code.trim();
-    let inner = t.strip_prefix("${").and_then(|x| x.strip_suffix('}')).unwrap_or(t);
-    Script { code: inner.trim().to_string(), vars: Arc::new(scope.vars.clone()) }
+    let inner = t.strip_prefix("${").and_then(|x| x.strip_suffix('}')).unwrap_or(t).trim();
+    crate::js::check(inner, None)?;
+    Ok(Script { code: inner.to_string(), file: None, scope: Arc::new(scope.clone()) })
 }
 
-fn conditions(v: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Cond>> {
+/// `runScript`: a JavaScript file, next to the flow.
+fn script_file(val: &Value, scope: &Scope) -> Result<Script> {
+    let name = val.as_str().map(str::to_string).or_else(|| get_str(val, "file")).context("`file` is needed")?;
+    let path = scope.dir.join(&name);
+    let code = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    crate::js::check(&code, Some(&path))?;
+    let mut inner = scope.clone();
+    give_env(val, &mut inner);
+    Ok(Script { code, file: Some(path), scope: Arc::new(inner) })
+}
+
+/// The `env` of a command that runs something, for what it runs.
+fn give_env(val: &Value, scope: &mut Scope) {
+    for (k, v) in get(val, "env").and_then(Value::as_mapping).into_iter().flatten() {
+        let k = plain(k).unwrap_or_default();
+        scope.later.remove(&k);
+        scope.vars.insert(k, plain(v).unwrap_or_default());
+    }
+}
+
+/// Conditions are worked out each time they are asked: `rt` is for when that is now.
+fn conditions(v: &Value, scope: &Scope, rt: Option<&Live>) -> Result<Vec<Cond>> {
     let Value::Mapping(m) = v else { bail!("a condition has `visible`, `notVisible`, `platform` or `true`") };
     let mut out = vec![];
     for (k, x) in m {
         let key = plain(k).unwrap_or_default();
+        if rt.is_none() && key != "true" && needs_run(x, scope) {
+            let one: serde_yaml::Mapping = [(k.clone(), x.clone())].into_iter().collect();
+            let step: serde_yaml::Mapping = [(Value::String("when".into()), Value::Mapping(one))].into_iter().collect();
+            out.push(Cond::Late(Box::new(Late { step: Value::Mapping(step), scope: Arc::new(scope.clone()) })));
+            continue;
+        }
         out.push(match key.as_str() {
             "visible" => Cond::Visible(selector(&expand_all(x, scope, rt)?)?),
             "notVisible" => Cond::NotVisible(selector(&expand_all(x, scope, rt)?)?),
             "platform" => Cond::Platform(expand(&plain(x).unwrap_or_default(), scope, rt)?.to_lowercase()),
-            "true" => Cond::True(script(&plain(x).unwrap_or_default(), scope)),
+            "true" => Cond::True(script(&plain(x).unwrap_or_default(), scope)?),
             "label" => continue,
             o => bail!("unknown condition `{o}`"),
         });
@@ -281,6 +376,7 @@ fn selector(v: &Value) -> Result<Selector> {
                 let list = x.as_sequence().context("`containsDescendants` is a list")?;
                 s.has.extend(list.iter().map(selector).collect::<Result<Vec<_>>>()?);
             }
+            "traits" => s.traits = txt()?.split([' ', ',']).filter(|t| !t.is_empty()).map(str::to_string).collect(),
             "width" => size.0 = Some(int()?),
             "height" => size.1 = Some(int()?),
             "tolerance" => size.2 = int()?,
@@ -338,18 +434,14 @@ fn permissions(v: Option<&Value>) -> Result<Action> {
 }
 
 /// The commands a `runFlow`, `repeat` or `retry` runs: its list, or the flow in its file.
-fn nested(val: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
+fn nested(val: &Value, scope: &Scope) -> Result<Vec<Action>> {
     let mut inner = Scope { depth: scope.depth + 1, ..scope.clone() };
     if inner.depth > MAX_DEPTH {
         bail!("flows run each other without end");
     }
-    if let Some(Value::Mapping(m)) = get(val, "env") {
-        for (k, v) in m {
-            inner.vars.insert(plain(k).unwrap_or_default(), plain(v).unwrap_or_default());
-        }
-    }
+    give_env(val, &mut inner);
     if let Some(list) = get(val, "commands").and_then(Value::as_sequence) {
-        return steps(list, &inner, rt);
+        return steps(list, &inner);
     }
     let file = val.as_str().map(str::to_string).or_else(|| get_str(val, "file")).context("`file` or `commands` is needed")?;
     let path = scope.dir.join(&file);
@@ -361,11 +453,11 @@ fn nested(val: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> 
 }
 
 /// One command as graphene steps. `rt`: the values set while the flow runs, when it does.
-fn step(raw: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
+fn step(raw: &Value, scope: &Scope, rt: Option<&Live>) -> Result<Vec<Action>> {
     let (name, raw_val) = command(raw)?;
     let (own, kept) = own_part(&raw_val);
     let js = matches!(name.as_str(), "evalScript" | "assertTrue");
-    if rt.is_none() && !js && (needs_run(&own) || name == "pasteText") {
+    if rt.is_none() && !js && (needs_run(&own, scope) || name == "pasteText") {
         return Ok(vec![Action::Late(Box::new(Late { step: raw.clone(), scope: Arc::new(scope.clone()) }))]);
     }
     let mut val = if js { own } else { expand_all(&own, scope, rt)? };
@@ -375,34 +467,36 @@ fn step(raw: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
     let timeout = get(&val, "timeout").and_then(parse_ms);
     let number = |k: &str| get(&val, k).and_then(plain).and_then(|s| s.trim().parse::<f64>().ok()).map(|n| n.max(0.0) as u64);
     let text = || val.as_str().map(str::to_string).or_else(|| plain(&val));
+    // Commands about an app may name another than the flow's own.
+    let named = text().or_else(|| get_str(&val, "appId")).filter(|a| *a != scope.app);
+    let other = |a: Action| match &named {
+        Some(app) => Action::InApp(app.clone(), Box::new(a)),
+        None => a,
+    };
     let a = match name.as_str() {
         "launchApp" => {
-            let app = text().or_else(|| get_str(&val, "appId"));
-            if let Some(app) = app.filter(|a| *a != scope.app) {
-                bail!("opening another app ({app}) is not supported: a flow tests one app");
-            }
-            if get(&val, "arguments").is_some() {
-                bail!("launch `arguments` are not supported");
-            }
             let mut out = vec![];
             if get_bool(&val, "stopApp") != Some(false) {
-                out.push(Action::Stop);
+                out.push(other(Action::Stop));
             }
             if get_bool(&val, "clearKeychain") == Some(true) {
                 out.push(Action::ClearKeychain);
             }
             if get_bool(&val, "clearState") == Some(true) {
-                out.push(Action::ClearState);
+                out.push(other(Action::ClearState));
             }
             // (Maestro allows everything unless told otherwise.)
-            out.push(permissions(get(&val, "permissions"))?);
-            out.push(Action::Launch { clear_state: false });
+            out.push(other(permissions(get(&val, "permissions"))?));
+            if let Some(args) = get(&val, "arguments") {
+                out.push(Action::Arguments(crate::flow::arguments(args)?));
+            }
+            out.push(other(Action::Launch { clear_state: false }));
             return Ok(wrap(out, &val, false));
         }
-        "stopApp" | "killApp" => Action::Stop,
-        "clearState" => Action::ClearState,
+        "stopApp" | "killApp" => other(Action::Stop),
+        "clearState" => other(Action::ClearState),
         "clearKeychain" => Action::ClearKeychain,
-        "setPermissions" => permissions(get(&val, "permissions"))?,
+        "setPermissions" => other(permissions(get(&val, "permissions"))?),
         "tapOn" | "doubleTapOn" | "longPressOn" => {
             let target = selector(&val)?;
             let delay = number("delay").unwrap_or(100);
@@ -418,11 +512,11 @@ fn step(raw: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
             let len = get(&val, "length").and_then(parse_ms).unwrap_or(8) as usize;
             typed(random(n, len).with_context(|| format!("`{n}` is not supported"))?, &raw_val)
         }
-        "pasteText" => typed(lookup("maestro.copiedText", &scope.vars, rt).context("nothing was copied (copyTextFrom)")?, &raw_val),
+        "pasteText" => typed(lookup("maestro.copiedText", scope, rt)?.context("nothing was copied (copyTextFrom)")?, &raw_val),
         "setClipboard" => {
             let t = text().or_else(|| get_str(&val, "text")).context("a text is needed")?;
-            let quoted = t.replace('\\', "\\\\").replace('\'', "\\'");
-            Action::Script(script(&format!("maestro.copiedText = '{quoted}'"), scope))
+            let quoted = serde_json::to_string(&t)?;
+            Action::Script(script(&format!("maestro.copiedText = {quoted}"), scope)?)
         }
         "copyTextFrom" => Action::CopyText(selector(&val)?),
         "eraseText" => {
@@ -431,14 +525,8 @@ fn step(raw: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
         }
         "hideKeyboard" => Action::HideKeyboard,
         "pressKey" => {
-            let key = text().or_else(|| get_str(&val, "key")).unwrap_or_default().to_lowercase();
-            Action::Press(match key.as_str() {
-                "home" => Key::Home,
-                "enter" => Key::Enter,
-                "backspace" => Key::Delete,
-                "back" => Key::Back,
-                o => bail!("the key `{o}` is not supported (home, enter, backspace, back)"),
-            })
+            let key = text().or_else(|| get_str(&val, "key")).unwrap_or_default();
+            Action::Press(Key::parse(&key)?)
         }
         "back" => Action::Press(Key::Back),
         "scroll" => Action::SwipePoints { from: point("50%,50%"), to: point("50%,10%"), ms: 400 },
@@ -475,12 +563,50 @@ fn step(raw: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
         "waitForAnimationToEnd" => Action::WaitStill(timeout.unwrap_or(15_000)),
         "assertTrue" => {
             let code = text().or_else(|| get(&val, "condition").and_then(plain)).context("a condition is needed")?;
-            Action::Check(script(&code, scope))
+            Action::Check(script(&code, scope)?)
         }
-        "evalScript" => Action::Script(script(&text().or_else(|| get_str(&val, "script")).context("a script is needed")?, scope)),
+        "runScript" => {
+            let when = get(&val, "when").map(|w| conditions(w, scope, None)).transpose()?.unwrap_or_default();
+            let run = Action::Script(script_file(&val, scope)?);
+            if when.is_empty() { run } else { Action::Block(Box::new(Block { steps: vec![run], when, ..Default::default() })) }
+        }
+        "evalScript" => Action::Script(script(&text().or_else(|| get_str(&val, "script")).context("a script is needed")?, scope)?),
         "takeScreenshot" => {
             let n = text().or_else(|| get_str(&val, "path"));
-            Action::Screenshot(n)
+            match get(&val, "cropOn") {
+                Some(c) => Action::ScreenshotOf(n.context("`path` is needed")?, selector(c)?),
+                None => Action::Screenshot(n),
+            }
+        }
+        "assertScreenshot" => {
+            let path = text().or_else(|| get_str(&val, "path")).context("`path` is needed")?;
+            let least =
+                match get(&val, "thresholdPercentage") {
+                    None => 95.0,
+                    Some(t) => {
+                        let t = plain(t).unwrap_or_default();
+                        t.trim().parse::<f64>().ok().filter(|n| (0.0..=100.0).contains(n)).with_context(|| {
+                            format!("invalid thresholdPercentage for assertScreenshot: `{t}` is not a number from 0 to 100")
+                        })?
+                    }
+                };
+            let crop = get(&val, "cropOn").map(selector).transpose()?;
+            Action::SameScreenshot { path: std::path::absolute(scope.dir.join(path))?, crop, least }
+        }
+        "startRecording" => Action::Record(Some(text().or_else(|| get_str(&val, "path")).context("`path` is needed")?)),
+        "stopRecording" => Action::Record(None),
+        "toggleAirplaneMode" => Action::ToggleNetwork,
+        "travel" => {
+            let mut points = vec![];
+            for p in strings(get(&val, "points")) {
+                let at = p.split_once(',').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)));
+                points.push(at.with_context(|| format!("`{p}` is not a latitude and a longitude"))?);
+            }
+            if points.len() < 2 {
+                bail!("`points` needs two or more places");
+            }
+            let speed = number("speed").filter(|s| *s > 0).context("`speed` (metres a second) is needed")?;
+            Action::Travel { points, speed: speed as f64 }
         }
         "openLink" => Action::OpenLink(text().or_else(|| get_str(&val, "link")).context("a link is needed")?),
         "setOrientation" => {
@@ -517,18 +643,17 @@ fn step(raw: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
         }
         // graphene's own checks look for the same: cut-off and overlapping text, placeholders, blank screens…
         "assertNoDefectsWithAI" => Action::CheckUi,
-        "startRecording" | "stopRecording" => Action::Note(format!("{name}: graphene does not record video")),
         "runFlow" => {
-            let when = get(&val, "when").map(|w| conditions(w, scope, rt)).transpose()?.unwrap_or_default();
+            let when = get(&val, "when").map(|w| conditions(w, scope, None)).transpose()?.unwrap_or_default();
             let label = get_str(&val, "label").or_else(text).or_else(|| get_str(&val, "file"));
-            let b = Block { steps: nested(&val, scope, rt)?, when, label, ..Default::default() };
+            let b = Block { steps: nested(&val, scope)?, when, label, ..Default::default() };
             return Ok(wrap(vec![Action::Block(Box::new(b))], &val, true));
         }
         "repeat" => {
             let b = Block {
-                steps: nested(&val, scope, rt)?,
+                steps: nested(&val, scope)?,
                 times: number("times").map(|n| n as u32),
-                whilst: get(&val, "while").map(|w| conditions(w, scope, rt)).transpose()?.unwrap_or_default(),
+                whilst: get(&val, "while").map(|w| conditions(w, scope, None)).transpose()?.unwrap_or_default(),
                 label: get_str(&val, "label"),
                 ..Default::default()
             };
@@ -539,10 +664,9 @@ fn step(raw: &Value, scope: &Scope, rt: Option<&Vars>) -> Result<Vec<Action>> {
         }
         "retry" => {
             let retries = number("maxRetries").unwrap_or(1).min(3) as u32;
-            let b = Block { steps: nested(&val, scope, rt)?, retries, label: get_str(&val, "label"), ..Default::default() };
+            let b = Block { steps: nested(&val, scope)?, retries, label: get_str(&val, "label"), ..Default::default() };
             return Ok(wrap(vec![Action::Block(Box::new(b))], &val, true));
         }
-        "runScript" => bail!("graphene does not run JavaScript files"),
         o => bail!("the command `{o}` is not supported"),
     };
     let optional_by_default = name == "assertNoDefectsWithAI";
@@ -727,6 +851,17 @@ mod tests {
             ("- tapOn:\n    text: Delete\n    below: Order 7", "Tap \"Delete\" below (\"Order 7\")"),
             ("- tapOn:\n    point: 50%, 20%", "Tap point(50%, 20%)"),
             ("- tapOn:\n    text: Add\n    repeat: 3", "Tap \"Add\" 3 times"),
+            ("- launchApp: com.other", "Stop app (com.other); Permissions: all allow (com.other); Launch app (com.other)"),
+            (
+                "- launchApp:\n    arguments: { mock: true, count: 3 }",
+                "Stop app; Permissions: all allow; Launch with mock: true, count: 3; Launch app",
+            ),
+            ("- stopApp: com.other", "Stop app (com.other)"),
+            ("- stopApp: com.example", "Stop app"),
+            ("- pressKey: volume up", "Press Volume up"),
+            ("- assertScreenshot: home.png", "Verify the screen looks like home.png"),
+            ("- startRecording: login", "Start recording \"login\""),
+            ("- tapOn:\n    traits: square\n    rightOf: Home", "Tap right of (\"Home\") any square"),
             ("- doubleTapOn: Photo", "Double-tap \"Photo\""),
             ("- inputText: 250", "Type \"250\""),
             ("- eraseText", "Erase up to 50 characters"),
@@ -748,13 +883,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "js")]
     fn says_what_it_cannot_do() {
         for (cmd, name) in [
             ("- runScript: login.js", "runScript"),
             ("- travel: {}", "travel"),
             ("- tapOn: { css: \".x\" }", "css"),
-            ("- launchApp: com.other", "com.other"),
-            ("- pressKey: volume up", "volume up"),
+            ("- pressKey: escape", "escape"),
+            ("- evalScript: ${output.x = }", "evalScript"),
+            ("- assertScreenshot: { path: a.png, thresholdPercentage: most }", "thresholdPercentage"),
+            ("- travel: { points: [\"1,2\", \"here\"], speed: 5 }", "here"),
             ("- tapOn: {}", "selector"),
             ("- repeat: { commands: [back] }", "times"),
             ("- inputText: ${NO_SUCH_VARIABLE_HERE}", "NO_SUCH_VARIABLE_HERE"),
@@ -766,6 +904,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "js")]
     fn runs_other_flows_with_their_variables_and_hooks() {
         let login = "appId: com.example\nenv:\n  ROLE: ${ROLE || 'guest'}\n---\n- tapOn: ${ROLE}\n- runFlow: deep/more.yaml\n";
         let dir = folder(
@@ -792,15 +931,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "js")]
     fn values_of_the_run_wait_for_it() {
         let steps = one("- copyTextFrom: { id: total }\n- inputText: ${'Paid ' + maestro.copiedText}\n- pasteText\n- assertTrue: ${maestro.copiedText == '250'}").unwrap();
-        let rt = Vars::from([("maestro.copiedText".to_string(), "250".to_string())]);
+        let rt = Live { values: Vars::from([("maestro.copiedText".to_string(), "250".to_string())]), js: Js::default() };
         let typed = |a: &Action| {
             let Action::Late(l) = a else { panic!("{a:?}") };
             l.resolve(&rt).unwrap()[0].describe()
         };
         assert_eq!((typed(&steps[1]), typed(&steps[2])), ("Type \"Paid 250\"".into(), "Type \"250\"".into()));
         assert!(matches!(&steps[3], Action::Check(s) if s.code == "maestro.copiedText == '250'"));
+    }
+
+    #[test]
+    #[cfg(feature = "js")]
+    fn runs_scripts_and_shares_what_they_set() {
+        let dir = folder(
+            "scripts",
+            &[
+                (
+                    "a.yaml",
+                    "appId: com.example\nenv:\n  NAME: john\n  BUTTON: \"${maestro.platform == 'ios' ? 'Done' : 'OK'}\"\n---\n\
+                     - runScript: { file: js/user.js, env: { AGE: 41 } }\n- inputText: ${output.user.name + (output.user.age + 1)}\n\
+                     - tapOn: ${BUTTON}\n- runFlow:\n    when: { visible: \"${output.user.name}\" }\n    commands:\n      \
+                     - evalScript: ${output.user.name = 'X'}\n      - tapOn: ${output.user.name}\n",
+                ),
+                ("js/user.js", "const age = Number(AGE)\noutput.user = { name: NAME.toUpperCase(), age }\n"),
+                ("gone.yaml", "appId: com.example\n---\n- runScript: js/none.js\n"),
+                ("wrong.yaml", "appId: com.example\n---\n- runScript: js/wrong.js\n"),
+                ("js/wrong.js", "output.x = {\n"),
+            ],
+        );
+        let load = |n: &str| parse(&std::fs::read_to_string(dir.join(n)).unwrap(), Some(&dir.join(n)));
+        let f = load("a.yaml").unwrap();
+        let values = Vars::from([("maestro.platform".to_string(), "ios".to_string())]);
+        let live = Live { values, js: Js::default() };
+        let Action::Script(x) = &f.steps[0] else { panic!("{:?}", f.steps[0]) };
+        assert_eq!(f.steps[0].describe(), "Run user.js");
+        x.run(&live).unwrap();
+        let late = |a: &Action| {
+            let Action::Late(l) = a else { panic!("{a:?}") };
+            l.resolve(&live).unwrap()[0].describe()
+        };
+        assert_eq!((late(&f.steps[1]), late(&f.steps[2])), ("Type \"JOHN42\"".into(), "Tap \"Done\"".into()));
+        // Conditions and the steps under them are worked out when the flow gets to them.
+        let Action::Block(b) = &f.steps[3] else { panic!("{:?}", f.steps[3]) };
+        let Cond::Late(c) = &b.when[0] else { panic!("{:?}", b.when) };
+        assert_eq!(c.conditions(&live).unwrap()[0].describe(), "\"JOHN\" is visible");
+        let Action::Script(x) = &b.steps[0] else { panic!("{:?}", b.steps) };
+        x.run(&live).unwrap();
+        assert_eq!(late(&b.steps[1]), "Tap \"X\"");
+        assert!(format!("{:#}", load("gone.yaml").unwrap_err()).contains("none.js"));
+        assert!(format!("{:#}", load("wrong.yaml").unwrap_err()).contains("wrong.js"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

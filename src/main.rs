@@ -17,6 +17,7 @@ mod findings;
 mod flow;
 mod flowreport;
 mod integrate;
+mod js;
 mod maestro;
 mod map;
 mod matrix;
@@ -139,6 +140,9 @@ enum Cmd {
         /// Not the flows with one of these `tags`
         #[arg(long, value_delimiter = ',')]
         exclude_tags: Vec<String>,
+        /// Take the pictures that `compare_screenshot` / `assertScreenshot` compare with anew, instead of comparing.
+        #[arg(long)]
+        update_screenshots: bool,
         #[command(flatten)]
         opts: RunOpts,
     },
@@ -284,7 +288,7 @@ enum Cmd {
 
 fn main() {
     // ring keeps the binary small and needs no C toolchain (aws-lc-rs would).
-    #[cfg(any(feature = "ai", feature = "proxy"))]
+    #[cfg(any(feature = "ai", feature = "proxy", feature = "js"))]
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
@@ -507,6 +511,10 @@ fn real_main(cli: Cli) -> Result<i32> {
     // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
     if let Cmd::Run { env, .. } = &cli.cmd {
         util::give_vars(env)?;
+    }
+    if let Cmd::Run { update_screenshots: true, .. } = &cli.cmd {
+        // SAFETY: no other thread has been started yet. (The environment, for the runs `--split` starts.)
+        unsafe { std::env::set_var(session::RENEW_SCREENSHOTS, "1") };
     }
     if let Cmd::Run { split: true, opts, paths, variants, tags, exclude_tags, .. } = &cli.cmd {
         if std::env::var_os(queue::ENV).is_none() {

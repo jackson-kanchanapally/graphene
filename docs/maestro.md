@@ -17,25 +17,43 @@ Maestro and graphene flows can sit in the same project. A file is read as a Maes
 
 | | |
 |---|---|
-| **App** | `launchApp` (`clearState`, `clearKeychain`, `stopApp`, `permissions`), `stopApp`, `killApp`, `clearState`, `clearKeychain`, `setPermissions`, `openLink` |
-| **Touch** | `tapOn` (`repeat`, `delay`, `point`, also inside an element), `doubleTapOn`, `longPressOn`, `swipe` (direction, points, `from` an element), `scroll`, `scrollUntilVisible`, `back`, `pressKey` (home, enter, backspace, back) |
+| **App** | `launchApp` (`appId`, `arguments`, `clearState`, `clearKeychain`, `stopApp`, `permissions`), `stopApp`, `killApp`, `clearState`, `clearKeychain`, `setPermissions`, `openLink` |
+| **Touch** | `tapOn` (`repeat`, `delay`, `point`, also inside an element), `doubleTapOn`, `longPressOn`, `swipe` (direction, points, `from` an element), `scroll`, `scrollUntilVisible`, `back`, `pressKey` (all of Maestro's keys; volume and TV remote keys on Android only) |
 | **Text** | `inputText`, `inputRandomText` / `Number` / `Email` / `PersonName` / `CityName` / `CountryName` / `ColorName`, `eraseText`, `copyTextFrom`, `pasteText`, `setClipboard`, `hideKeyboard` |
-| **Checks and waits** | `assertVisible`, `assertNotVisible`, `assertTrue`, `extendedWaitUntil`, `waitForAnimationToEnd`, `takeScreenshot`, `assertNoDefectsWithAI` (runs graphene's own checks, without a model) |
+| **Checks and waits** | `assertVisible`, `assertNotVisible`, `assertTrue`, `extendedWaitUntil`, `waitForAnimationToEnd`, `takeScreenshot`, `assertScreenshot` (`cropOn`, `thresholdPercentage`), `startRecording`, `stopRecording`, `assertNoDefectsWithAI` (runs graphene's own checks, without a model) |
 | **Flow control** | `runFlow` (file or `commands`, `env`, `when`), `repeat` (`times`, `while`), `retry`, `evalScript`, `optional`, `label`, `onFlowStart`, `onFlowComplete` |
-| **Device** | `setLocation`, `setOrientation`, `setAirplaneMode` (through the capture proxy), `addMedia` |
-| **Selectors** | `text` and `id` (regular expressions), `index`, `point`, `enabled`, `checked`, `selected`, `focused`, `above`, `below`, `leftOf`, `rightOf`, `childOf`, `containsChild`, `containsDescendants`, `width`, `height`, `tolerance` |
+| **JavaScript** | `runScript` (`env`, `when`), `evalScript`, any expression in `${…}`, `output` (functions too), `http`, `json()`, `console.log`, `maestro.copiedText`, `maestro.platform`, and the common kinds of `faker` data |
+| **Device** | `setLocation`, `travel`, `setOrientation`, `setAirplaneMode`, `toggleAirplaneMode` (through the capture proxy), `addMedia` |
+| **Selectors** | `text` and `id` (regular expressions), `index`, `point`, `enabled`, `checked`, `selected`, `focused`, `above`, `below`, `leftOf`, `rightOf`, `childOf`, `containsChild`, `containsDescendants`, `width`, `height`, `tolerance`, `traits` |
 | **Workspace** | `config.yaml`: `flows` patterns, `includeTags`, `excludeTags`, `executionOrder.flowsOrder` |
 | **Variables** | `env`, `-e`, the process environment, `${X \|\| "default"}`, `output.x`, `maestro.copiedText`, `maestro.platform`, `MAESTRO_FILENAME`, `MAESTRO_DEVICE_UDID` |
 
 ## What does not
 
-A flow that uses one of these is refused with the name of the command, before its first step runs:
+A flow that uses one of these is refused with the name of the command, before its first step runs (so is one with a mistake in its JavaScript):
 
-- `runScript` and JavaScript beyond expressions (comparisons, `&&`, `||`, `? :`, `+`, and common string methods work; `http`, `json()`, loops and functions do not). An API call that prepares test data belongs in a script that runs before graphene.
-- Launching a second app, launch `arguments`, `travel`, `toggleAirplaneMode`, `assertScreenshot`, `assertWithAI`, `extractTextWithAI`, the `css` and `traits` selectors, hardware keys other than those above.
+- `assertWithAI`, `extractTextWithAI`, the `css` selector.
 - Websites (`url:`).
 
-`startRecording` and `stopRecording` are skipped with a note: graphene does not record video.
+On a physical iPhone the screen cannot be filmed and app data, permissions and the keychain cannot be changed; such a step fails and says so.
+
+## Scripts
+
+Each `runScript` file runs on its own; what it puts on `output` is there for the rest of the flow, including functions. A script may take up to two minutes, and an HTTP request up to one. `faker` covers names, internet, address, number, phone, finance, company, lorem, commerce and a few more; a kind it does not know is an error that names it.
+
+## Comparing with a picture
+
+`assertScreenshot` looks for the picture next to the flow (`path` is relative to it). Take the pictures once, look at them, and commit them:
+
+```sh
+graphene run .maestro/ --update-screenshots
+```
+
+Later runs compare with them. The screen gets 3 s to look right, and when it does not, the step's screenshot shows what differs in red. Pictures belong to one kind of device: `path: "shots/${maestro.platform}-home.png"` keeps a set for each platform.
+
+## Video
+
+`startRecording: name` films until `stopRecording`, or until the flow ends, into `videos/name.mp4` of the run's folder. `evidence.video: true` in the [configuration](configuration.md) films every flow.
 
 ## What is different
 

@@ -171,7 +171,28 @@ impl Drop for HierarchyServer {
     }
 }
 
+/// Where recordings are kept on the device until they are fetched.
+const FILMS: &str = "/sdcard/graphene-recording";
+
+/// A launch argument as `am start` takes it.
+fn extra(name: &str, v: &super::Arg) -> String {
+    use super::Arg;
+    let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let kind = match v {
+        Arg::Text(_) => "--es",
+        Arg::Bool(_) => "--ez",
+        Arg::Int(n) if i32::try_from(*n).is_ok() => "--ei",
+        Arg::Int(_) => "--el",
+        Arg::Real(_) => "--ed",
+    };
+    format!(" {kind} {} {}", q(name), q(&v.to_string()))
+}
+
 pub struct Android {
+    /// What the next launch passes to the app, as options of `am start`.
+    next_args: String,
+    /// The recording going on, and the file it is for.
+    film: Option<(std::process::Child, std::path::PathBuf)>,
     info: DeviceInfo,
     adb: String,
     size: Option<(i32, i32)>,
@@ -193,6 +214,8 @@ pub struct Android {
 impl Android {
     pub fn new(info: DeviceInfo) -> Result<Self> {
         Ok(Self {
+            next_args: String::new(),
+            film: None,
             info,
             adb: adb_bin(),
             size: None,
@@ -598,6 +621,11 @@ impl Device for Android {
             Key::Home => 3,
             Key::Enter => 66,
             Key::Delete => 67,
+            Key::Tab => 61,
+            Key::Lock | Key::Power => 26,
+            Key::VolumeUp => 24,
+            Key::VolumeDown => 25,
+            Key::Remote(code) => i32::from(code),
         };
         self.shell(&format!("input keyevent {code}")).map(|_| ())
     }
@@ -615,11 +643,19 @@ impl Device for Android {
         }
         if let Some(name) = self.launchers.get(app).filter(|n| !n.is_empty()) {
             let start = "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000";
-            let out = self.shell(&format!("{start} -n '{name}' 2>&1; true"))?;
+            let mut out = self.shell(&format!("{start} -n '{name}'{} 2>&1; true", self.next_args))?;
+            if out.contains("Unknown option: --ed") {
+                // (Older Android versions only know the smaller kind of number.)
+                out = self.shell(&format!("{start} -n '{name}'{} 2>&1; true", self.next_args.replace(" --ed ", " --ef ")))?;
+            }
             if !out.contains("Error") && !out.contains("Exception") {
+                self.next_args.clear();
                 self.note_pid(app);
                 return Ok(());
             }
+        }
+        if !std::mem::take(&mut self.next_args).is_empty() {
+            bail!("could not launch {app} with arguments: it names no first screen to start");
         }
         let out = self.shell(&format!("monkey -p {app} -c android.intent.category.LAUNCHER 1"))?;
         if out.contains("No activities found") || out.contains("monkey aborted") {
@@ -627,6 +663,73 @@ impl Device for Android {
         }
         self.note_pid(app);
         Ok(())
+    }
+
+    fn next_launch(&mut self, args: &[(String, super::Arg)]) {
+        self.next_args = args.iter().map(|(k, v)| extra(k, v)).collect();
+    }
+
+    fn start_recording(&mut self, to: &std::path::Path) -> Result<()> {
+        self.shell(&format!("pkill -INT screenrecord; rm -rf {FILMS}; mkdir {FILMS}"))?;
+        // One recording ends after three minutes by itself: another one follows, until it is told to stop. (It runs under
+        // this call, so that it ends with graphene whatever happens.)
+        let film = format!(
+            "i=1; while [ -d {FILMS} ] && [ ! -e {FILMS}/stop ] && [ $i -lt 100 ]; do \
+             screenrecord --bit-rate 4000000 {FILMS}/$i.mp4 || sleep 1; i=$((i+1)); done"
+        );
+        let mut c = Command::new(&self.adb)
+            .args(["-s", &self.info.id, "shell", &film])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to run adb")?;
+        for _ in 0..50 {
+            if self.shell(&format!("ls {FILMS}"))?.contains(".mp4") {
+                self.film = Some((c, to.to_path_buf()));
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+        let _ = self.shell(&format!("rm -rf {FILMS}"));
+        bail!("the recording did not start (does this device have `screenrecord`?)")
+    }
+
+    fn stop_recording(&mut self) -> Result<Vec<std::path::PathBuf>> {
+        let Some((mut c, to)) = self.film.take() else { return Ok(vec![]) };
+        // (As Ctrl+C: it finishes the file, then ends.)
+        self.shell(&format!("touch {FILMS}/stop; pkill -INT screenrecord; true"))?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while matches!(c.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+        let list = self.shell(&format!("ls {FILMS}"))?;
+        let mut parts: Vec<u32> = list.split_whitespace().filter_map(|f| f.strip_suffix(".mp4")?.parse().ok()).collect();
+        parts.sort_unstable();
+        let mut out = vec![];
+        for n in parts {
+            let file = if n == 1 {
+                to.clone()
+            } else {
+                to.with_file_name(format!("{}-{n}.mp4", to.file_stem().unwrap_or_default().to_string_lossy()))
+            };
+            self.raw(&["pull", &format!("{FILMS}/{n}.mp4"), &file.to_string_lossy()])?;
+            // (One cut off before its first picture.)
+            if std::fs::metadata(&file).is_ok_and(|m| m.len() == 0) {
+                let _ = std::fs::remove_file(&file);
+                continue;
+            }
+            out.push(file);
+        }
+        let _ = self.shell(&format!("rm -rf {FILMS}"));
+        if out.is_empty() {
+            bail!("the device recorded nothing");
+        }
+        Ok(out)
     }
 
     fn stop(&mut self, app: &str) -> Result<()> {
@@ -984,5 +1087,13 @@ mod tests {
     #[test]
     fn escapes_text() {
         assert_eq!(escape_input("a b'c"), "a%sb'\\''c");
+    }
+
+    #[test]
+    fn launch_arguments_are_typed_and_quoted() {
+        use crate::device::Arg;
+        assert_eq!(extra("who", &Arg::Text("it's $HOME".into())), r" --es 'who' 'it'\''s $HOME'");
+        assert_eq!(extra("on", &Arg::Bool(true)) + &extra("n", &Arg::Int(3)), " --ez 'on' 'true' --ei 'n' '3'");
+        assert_eq!(extra("n", &Arg::Int(5_000_000_000)), " --el 'n' '5000000000'");
     }
 }

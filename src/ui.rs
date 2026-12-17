@@ -41,6 +41,8 @@ pub struct Selector {
     pub has: Vec<Selector>,
     /// Width, height and how far off each may be.
     pub size: Option<(Option<i32>, Option<i32>, i32)>,
+    /// `text` (has any), `long-text` (200 characters or more), `square`.
+    pub traits: Vec<String>,
     /// Where in the element to touch it ("90%,50%" or "10,10") instead of its middle.
     pub offset: Option<String>,
     /// Internal: free-form shorthand.
@@ -118,6 +120,7 @@ impl Selector {
         for h in &self.has {
             parts.push(format!("containing ({})", h.describe()));
         }
+        parts.extend(self.traits.iter().map(|t| format!("any {t}")));
         if let Some((w, h, _)) = self.size {
             let n = |v: Option<i32>| v.map_or("any".to_string(), |v| v.to_string());
             parts.push(format!("{}x{}", n(w), n(h)));
@@ -206,7 +209,14 @@ fn fits(e: &Element, sel: &Selector, els: &[Element], screen: (i32, i32)) -> boo
             && !els.iter().any(|x| x.focused)
             && els.iter().filter(|x| x.editable && visible(x, screen)).count() == 1;
     let near = |v: i32, want: Option<i32>, off: i32| want.is_none_or(|w| (v - w).abs() <= off);
-    flag(sel.enabled, e.enabled)
+    let is = |t: &String| match t.as_str() {
+        "text" => !e.text.trim().is_empty() || !e.desc.trim().is_empty(),
+        "long-text" => e.text.chars().count().max(e.desc.chars().count()) >= 200,
+        "square" => (e.bounds.w() - e.bounds.h()).abs() * 100 < 3 * e.bounds.w().max(e.bounds.h()),
+        _ => false,
+    };
+    sel.traits.iter().all(is)
+        && flag(sel.enabled, e.enabled)
         && flag(sel.checked, e.checked.unwrap_or(false))
         && flag(sel.selected, e.selected)
         && flag(sel.focused, focused)

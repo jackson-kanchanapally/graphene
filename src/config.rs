@@ -159,11 +159,13 @@ pub struct EvidenceConfig {
     pub annotate: bool,
     /// A screenshot of the screen each passing flow ends on: the evidence of a passed test case.
     pub pass_screenshot: bool,
+    /// Film every flow (simulators, emulators and Android devices).
+    pub video: bool,
 }
 
 impl Default for EvidenceConfig {
     fn default() -> Self {
-        Self { screenshots: ScreenshotMode::OnIssue, annotate: true, pass_screenshot: true }
+        Self { screenshots: ScreenshotMode::OnIssue, annotate: true, pass_screenshot: true, video: false }
     }
 }
 

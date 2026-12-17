@@ -133,8 +133,29 @@ pub enum Action {
     AddMedia(Vec<PathBuf>),
     /// Keep an element's text as `maestro.copiedText`.
     CopyText(Selector),
-    /// `output.x = …`
+    /// `output.x = …`, or a file of JavaScript.
     Script(Script),
+    /// A step on another app than the flow's own. Launching one stays in it until the flow's own is launched again.
+    InApp(String, Box<Action>),
+    /// What the next launch tells the app (launch arguments on iOS, intent extras on Android).
+    Arguments(Vec<(String, crate::device::Arg)>),
+    /// A picture of one element, under a name.
+    ScreenshotOf(String, Selector),
+    /// The screen (or the part `crop` finds) looks like a picture taken earlier, at least `least` percent of it.
+    SameScreenshot {
+        path: PathBuf,
+        crop: Option<Selector>,
+        least: f64,
+    },
+    /// Start filming the screen into a file of this name, or stop.
+    Record(Option<String>),
+    /// Offline when online, and the other way round.
+    ToggleNetwork,
+    /// Move the device along places (latitude, longitude) at so many metres a second.
+    Travel {
+        points: Vec<(f64, f64)>,
+        speed: f64,
+    },
     /// Fail unless the expression is true.
     Check(Script),
     /// Steps under a condition, repeated, retried or optional.
@@ -145,11 +166,12 @@ pub enum Action {
     Invalid(String, String),
 }
 
-/// A small expression (see `expr.rs`) and the variables it sees.
+/// JavaScript (see `js.rs`), the file it is from, and where it is written: the variables it sees.
 #[derive(Debug, Clone)]
 pub struct Script {
     pub code: String,
-    pub vars: std::sync::Arc<crate::expr::Vars>,
+    pub file: Option<PathBuf>,
+    pub scope: std::sync::Arc<crate::maestro::Scope>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +181,8 @@ pub enum Cond {
     /// `android` or `ios`.
     Platform(String),
     True(Script),
+    /// Uses a value only known when it is asked.
+    Late(Box<crate::maestro::Late>),
 }
 
 impl Cond {
@@ -168,6 +192,7 @@ impl Cond {
             Cond::NotVisible(s) => format!("{} is not visible", s.describe()),
             Cond::Platform(p) => format!("the platform is {p}"),
             Cond::True(s) => s.code.clone(),
+            Cond::Late(_) => "a condition holds".into(),
         }
     }
 }
@@ -222,7 +247,7 @@ impl Action {
             Action::Swipe(d) => format!("Swipe {d:?}").to_lowercase().replacen("swipe", "Swipe", 1),
             Action::SwipePoints { from, to, .. } => format!("Swipe {} → {}", from.describe(), to.describe()),
             Action::ScrollTo { target, .. } => format!("Scroll to {}", target.describe()),
-            Action::Press(k) => format!("Press {k:?}"),
+            Action::Press(k) => format!("Press {}", k.name()),
             Action::Wait(ms) => format!("Wait {ms} ms"),
             Action::WaitFor { target, .. } => format!("Wait for {}", target.describe()),
             Action::AssertVisible { target, .. } => format!("Verify {} is visible", target.describe()),
@@ -250,7 +275,23 @@ impl Action {
             Action::Location(a, b) => format!("Set location to {a}, {b}"),
             Action::AddMedia(f) => format!("Add {} file(s) to the gallery", f.len()),
             Action::CopyText(s) => format!("Copy the text of {}", s.describe()),
-            Action::Script(s) => format!("Set {}", s.code),
+            Action::Script(Script { file: Some(f), .. }) => {
+                format!("Run {}", f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            }
+            Action::Script(s) => format!("{} {}", if s.code.contains(" = ") { "Set" } else { "Run" }, s.code),
+            Action::InApp(app, a) => format!("{} ({app})", a.describe()),
+            Action::Arguments(a) => {
+                format!("Launch with {}", a.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "))
+            }
+            Action::ScreenshotOf(n, s) => format!("Screenshot \"{n}\" of {}", s.describe()),
+            Action::SameScreenshot { path, crop, .. } => {
+                let of = crop.as_ref().map_or_else(|| "the screen".into(), |s| s.describe());
+                format!("Verify {of} looks like {}", path.file_name().unwrap_or_default().to_string_lossy())
+            }
+            Action::Record(Some(n)) => format!("Start recording \"{n}\""),
+            Action::Record(None) => "Stop recording".into(),
+            Action::ToggleNetwork => "Switch the network on or off".into(),
+            Action::Travel { points, speed } => format!("Travel through {} places at {speed} m/s", points.len()),
             Action::Check(s) => format!("Verify {}", s.code),
             Action::Block(b) => b.describe(),
             Action::Late(l) => l.describe(),
@@ -283,6 +324,10 @@ impl Action {
                 | Action::Location(..)
                 | Action::AddMedia(_)
                 | Action::Invalid(..)
+                | Action::ScreenshotOf(..)
+                | Action::SameScreenshot { .. }
+                | Action::Record(_)
+                | Action::Arguments(_)
         )
     }
 
@@ -448,7 +493,18 @@ pub fn parse_step(step: &Value) -> Result<Action> {
     let timeout = get(&val, "timeout").and_then(parse_ms);
     Ok(match key.as_str() {
         "launch" | "launch_app" | "open_app" | "start" => {
-            Action::Launch { clear_state: get_bool(&val, "clear_state").or(val.as_bool()).unwrap_or(false) }
+            let launch = Action::Launch { clear_state: get_bool(&val, "clear_state").or(val.as_bool()).unwrap_or(false) };
+            let launch = match get_str(&val, "app") {
+                Some(app) => Action::InApp(app, Box::new(launch)),
+                None => launch,
+            };
+            match get(&val, "arguments") {
+                Some(a) => {
+                    let label = Some(launch.describe());
+                    Action::Block(Box::new(Block { steps: vec![Action::Arguments(arguments(a)?), launch], label, ..Default::default() }))
+                }
+                None => launch,
+            }
         }
         "stop" | "stop_app" | "kill" | "close_app" => Action::Stop,
         "install" => Action::Install(val.as_str().context("install needs a path")?.into()),
@@ -535,13 +591,14 @@ pub fn parse_step(step: &Value) -> Result<Action> {
         "back" => Action::Press(Key::Back),
         "home" => Action::Press(Key::Home),
         "enter" | "submit" => Action::Press(Key::Enter),
-        "press" | "key" => Action::Press(match val.as_str().unwrap_or("").to_ascii_lowercase().as_str() {
-            "back" => Key::Back,
-            "home" => Key::Home,
-            "enter" | "return" => Key::Enter,
-            "delete" | "backspace" => Key::Delete,
-            o => bail!("unknown key `{o}`"),
-        }),
+        "press" | "key" => Action::Press(Key::parse(val.as_str().unwrap_or_default())?),
+        "start_recording" | "record" => Action::Record(Some(val.as_str().unwrap_or("recording").into())),
+        "stop_recording" => Action::Record(None),
+        "compare_screenshot" | "assert_screenshot" => Action::SameScreenshot {
+            path: val.as_str().map(str::to_string).or_else(|| get_str(&val, "path")).context("`path` of the picture is needed")?.into(),
+            crop: get(&val, "crop").map(Selector::from_yaml).transpose()?,
+            least: get(&val, "least").and_then(Value::as_f64).unwrap_or(95.0),
+        },
         "wait" | "sleep" | "pause" => Action::Wait(parse_ms(&val).unwrap_or(1000)),
         "wait_for" | "wait_until_visible" => Action::WaitFor { target: target_of(&val)?, timeout },
         "assert_visible" | "assert" | "see" | "expect_visible" | "verify" => Action::AssertVisible { target: target_of(&val)?, timeout },
@@ -664,6 +721,24 @@ fn parse_steps(list: &[Value], at: &Place) -> Result<Vec<Action>> {
         out.push(action);
     }
     Ok(out)
+}
+
+/// A map of launch arguments.
+pub fn arguments(v: &Value) -> Result<Vec<(String, crate::device::Arg)>> {
+    use crate::device::Arg;
+    let m = v.as_mapping().context("`arguments` is a map")?;
+    m.iter()
+        .map(|(k, v)| {
+            let k = k.as_str().context("an argument's name must be text")?.to_string();
+            let v = match v {
+                Value::Bool(b) => Arg::Bool(*b),
+                Value::Number(n) => n.as_i64().map_or_else(|| Arg::Real(n.as_f64().unwrap_or_default()), Arg::Int),
+                Value::String(s) => Arg::Text(s.clone()),
+                _ => bail!("the argument `{k}` must be a text, a number, true or false"),
+            };
+            Ok((k, v))
+        })
+        .collect()
 }
 
 /// `if`, `repeat`, `retry` and `run`: steps made of other steps.

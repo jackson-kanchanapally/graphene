@@ -170,7 +170,7 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
             crate::device::Key::Back => s("back"),
             crate::device::Key::Home => s("home"),
             crate::device::Key::Enter => s("enter"),
-            crate::device::Key::Delete => map(vec![("press", s("delete"))]),
+            k => map(vec![("press", s(&k.name().to_lowercase()))]),
         },
         Action::HideKeyboard => s("hide_keyboard"),
         Action::ClearState => s("clear_state"),
@@ -183,6 +183,13 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
         | Action::WaitStill(_)
         | Action::ClearKeychain
         | Action::Permissions(_)
+        | Action::InApp(..)
+        | Action::Arguments(_)
+        | Action::ScreenshotOf(..)
+        | Action::SameScreenshot { .. }
+        | Action::Record(_)
+        | Action::ToggleNetwork
+        | Action::Travel { .. }
         | Action::Location(..)
         | Action::AddMedia(_)
         | Action::CopyText(_)

@@ -44,7 +44,7 @@ Anywhere a step targets an element:
 
 | Step | Example |
 |---|---|
-| launch | `- launch` · `- launch: { clear_state: true }` |
+| launch | `- launch` · `- launch: { clear_state: true }` · `- launch: { arguments: { mock: true, user: "qa" } }` (intent extras on Android, launch arguments on iOS) · `- launch: { app: com.example.other }` (another app; the next `- launch` returns to yours) |
 | stop | `- stop` |
 | install | `- install: app/build/app.apk` |
 | tap | `- tap: "Sign in"` |
@@ -55,7 +55,7 @@ Anywhere a step targets an element:
 | scroll | `- scroll: down` (content direction) |
 | scroll_to | `- scroll_to: "Privacy policy"` · `{ target: …, direction: down, max: 10 }` |
 | back / home / enter | `- back` |
-| press | `- press: delete` |
+| press | `- press: delete` · `tab` · `lock` · `volume up` (Android) |
 | wait | `- wait: 2s` · `- wait: 500ms` |
 | wait_for | `- wait_for: { text: "Home", timeout: 15s }` |
 | assert_visible | `- assert_visible: "Welcome"` |
@@ -63,6 +63,8 @@ Anywhere a step targets an element:
 | expect_api | `- expect_api: { url_contains: /login, method: POST, status: 200 }` |
 | check_ui | `- check_ui` (runs every UI check now, even on a screen already checked) |
 | screenshot | `- screenshot: "cart with 2 items"` |
+| compare_screenshot | `- compare_screenshot: shots/home.png` · `{ path: shots/total.png, crop: { id: total }, least: 98 }` (percent that must look the same, 95 unless said). `graphene run … --update-screenshots` takes the pictures |
+| start_recording / stop_recording | `- start_recording: checkout` films until `- stop_recording` or the end of the flow |
 | open_link | `- open_link: "myapp://orders/42"` |
 | double_tap | `- double_tap: "Photo"` |
 | hide_keyboard / erase_text | `- hide_keyboard` · `- erase_text: 10` |
