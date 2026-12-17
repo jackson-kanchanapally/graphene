@@ -138,7 +138,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
         s.use_app(app);
     }
     if start == 0 {
-        s.begin_flow_vars(f.imported.then_some(crate::maestro::FIND_MS));
+        s.begin_flow_vars(f.imported.then_some(crate::compat::FIND_MS));
     }
     if !s.quiet {
         eprintln!(

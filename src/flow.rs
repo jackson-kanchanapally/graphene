@@ -161,7 +161,7 @@ pub enum Action {
     /// Steps under a condition, repeated, retried or optional.
     Block(Box<Block>),
     /// A step that can only be read once the flow has run up to it.
-    Late(Box<crate::maestro::Late>),
+    Late(Box<crate::compat::Late>),
     /// A step that turned out not to make sense once the flow ran up to it: its name and why.
     Invalid(String, String),
 }
@@ -171,7 +171,7 @@ pub enum Action {
 pub struct Script {
     pub code: String,
     pub file: Option<PathBuf>,
-    pub scope: std::sync::Arc<crate::maestro::Scope>,
+    pub scope: std::sync::Arc<crate::compat::Scope>,
 }
 
 #[derive(Debug, Clone)]
@@ -182,7 +182,7 @@ pub enum Cond {
     Platform(String),
     True(Script),
     /// Uses a value only known when it is asked.
-    Late(Box<crate::maestro::Late>),
+    Late(Box<crate::compat::Late>),
 }
 
 impl Cond {
@@ -793,8 +793,8 @@ fn parse_block(step: &Value, at: &Place) -> Result<Option<Action>> {
 }
 
 pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
-    if crate::maestro::is_flow(text) {
-        return crate::maestro::parse(text, source);
+    if crate::compat::is_flow(text) {
+        return crate::compat::parse(text, source);
     }
     parse_at(text, source, Place::default())
 }
@@ -843,7 +843,7 @@ fn parse_at(text: &str, source: Option<&Path>, mut at: Place) -> Result<Flow> {
 pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = vec![];
     for p in paths {
-        if let Some(files) = p.is_dir().then(|| crate::maestro::workspace(p)).flatten() {
+        if let Some(files) = p.is_dir().then(|| crate::compat::workspace(p)).flatten() {
             out.extend(files);
         } else if p.is_dir() {
             let mut entries: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();

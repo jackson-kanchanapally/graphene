@@ -38,7 +38,7 @@ Testing is fastest when you work **before** the run (plan) and **after** it (ana
 - **Steps** ("tap Sign in, enter qa@x.com into Email, verify Welcome is shown"): `graphene_start {feature}` → `graphene_test_scenario {scenario}`. graphene runs the clear steps itself and hands you the rest from the first step it cannot compile, with the current screen. Then `graphene_finish` and **analyse**.
 - **A feature or flow** ("the checkout flow in the iOS app"):
   1. Name the feature in Title Case ("Checkout"). Pass it as `feature` everywhere, so findings and PDFs are grouped under it.
-  2. Look for test cases in `.graphene/flows/` or `.graphene/scenarios/` (file name or `feature:`). If there are any, run them: `graphene_start {feature, platform}` → `graphene_run_flow {path}` (a folder runs in one call) → `graphene_finish {feature}`. Then **analyse**. Maestro flows (usually in `.maestro/`) run the same way, as they are: do not convert them. `docs/maestro.md` lists the few commands that are not supported.
+  2. Look for test cases in `.graphene/flows/` or `.graphene/scenarios/` (file name or `feature:`). If there are any, run them: `graphene_start {feature, platform}` → `graphene_run_flow {path}` (a folder runs in one call) → `graphene_finish {feature}`. Then **analyse**. Maestro flows (usually in `.maestro/`) run the same way, as they are: do not convert them. `docs/compatible-flows.md` lists the few commands that are not supported.
   3. If there are none, **plan** them, run them, then **analyse**.
 
 ### plan (no device)

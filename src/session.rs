@@ -252,7 +252,7 @@ pub struct Session {
     /// This session's steps as a replayable flow (see record.rs).
     recorded: Vec<(serde_yaml::Value, bool)>,
     /// Values of the flow being run (`maestro.copiedText`, …) and its JavaScript.
-    pub live: crate::maestro::Live,
+    pub live: crate::compat::Live,
     /// While a flow is in another app than its own: its own.
     away: Option<String>,
     /// The picture the current step took itself.

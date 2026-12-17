@@ -728,8 +728,8 @@ pub fn workspace(dir: &Path) -> Option<Vec<PathBuf>> {
         .and_then(|t| serde_yaml::from_str::<Value>(&t).ok())
         .filter(|v| ["flows", "includeTags", "excludeTags", "executionOrder"].iter().any(|k| get(v, k).is_some()));
     let top: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| yaml(p) && p.is_file()).collect();
-    let is_maestro = |p: &Path| std::fs::read_to_string(p).is_ok_and(|t| is_flow(&t));
-    if cfg.is_none() && !top.iter().any(|p| is_maestro(p)) {
+    let is_compatible = |p: &Path| std::fs::read_to_string(p).is_ok_and(|t| is_flow(&t));
+    if cfg.is_none() && !top.iter().any(|p| is_compatible(p)) {
         return None;
     }
     let cfg = cfg.unwrap_or(Value::Null);
@@ -807,7 +807,7 @@ mod tests {
     use super::*;
 
     fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("graphene-maestro-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("graphene-compat-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (f, text) in files {
             let p = dir.join(f);
