@@ -77,6 +77,9 @@ impl Checker {
         // System crash / ANR dialogs.
         for e in &vis {
             let t = e.text.to_lowercase();
+            if t.starts_with("system ui ") {
+                continue; // Android's own trouble
+            }
             if t.contains("keeps stopping") || t.contains("has stopped") || t.contains("unfortunately,") {
                 out.push(issue(
                     Category::Crash,

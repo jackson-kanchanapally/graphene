@@ -182,6 +182,10 @@ pub struct Android {
     hierarchy_server: Option<Option<HierarchyServer>>,
     /// How often the hierarchy server stopped answering in this run.
     server_lost: u8,
+    /// What opens each app, looked up once.
+    launchers: std::collections::HashMap<String, String>,
+    /// The app's process id and the window with the focus, read along with the crash logs: (when, app, pid, focus).
+    peek: Option<(std::time::Instant, String, String, String)>,
     /// Every process id the app had during the test, to pick its lines out of logcat.
     pids: std::collections::BTreeSet<String>,
 }
@@ -197,6 +201,8 @@ impl Android {
             anr_seen: 0,
             hierarchy_server: None,
             server_lost: 0,
+            launchers: Default::default(),
+            peek: None,
             pids: Default::default(),
         })
     }
@@ -218,6 +224,12 @@ impl Android {
             }
             Some(Err(Some(_))) | None => Ok(false),
         }
+    }
+
+    /// What was read of `app` along with its crash logs, if that was just now: its process id and the focus.
+    fn just_read(&self, app: &str) -> Option<(&str, &str)> {
+        let fresh = |t: &std::time::Instant| t.elapsed() < std::time::Duration::from_millis(150);
+        self.peek.as_ref().filter(|(t, a, ..)| a == app && fresh(t)).map(|(_, _, pid, focus)| (pid.as_str(), focus.as_str()))
     }
 
     fn note_pid(&mut self, app: &str) -> Option<String> {
@@ -401,6 +413,11 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Element>> {
     }
     walk(doc.root_element(), 0, false, &mut out);
     Ok(out)
+}
+
+/// Does `dumpsys window`'s current focus show the "isn't responding" question of an app other than `app`?
+fn other_app_hangs(focus: &str, app: &str) -> bool {
+    focus.split_once("Application Not Responding: ").is_some_and(|(_, who)| !who.starts_with(app))
 }
 
 /// The permissions an app asks the user for, from `dumpsys package`.
@@ -589,6 +606,21 @@ impl Device for Android {
         if clear_state {
             self.clear_data(app)?;
         }
+        // (`monkey` finds the app's first screen by itself, but takes several times as long as `am` given its name.)
+        if !self.launchers.contains_key(app) {
+            let found = self.shell(&format!("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {app}; true"))?;
+            let name = found.lines().last().unwrap_or_default().trim();
+            let known = name.starts_with(&format!("{app}/")) && !name.contains([' ', '\'', ';', '$']);
+            self.launchers.insert(app.into(), if known { name.to_string() } else { String::new() });
+        }
+        if let Some(name) = self.launchers.get(app).filter(|n| !n.is_empty()) {
+            let start = "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000";
+            let out = self.shell(&format!("{start} -n '{name}' 2>&1; true"))?;
+            if !out.contains("Error") && !out.contains("Exception") {
+                self.note_pid(app);
+                return Ok(());
+            }
+        }
         let out = self.shell(&format!("monkey -p {app} -c android.intent.category.LAUNCHER 1"))?;
         if out.contains("No activities found") || out.contains("monkey aborted") {
             bail!("could not launch {app}: is it installed? ({})", out.trim());
@@ -603,6 +635,14 @@ impl Device for Android {
         if let Some(dialog) = focus.split_whitespace().find(|w| w.contains("GrantPermissionsActivity")) {
             let package = dialog.split('/').next().unwrap_or_default();
             self.shell(&format!("am force-stop {package}"))?;
+        }
+        // Another app that hangs (often Android's own System UI, on a busy computer) is not this test's business, but
+        // its question would cover every screen from here on.
+        if other_app_hangs(&focus, app) {
+            if let Some(wait) = self.hierarchy()?.iter().find(|e| e.id.ends_with("aerr_wait") || e.text == "Wait") {
+                let (x, y) = wait.bounds.center();
+                self.tap(x, y)?;
+            }
         }
         Ok(())
     }
@@ -713,6 +753,9 @@ impl Device for Android {
     }
 
     fn is_running(&mut self, app: &str) -> Result<bool> {
+        if let Some((pid, _)) = self.just_read(app) {
+            return Ok(!pid.is_empty());
+        }
         Ok(self.note_pid(app).is_some())
     }
 
@@ -787,7 +830,10 @@ impl Device for Android {
     }
 
     fn in_foreground(&mut self, app: &str) -> Result<Option<bool>> {
-        let out = self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")?;
+        let out = match self.just_read(app) {
+            Some((_, focus)) => focus.to_string(),
+            None => self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")?,
+        };
         if out.trim().is_empty() {
             return Ok(None);
         }
@@ -801,13 +847,24 @@ impl Device for Android {
     }
 
     fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>> {
-        let log = String::from_utf8_lossy(&self.raw(&["logcat", "-b", "crash", "-d"])?).to_string();
+        // All that is asked after each step, in one call: each costs a round trip to the device.
+        const NEXT: &str = "==graphene==";
+        let all = self.shell(&format!(
+            "logcat -b crash -d; echo {NEXT}; logcat -b system -d -s ActivityManager:E; echo {NEXT}; pidof {app}; echo {NEXT}; \
+             dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'; true"
+        ))?;
+        let part = |i: usize| all.split(NEXT).nth(i).unwrap_or_default().trim_start().to_string();
+        let (log, anr) = (part(0), part(1));
+        let pid = part(2).split_whitespace().next().unwrap_or_default().to_string();
+        if !pid.is_empty() {
+            self.pids.insert(pid.clone());
+        }
+        self.peek = Some((std::time::Instant::now(), app.to_string(), pid, part(3)));
         let mut v = parse_crashes(&log, app);
         if !v.is_empty() {
             // Clear so each crash is only reported once.
             let _ = self.raw(&["logcat", "-b", "crash", "-c"]);
         }
-        let anr = String::from_utf8_lossy(&self.raw(&["logcat", "-d", "-s", "ActivityManager:E"])?).to_string();
         let anrs: Vec<&str> = anr.lines().filter(|l| l.contains(&format!("ANR in {app}"))).collect();
         for l in anrs.iter().skip(self.anr_seen) {
             let details: Vec<&str> = anr.lines().skip_while(|x| x != l).take(12).collect();
@@ -865,6 +922,14 @@ mod tests {
   <node index="0" text="Login" resource-id="com.x:id/login" class="android.widget.Button" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,200][980,320]" />
   <node index="1" text="" resource-id="com.x:id/email" class="android.widget.EditText" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,400][980,520]" />
 </node></hierarchy>"#;
+
+    #[test]
+    fn tells_whose_app_hangs() {
+        let f = "  mCurrentFocus=Window{7db189a u0 Application Not Responding: com.android.systemui}";
+        assert!(other_app_hangs(f, "com.x"));
+        assert!(!other_app_hangs(f, "com.android.systemui"));
+        assert!(!other_app_hangs("  mCurrentFocus=Window{7 u0 com.x/com.x.Main}", "com.x"));
+    }
 
     #[test]
     fn lists_the_permissions_an_app_asks_for() {
