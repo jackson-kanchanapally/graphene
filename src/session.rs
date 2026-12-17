@@ -641,6 +641,7 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let mut keyboard_up = true;
         loop {
             let els = match self.hierarchy() {
                 Err(_) if misread < 3 => {
@@ -667,6 +668,15 @@ impl Session {
                 if (still && (steady || ui::exact(e, sel))) || Instant::now() >= deadline {
                     self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
                     return Ok((Some(e.clone()), sel.touch_point(e)));
+                }
+            }
+            // iOS 27 leaves out what is behind the keyboard: put that away once, as a person would, and look again.
+            if touch && found.is_none() && keyboard_up && steady && started.elapsed() >= Duration::from_millis(1200) {
+                if let Some(top) = keyboard_top(&els) {
+                    keyboard_up = false;
+                    if self.hide_keyboard(top, sel).is_ok() {
+                        continue;
+                    }
                 }
             }
             // Not in the accessibility tree: look for the text in a screenshot. Only on a screen that has settled
@@ -1190,6 +1200,13 @@ impl Session {
                 Ok(None)
             }
             Action::Input { target, text, clear, enter, secret } => {
+                if text.is_empty() && !*clear {
+                    bail!(
+                        "there is no text to type: the variable is empty or not set for graphene. Pass it with `-e NAME=…`, set it in \
+                         graphene's environment, or on macOS store it in the Keychain: `security add-generic-password -U -s {} -a <NAME> -w`",
+                        crate::util::KEYCHAIN_SERVICE
+                    );
+                }
                 if *secret && !self.secrets.contains(text) {
                     self.secrets.push(text.clone());
                 }
@@ -1546,7 +1563,9 @@ impl Session {
 
         // Observe the resulting screen.
         // After stopping the app the screen is the home screen: nothing of the app to wait for or check.
-        let closes = matches!(action, Action::Stop | Action::ClearState | Action::ClearKeychain);
+        // (An app that could not be opened at all has not crashed.)
+        let closes = matches!(action, Action::Stop | Action::ClearState | Action::ClearKeychain)
+            || matches!(action, Action::Launch { .. }) && res.is_err();
         self.stopped = closes || self.stopped && !action.mutates();
         let els = match action {
             _ if self.stopped => vec![],

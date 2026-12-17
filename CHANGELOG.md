@@ -21,6 +21,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `graphene init` lists the harness files it creates in the clone's `.git/info/exclude` (local, never committed) instead of leaving them untracked, and prints a short summary (`-v` lists every file).
 
 ### Fixed
+- iOS 27: an app that takes a few seconds to draw its first screen is waited for. The clock and battery, which iOS 27 lists among the app's elements, were taken for that screen, which gave "Blank screen" and steps that failed. An empty screen is also read less often, which slowed such an app down.
+- iOS 27: a button behind the keyboard, which iOS no longer lists, is found: graphene puts the keyboard away and looks again.
+- Typing a variable that is not set says so, instead of typing nothing.
+- iOS: an app that is not installed, or a wrong bundle id, is said to be that at once, instead of "App closed unexpectedly" after a minute's wait for a crash report.
 - Android: "System UI isn't responding" and the like, questions about another app that cover the one under test, are closed with Wait.
 - Android: text that is not plain ASCII (accents, other scripts, emoji) can be typed.
 - iOS simulators: graphene leaves no `log stream` process running in the simulator when it ends, and ends those that earlier versions left.

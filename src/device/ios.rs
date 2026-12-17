@@ -275,6 +275,8 @@ pub struct Ios {
     containers: std::collections::HashMap<String, std::path::PathBuf>,
     /// What the next launch passes to the app.
     next_args: Vec<String>,
+    /// When the screen was last read, if it had nothing on it.
+    empty_at: Option<std::time::Instant>,
     /// The recording going on, and its file.
     film: Option<(std::process::Child, std::path::PathBuf)>,
 }
@@ -336,6 +338,7 @@ impl Ios {
     pub fn new(info: DeviceInfo) -> Result<Self> {
         Ok(Self {
             next_args: vec![],
+            empty_at: None,
             film: None,
             info,
             size: None,
@@ -515,6 +518,10 @@ pub fn parse_describe_all(json: &str) -> Result<Vec<Element>> {
     let arr = v.as_array().cloned().unwrap_or_default();
     let mut out = vec![];
     for n in arr {
+        // (iOS 27 lists the clock, the signal and the battery too: not part of the app.)
+        if n["traits"].as_array().is_some_and(|t| t.iter().any(|x| x == "StatusBarElement")) {
+            continue;
+        }
         let f = &n["frame"];
         let (x, y, w, h) = (
             f["x"].as_f64().unwrap_or(0.0),
@@ -633,8 +640,13 @@ impl Device for Ios {
     }
 
     fn hierarchy(&mut self) -> Result<Vec<Element>> {
+        // An app that shows nothing yet is busy starting, and answering takes it time: ask less often.
+        if let Some(t) = self.empty_at.take() {
+            std::thread::sleep(std::time::Duration::from_millis(250).saturating_sub(t.elapsed()));
+        }
         let out = self.idb(&["ui", "describe-all", "--json"])?;
         let els = parse_describe_all(&out)?;
+        self.empty_at = (els.len() <= 1).then(std::time::Instant::now);
         // An app that goes on showing itself and nothing else (a starting one does for a moment): once per run, make
         // sure its elements are switched on.
         let pid = self.app_pid.as_ref().map(|(_, pid)| *pid);
@@ -745,7 +757,12 @@ impl Device for Ios {
             let mut cmd = vec!["launch", &out_arg, &err_arg, &udid, app];
             let args = std::mem::take(&mut self.next_args);
             cmd.extend(args.iter().map(String::as_str));
-            let out = self.simctl(&cmd)?;
+            let out = match self.simctl(&cmd) {
+                Err(e) if e.to_string().contains("FBSOpenApplicationServiceErrorDomain, code=4") => {
+                    bail!("could not launch {app}: is it installed on this simulator, and is this its bundle id?")
+                }
+                r => r?,
+            };
             self.app_pid = out.trim().rsplit(':').next().and_then(|p| p.trim().parse().ok()).map(|pid| (app.to_string(), pid));
             Ok(())
         } else {
@@ -1260,6 +1277,13 @@ mod tests {
         assert!(els[2].editable);
         assert_eq!(els[2].text, "a@b.c");
         assert_eq!(els[2].desc, "Email");
+    }
+
+    #[test]
+    fn the_status_bar_is_not_the_app() {
+        let json = r#"[{"frame":{"x":0,"y":0,"width":402,"height":874},"AXLabel":" ","type":"Application","traits":["None"]},
+        {"frame":{"x":50,"y":21,"width":48,"height":21},"AXLabel":"10:50","type":"StaticText","traits":["StaticText","StatusBarElement"]}]"#;
+        assert_eq!(parse_describe_all(json).unwrap().len(), 1);
     }
 
     #[test]
