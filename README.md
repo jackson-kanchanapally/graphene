@@ -1,6 +1,8 @@
 <div align="center">
 
-# graphene
+<p>
+  <img src="assets/graphene-logo.png" alt="graphene" width="420" />
+</p>
 
 **Test your Android and iOS app by describing it. Get back the bugs, the proof, and the fix.**
 
