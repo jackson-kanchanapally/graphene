@@ -93,10 +93,11 @@ report:
     # author: QA Team
     # logo: assets/logo.png
     page_size: A4                 # A4 | Letter | Legal | A3
-    primary_color: "#4F46E5"
+    # primary_color: "#0A0A0C"    # graphene's black; your brand's colour instead, e.g. "#1D4ED8"
     # Sections render in this order: cover, summary, environment, custom,
-    # test_steps, findings, backend_issues, fix_prompts, screenshots, sign_off
-    sections: [cover, summary, environment, custom, test_steps, findings, backend_issues, screenshots, sign_off]
+    # flows (a section for each test: its steps, issues and screenshots), backend_issues, sign_off.
+    # Also for the whole run at once: test_steps, findings, fix_prompts, screenshots
+    sections: [cover, summary, environment, custom, flows, backend_issues, sign_off]
     # Fields per finding: description, steps, screen, evidence, backend, stack_trace, fix_prompt
     finding_fields: [description, steps, evidence, backend, fix_prompt]
     step_screenshots: true        # inline a screenshot with every test step

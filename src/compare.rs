@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::findings::{Finding, issue_key};
 use crate::network::Exchange;
-use crate::session::{RunData, StepStatus};
+use crate::session::{RunData, RunMeta, StepStatus};
 
 /// One API call, without bodies: enough to notice a changed status, timing or response shape.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -251,6 +251,19 @@ impl Changes {
     }
 }
 
+/// Is it a run of the same test, or set of tests? Sets were once named after their first file: such a run is the same
+/// set when it ran the same files, and not the same test as that first file on its own.
+fn same_test(before: &RunMeta, now: &RunMeta) -> bool {
+    let files = |m: &RunMeta| m.flow_runs.iter().map(|f| f.file.clone()).collect::<std::collections::BTreeSet<_>>();
+    let (a, b) = (files(before), files(now));
+    if a.is_empty() || b.is_empty() {
+        return before.name == now.name;
+    }
+    let after_first =
+        before.flow_runs.first().and_then(|f| Path::new(&f.file).file_stem()).is_some_and(|s| s.to_string_lossy() == before.name);
+    (before.name == now.name && (a.len() > 1) == (b.len() > 1)) || (after_first && a == b)
+}
+
 /// The newest earlier run of the same test (name, platform and app), on the same device when there is one.
 pub fn previous_run(output_root: &Path, current: &RunData) -> Option<(PathBuf, RunData)> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(output_root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -264,7 +277,7 @@ pub fn previous_run(output_root: &Path, current: &RunData) -> Option<(PathBuf, R
         }
         let Ok(r) = RunData::load(&d) else { continue };
         let b = &r.meta;
-        if b.name != m.name || b.platform != m.platform || b.app_id != m.app_id || matches!(b.status.as_str(), "error" | "running") {
+        if !same_test(b, m) || b.platform != m.platform || b.app_id != m.app_id || matches!(b.status.as_str(), "error" | "running") {
             continue;
         }
         if r.steps.is_empty() {
@@ -511,6 +524,21 @@ mod tests {
         let c = compare(&base, Path::new("x"), &run("2", steps(), vec![ui, crash]), &[], &[]);
         assert_eq!(c.unchanged_findings, 1);
         assert_eq!(c.new_findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["Checkout failed"]);
+    }
+
+    #[test]
+    fn a_set_is_compared_with_the_set_and_not_with_its_first_test() {
+        let meta = |name: &str, files: &[&str]| RunMeta {
+            name: name.into(),
+            flow_runs: files.iter().map(|f| crate::session::FlowRun { file: format!("/t/{f}.yaml"), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let set = meta("all-tests", &["add", "pay"]);
+        assert!(same_test(&meta("add", &["add", "pay"]), &set), "as such a run was named before");
+        assert!(!same_test(&meta("add", &["add", "pay"]), &meta("add", &["add"])));
+        assert!(same_test(&meta("all-tests", &["add"; 2]), &meta("all-tests", &["add"])));
+        assert!(same_test(&meta("all-tests", &["add", "pay", "new"]), &set), "a test was removed since");
+        assert!(!same_test(&meta("nightly", &["add", "pay"]), &set), "a name that was given");
     }
 
     #[test]

@@ -480,7 +480,8 @@ pub struct CustomSection {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PdfConfig {
-    /// Supports {{feature}}, {{project}}, {{date}}, {{platform}}, {{app}}.
+    /// `{{feature}}` is what was tested: the feature or test, or the project
+    /// for a run of several. Also {{project}}, {{date}}, {{platform}}, {{app}}.
     pub title: String,
     pub subtitle: Option<String>,
     pub company: Option<String>,
@@ -490,7 +491,8 @@ pub struct PdfConfig {
     /// A4 | Letter
     pub page_size: String,
     pub primary_color: String,
-    /// cover, summary, environment, custom, test_steps, findings,
+    /// cover, summary, environment, custom, flows (a part for each test with
+    /// its steps, findings and screenshots), test_steps, findings,
     /// backend_issues, fix_prompts, screenshots, sign_off
     pub sections: Vec<String>,
     /// id, severity, category, owner, title, description, steps, screen,
@@ -516,8 +518,8 @@ impl Default for PdfConfig {
             author: None,
             logo: None,
             page_size: "A4".into(),
-            primary_color: "#4F46E5".into(),
-            sections: ["cover", "summary", "environment", "custom", "test_steps", "findings", "backend_issues", "screenshots", "sign_off"]
+            primary_color: crate::report::BLACK.into(),
+            sections: ["cover", "summary", "environment", "custom", "flows", "backend_issues", "sign_off"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -688,7 +690,7 @@ mod tests {
         let c: Config = serde_yaml::from_str("app:\n  android:\n    package: com.x\n").unwrap();
         assert_eq!(c.output_dir, ".graphene/runs");
         assert_eq!(c.app.android.unwrap().package, "com.x");
-        assert!(c.report.pdf.sections.contains(&"findings".to_string()));
+        assert!(c.report.pdf.sections.contains(&"flows".to_string()));
     }
 
     #[test]

@@ -877,24 +877,25 @@ struct Saved {
 }
 
 fn saved(dir: &Path) -> Vec<Saved> {
-    let read = |path: PathBuf| {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let yaml = matches!(path.extension().and_then(|x| x.to_str()), Some("yaml" | "yml"));
-        // (A file with a mistake is still one that can be asked for: running it says what is wrong.)
-        let head = yaml.then(|| serde_yaml::Deserializer::from_str(&text).next()).flatten();
-        let head = head.and_then(|d| <Value as serde::Deserialize>::deserialize(d).ok()).unwrap_or(Value::Null);
-        let field = |k: &str| get_str(&head, k).unwrap_or_default();
-        let tags = get(&head, "tags").and_then(Value::as_sequence).cloned().unwrap_or_default();
-        Saved {
-            stem: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-            name: field("name"),
-            feature: field("feature"),
-            id: field("id"),
-            tags: tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
-            path,
-        }
-    };
-    collect_files(&[dir.to_path_buf()]).into_iter().map(read).collect()
+    collect_files(&[dir.to_path_buf()]).into_iter().map(read_saved).collect()
+}
+
+fn read_saved(path: PathBuf) -> Saved {
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let yaml = matches!(path.extension().and_then(|x| x.to_str()), Some("yaml" | "yml"));
+    // (A file with a mistake is still one that can be asked for: running it says what is wrong.)
+    let head = yaml.then(|| serde_yaml::Deserializer::from_str(&text).next()).flatten();
+    let head = head.and_then(|d| <Value as serde::Deserialize>::deserialize(d).ok()).unwrap_or(Value::Null);
+    let field = |k: &str| get_str(&head, k).unwrap_or_default();
+    let tags = get(&head, "tags").and_then(Value::as_sequence).cloned().unwrap_or_default();
+    Saved {
+        stem: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        name: field("name"),
+        feature: field("feature"),
+        id: field("id"),
+        tags: tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+        path,
+    }
 }
 
 fn list(tests: &[&Saved]) -> String {
@@ -951,6 +952,33 @@ pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
     Ok(out)
+}
+
+/// The name of a run of every saved test.
+pub const ALL_TESTS: &str = "all-tests";
+
+/// What a run of these files is called: after the file when it is one, else after what they are together (every saved
+/// test in `dir`, one feature, one folder), never after the first of them.
+pub fn set_name(dir: &Path, files: &[PathBuf]) -> String {
+    let text = |s: Option<&std::ffi::OsStr>| s.map(|x| x.to_string_lossy().trim_start_matches('.').to_string()).filter(|s| !s.is_empty());
+    let first = match files {
+        [] => return "run".into(),
+        [one] => return text(one.file_stem()).unwrap_or_else(|| "run".into()),
+        [first, ..] => first,
+    };
+    let real = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
+    let asked: std::collections::HashSet<PathBuf> = files.iter().map(real).collect();
+    let all = collect_files(&[dir.to_path_buf()]);
+    if !all.is_empty() && all.iter().all(|f| asked.contains(&real(f))) {
+        return ALL_TESTS.into();
+    }
+    let features: Vec<String> = files.iter().map(|f| read_saved(f.clone()).feature).collect();
+    if !features[0].is_empty() && features.iter().all(|f| *f == features[0]) {
+        return features[0].clone();
+    }
+    let folder =
+        first.parent().filter(|d| files.iter().all(|f| f.parent() == Some(d)) && collect_files(&[d.to_path_buf()]).len() == files.len());
+    folder.and_then(|d| text(real(&d.to_path_buf()).file_name())).unwrap_or_else(|| format!("{}-tests", files.len()))
 }
 
 /// The flows that carry one of the tags `only` (when there are any) and none of `not`.
@@ -1225,6 +1253,27 @@ steps:
     }
 
     #[test]
+    fn a_run_of_several_tests_is_not_named_after_the_first() {
+        let dir = std::env::temp_dir().join(format!("graphene-setname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, feature: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("name: {name}\nfeature: {feature}\nsteps: [launch]\n")).unwrap();
+            p
+        };
+        let (a, b, c) = (file("add.yaml", "Cart"), file("remove.yaml", "Cart"), file("sign-in.yaml", "Login"));
+        assert_eq!(set_name(&dir, &[a.clone(), b.clone(), c.clone()]), ALL_TESTS);
+        assert_eq!(set_name(&dir, &[a.clone(), b.clone()]), "Cart");
+        assert_eq!(set_name(&dir, &[a.clone(), c.clone()]), "2-tests");
+        assert_eq!(set_name(&dir, std::slice::from_ref(&c)), "sign-in");
+        // A folder of tests that is not where the saved ones are.
+        let folder = dir.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(set_name(&dir.join("none"), &[a, b, c]), folder);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn setup_folders_are_not_tests() {
         let dir = std::env::temp_dir().join(format!("graphene-collect-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("setup")).unwrap();
@@ -1232,10 +1281,9 @@ steps:
         for f in ["a.yaml", "setup/login.yaml", "cart/b.yaml", "notes.json"] {
             std::fs::write(dir.join(f), "steps: [launch]").unwrap();
         }
-        let got: Vec<String> =
-            collect_files(std::slice::from_ref(&dir)).iter().map(|p| p.strip_prefix(&dir).unwrap().display().to_string()).collect();
+        let got = collect_files(std::slice::from_ref(&dir));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got, ["a.yaml", "cart/b.yaml"]);
+        assert_eq!(got, [dir.join("a.yaml"), dir.join("cart").join("b.yaml")]);
     }
 
     #[test]

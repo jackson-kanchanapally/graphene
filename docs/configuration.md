@@ -94,11 +94,11 @@ Tokens and webhook URLs are never read from `graphene.yaml`: they come from the 
 
 | Key | Default | Description |
 |---|---|---|
-| `title` | `{{feature}} — Test Report` | Placeholders: `{{feature}} {{project}} {{date}} {{platform}} {{app}} {{company}} {{run}}` |
-| `subtitle`, `company`, `author` | – | |
-| `logo` | – | PNG / JPEG |
+| `title` | `{{feature}} — Test Report` | `{{feature}}` is what was tested: the feature, the one test, or for a run of tests of several features the project. Other placeholders: `{{project}} {{date}} {{platform}} {{app}} {{company}} {{run}}` |
+| `subtitle`, `company`, `author` | – | Without a subtitle: the number of tests, the device and the date |
+| `logo` | – | PNG / JPEG, in place of graphene's logo on the cover |
 | `page_size` | `A4` | `A4` / `Letter` / `Legal` / `A3` |
-| `primary_color` | `#4F46E5` | |
+| `primary_color` | `#0A0A0C` | Cover, test headers and tables. The default is graphene's black |
 | `sections` | see below | Rendered in this order |
 | `finding_fields` | `severity, category, owner, description, steps, evidence, fix_prompt, backend` | Per-finding content, in order. `screen` and `stack_trace` are also available |
 | `step_screenshots` | false | Screenshot beside each step instead of a table |
@@ -109,4 +109,4 @@ Tokens and webhook URLs are never read from `graphene.yaml`: they come from the 
 | `custom_sections` | `[]` | `{ title, body }` blocks rendered by the `custom` section |
 | `sign_off` | Tested by, Reviewed by, Date | Signature lines |
 
-Sections: `cover`, `summary`, `environment`, `custom`, `test_steps`, `findings`, `backend_issues`, `fix_prompts`, `screenshots`, `sign_off`.
+Sections: `cover`, `summary`, `environment`, `custom`, `flows`, `backend_issues`, `sign_off` by default. `flows` is a section for each test, on a page of its own: its test case, why it failed, its steps, its issues and its screenshots. The summary lists the tests with their page, and leads to them when clicked. An issue of low severity gives the command for its fix prompt instead of the prompt. Also available, for the whole run at once: `test_steps`, `findings`, `fix_prompts`, `screenshots`.

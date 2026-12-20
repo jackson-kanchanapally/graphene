@@ -1790,7 +1790,10 @@ impl Session {
         marks.push(("settle", Instant::now()));
         let screen_name = ui::screen_name(&els);
         let mut failed = res.is_err();
-        let mark = res.as_ref().ok().cloned().flatten();
+        // The box around the element acted on, unless the screenshot shows what came after it: another screen, where
+        // the box would be around something else.
+        let touched = self.last_target.as_ref().map(|(e, _)| e);
+        let mark = res.as_ref().ok().cloned().flatten().filter(|m| !action.mutates() || still_there(&els, *m, touched));
         let want_shot = match self.cfg.evidence.screenshots {
             ScreenshotMode::EveryStep => true,
             ScreenshotMode::OnIssue => failed,
@@ -2011,7 +2014,8 @@ impl Session {
     /// Add a finding with context, evidence, backend logs or a fix prompt.
     pub fn record_finding(&mut self, mut f: Finding, step: Option<usize>, ex: Option<&Exchange>) -> Option<String> {
         let step = step.or(if self.steps.is_empty() { None } else { Some(self.steps.len()) });
-        f.feature = f.feature.or_else(|| self.feature.clone());
+        let at = step.and_then(|i| self.steps.get(i - 1));
+        f.feature = f.feature.or_else(|| at.and_then(|s| s.feature.clone())).or_else(|| self.feature.clone());
         f.flow = f.flow.or_else(|| self.flow.clone());
         f.step = f.step.or(step);
         if f.screen.is_none() {
@@ -3202,6 +3206,11 @@ fn texts(els: &[Element]) -> String {
     els.iter().filter(|e| !e.text.is_empty()).map(|e| e.text.as_str()).collect::<Vec<_>>().join("\u{1}")
 }
 
+/// Is what was touched at `place` still there on the screen that followed?
+fn still_there(els: &[Element], place: Rect, touched: Option<&Element>) -> bool {
+    els.iter().any(|e| e.bounds == place && touched.is_none_or(|t| t.class == e.class && (e.editable || t.label() == e.label())))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3211,6 +3220,25 @@ mod tests {
         assert_eq!(super::foreign_script("Café 10"), None);
         // An app showing a mix (a label with a local name) is not the keyboard's doing.
         assert_eq!(super::foreign_script("₹ 10 राशि"), None);
+    }
+
+    #[test]
+    fn the_box_is_left_out_on_the_screen_that_came_after() {
+        use super::{Element, Rect, still_there};
+        let el = |class: &str, text: &str, y: i32| Element {
+            class: class.into(),
+            text: text.into(),
+            bounds: Rect { x1: 0, y1: y, x2: 100, y2: y + 40 },
+            ..Default::default()
+        };
+        let tapped = el("Button", "Continue", 200);
+        assert!(still_there(&[el("Button", "Help", 0), tapped.clone()], tapped.bounds, Some(&tapped)), "the same screen");
+        assert!(!still_there(&[el("Button", "Pay", 200)], tapped.bounds, Some(&tapped)), "another button in its place");
+        assert!(!still_there(&[el("Button", "Continue", 500)], tapped.bounds, Some(&tapped)), "it has moved");
+        // A field has another text once it is typed in.
+        let field = Element { editable: true, ..el("TextField", "", 200) };
+        let typed = Element { editable: true, ..el("TextField", "hello", 200) };
+        assert!(still_there(&[typed], field.bounds, Some(&field)));
     }
 
     #[test]

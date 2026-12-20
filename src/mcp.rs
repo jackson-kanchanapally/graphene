@@ -271,7 +271,7 @@ fn tools() -> Value {
                 "feature": {"type": "string", "description": "Limit the PDF to this feature"},
                 "doc": {"type": "string", "description": "Markdown document to render, e.g. release notes"},
                 "title": {"type": "string", "description": "PDF title (overrides the doc's # Title)"},
-                "sections": {"type": "array", "items": {"type": "string"}, "description": "Sections in order: cover, summary, environment, custom (the doc), test_steps, findings, backend_issues, fix_prompts, screenshots, sign_off. Default with a doc: cover, custom, summary, findings"},
+                "sections": {"type": "array", "items": {"type": "string"}, "description": "Sections in order: cover, summary, environment, custom (the doc), flows (one part per test), test_steps, findings, backend_issues, fix_prompts, screenshots, sign_off. Default with a doc: cover, custom, summary, findings"},
                 "out": {"type": "string"}
             }),
             &[]

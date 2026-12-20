@@ -386,7 +386,11 @@ pub fn run_file(s: &mut Session, path: &Path, force_ai: bool) -> Result<FlowResu
 /// `flow_runs`.
 pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize) -> Result<FlowResult> {
     let (t0, first_step) = (std::time::Instant::now(), s.steps.len() + 1);
-    let (r, case) = run_file_inner(s, path, force_ai, start)?;
+    // (A feature the file names is that file's: the next one without a feature must not get it.)
+    let feature = s.feature.clone();
+    let ran = run_file_inner(s, path, force_ai, start);
+    s.feature = feature;
+    let (r, case) = ran?;
     if start == 0 {
         s.meta.flow_runs.push(FlowRun {
             case,

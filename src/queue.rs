@@ -2,7 +2,8 @@
 //! whenever it is free, so the devices finish together however long each flow turns out to be.
 //!
 //! The queue is a folder, so it needs no server: each flow is a file in `todo/`, and a device claims one by
-//! renaming it into `taken/`, which only one of them can do. Markers in `alive/` and `active/` say which devices
+//! creating the file of that name in `taken/`, which only one of them can do. (Renaming it would not do: on Windows two
+//! devices that rename a file at the same moment can both succeed.) Markers in `alive/` and `active/` say which devices
 //! are still taking flows and which are running one (and so may still put a failed flow back for a retry).
 
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,25 @@ impl Queue {
         v
     }
 
+    /// The flows nobody has taken yet, in order.
+    fn todo(&self) -> Vec<String> {
+        let mut todo = self.names("todo");
+        // (Read after `todo`, so a flow taken in between is in it.)
+        let taken = self.names("taken");
+        todo.retain(|n| taken.binary_search(n).is_err());
+        todo
+    }
+
+    /// Take the flow `name`: true for one device only.
+    fn claim(&self, name: &str) -> bool {
+        if std::fs::OpenOptions::new().write(true).create_new(true).open(self.dir.join("taken").join(name)).is_err() {
+            return false;
+        }
+        // (Only to keep the folder short: it counts as taken either way.)
+        let _ = std::fs::remove_file(self.dir.join("todo").join(name));
+        true
+    }
+
     /// Another device is running a flow (and may still put one back for a retry).
     fn others_busy(&self) -> bool {
         self.names("active").iter().any(|n| *n != self.me)
@@ -99,7 +119,7 @@ impl Queue {
     /// elsewhere) from one that fails on this device; this device takes other flows meanwhile.
     pub fn next(&self) -> Option<Item> {
         loop {
-            let todo = self.names("todo");
+            let todo = self.todo();
             if todo.is_empty() && !self.others_busy() {
                 return None;
             }
@@ -112,7 +132,7 @@ impl Queue {
                 }
                 // Busy before taking it, so no other device decides the queue is finished in between.
                 self.set_active(true);
-                if std::fs::rename(&from, self.dir.join("taken").join(format!("{}-{name}", self.me))).is_ok() {
+                if self.claim(name) {
                     return Some(item);
                 }
                 self.set_active(false);
@@ -234,6 +254,20 @@ mod tests {
         let mut want: Vec<PathBuf> = items.iter().map(|i| i.file.clone()).collect();
         want.sort();
         assert_eq!(all, want);
+    }
+
+    #[test]
+    fn a_taken_flow_is_not_taken_again_while_its_file_is_still_there() {
+        let dir = tmp("left");
+        create(&dir, &[item("one.yaml"), item("two.yaml")]).unwrap();
+        let (a, b) = (Queue::join(&dir, "A").unwrap(), Queue::join(&dir, "B").unwrap());
+        assert!(a.claim("1000000.json") && !b.claim("1000000.json"));
+        // Windows can refuse to delete a file that another device has open.
+        std::fs::write(dir.join("todo").join("1000000.json"), serde_json::to_vec(&item("one.yaml")).unwrap()).unwrap();
+        assert_eq!(b.next().unwrap().file.to_str(), Some("two.yaml"));
+        b.done();
+        assert_eq!(b.next(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

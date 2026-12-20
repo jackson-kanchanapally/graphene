@@ -202,8 +202,8 @@ enum Cmd {
         /// PDF title (overrides the document's `# Title` and report.pdf.title)
         #[arg(long)]
         title: Option<String>,
-        /// Comma-separated sections: cover, summary, environment, custom (the document), test_steps,
-        /// findings, backend_issues, fix_prompts, screenshots, sign_off
+        /// Comma-separated sections: cover, summary, environment, custom (the document), flows (one part per
+        /// test), test_steps, findings, backend_issues, fix_prompts, screenshots, sign_off
         #[arg(long, value_delimiter = ',')]
         sections: Option<Vec<String>>,
     },
@@ -610,8 +610,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 cfg.app.set_both(app);
             }
             // Named after the whole set, so every device's part of a split run has the same name.
-            let default_name =
-                files.first().and_then(|f| f.file_stem()).map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "run".into());
+            let default_name = flow::set_name(&cfg.resolve(&cfg.flows.dir), &files);
             // Check the variant names before starting.
             let variants: Vec<(String, Vec<(device::Setting, String)>)> = variants
                 .iter()
