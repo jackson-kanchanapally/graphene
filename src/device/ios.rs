@@ -277,6 +277,8 @@ pub struct Ios {
     next_args: Vec<String>,
     /// When the screen was last read, if it had nothing on it.
     empty_at: Option<std::time::Instant>,
+    /// The elements of the screen last read, with those of its bars, and what idb said of it.
+    bars: Option<(String, std::time::Instant, Vec<Element>)>,
     /// The recording going on, and its file.
     film: Option<(std::process::Child, std::path::PathBuf)>,
 }
@@ -339,6 +341,7 @@ impl Ios {
         Ok(Self {
             next_args: vec![],
             empty_at: None,
+            bars: None,
             film: None,
             info,
             size: None,
@@ -487,6 +490,63 @@ impl Ios {
             bail!("idb {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+}
+
+/// The navigation bars and toolbars on the screen that say nothing of what is in them: iOS 27 leaves their buttons and
+/// title out when asked for all elements.
+fn empty_bars(json: &str, els: &[Element]) -> Vec<Rect> {
+    let Ok(Value::Array(all)) = serde_json::from_str(json.trim()) else { return vec![] };
+    let bar = |n: &Value| {
+        let is = |k: &str| {
+            n[k].as_str().is_some_and(|v| ["nav bar", "navigation bar", "toolbar", "tab bar"].contains(&v.to_lowercase().as_str()))
+        };
+        let f = |k: &str| n["frame"][k].as_f64().unwrap_or(0.0) as i32;
+        let (x, y, w, h) = (f("x"), f("y"), f("width"), f("height"));
+        (n["type"] == "Group" && (is("role_description") || is("AXLabel")) && w > 60 && (20..=200).contains(&h)).then_some(Rect {
+            x1: x,
+            y1: y,
+            x2: x + w,
+            y2: y + h,
+        })
+    };
+    all.iter().filter_map(bar).filter(|b| !els.iter().any(|e| in_bar(e, b))).collect()
+}
+
+fn in_bar(e: &Element, bar: &Rect) -> bool {
+    let (x, y) = e.bounds.center();
+    !matches!(e.class.as_str(), "Group" | "Application")
+        && e.bounds.w() > 0
+        && (bar.x1..bar.x2).contains(&x)
+        && (bar.y1..bar.y2).contains(&y)
+}
+
+/// Add what is in the `empty_bars`, by asking what is at points along them.
+fn fill_bars(json: &str, els: &mut Vec<Element>, mut ask: impl FnMut(i32, i32) -> Option<String>) {
+    for bar in empty_bars(json, els) {
+        // (Two bars can share a place: the first one's buttons are the second one's.)
+        if els.iter().any(|e| in_bar(e, &bar)) {
+            continue;
+        }
+        // A bar with a large title has its buttons in a row above it.
+        let rows = if bar.h() > 76 { vec![bar.y1 + 26, bar.y2 - 26] } else { vec![bar.center().1] };
+        for y in rows {
+            let mut x = bar.x1 + 24;
+            while x < bar.x2 {
+                // (An idb that cannot tell will not for the next point either.)
+                let Some(said) = ask(x, y) else { return };
+                let at = parse_describe_all(&format!("[{}]", said.trim())).ok().and_then(|mut l| l.pop());
+                match at.filter(|e| in_bar(e, &bar) && e.bounds.w() < bar.w()) {
+                    Some(e) => {
+                        x = e.bounds.x2.max(x) + 12;
+                        if !els.iter().any(|o| o.bounds == e.bounds && o.class == e.class) {
+                            els.push(e);
+                        }
+                    }
+                    None => x += 34,
+                }
+            }
+        }
     }
 }
 
@@ -645,7 +705,17 @@ impl Device for Ios {
             std::thread::sleep(std::time::Duration::from_millis(250).saturating_sub(t.elapsed()));
         }
         let out = self.idb(&["ui", "describe-all", "--json"])?;
-        let els = parse_describe_all(&out)?;
+        let mut els = parse_describe_all(&out)?;
+        if self.sim() && !empty_bars(&out, &els).is_empty() {
+            // (Asking point by point takes a moment, so not again for a screen that is as it was.)
+            match &self.bars {
+                Some((of, at, with)) if *of == out && at.elapsed().as_secs() < 2 => els = with.clone(),
+                _ => {
+                    fill_bars(&out, &mut els, |x, y| self.idb(&["ui", "describe-point", &x.to_string(), &y.to_string()]).ok());
+                    self.bars = Some((out, std::time::Instant::now(), els.clone()));
+                }
+            }
+        }
         self.empty_at = (els.len() <= 1).then(std::time::Instant::now);
         // An app that goes on showing itself and nothing else (a starting one does for a moment): once per run, make
         // sure its elements are switched on.
@@ -1293,5 +1363,45 @@ mod tests {
         let els = parse_describe_all(json).unwrap();
         assert_eq!((els[0].class.as_str(), els[0].text.as_str(), els[0].clickable), ("Key", "1", true));
         assert_eq!(els[1].class, "Button");
+    }
+
+    #[test]
+    fn buttons_a_bar_keeps_to_itself_are_asked_for() {
+        let node = |ty: &str, label: &str, role: &str, f: [i32; 4]| {
+            serde_json::json!({ "type": ty, "AXLabel": label, "role_description": role, "enabled": true, "traits": [],
+                "frame": { "x": f[0], "y": f[1], "width": f[2], "height": f[3] } })
+        };
+        let screen = |more: Vec<Value>| {
+            let mut all = vec![
+                node("Application", "Notes", "application", [0, 0, 402, 874]),
+                node("Group", "", "Nav bar", [0, 78, 402, 54]),
+                node("Group", "", "Group", [0, 62, 402, 812]),
+                node("Group", "Toolbar", "Group", [0, 83, 402, 48]),
+            ];
+            all.extend(more);
+            Value::Array(all).to_string()
+        };
+        let inside = [
+            node("Button", "close", "button", [20, 82, 36, 36]),
+            node("Heading", "New note", "heading", [149, 89, 103, 20]),
+            node("Button", "Done", "button", [346, 82, 36, 36]),
+        ];
+        let json = screen(vec![]);
+        let mut els = parse_describe_all(&json).unwrap();
+        let mut asked = 0;
+        fill_bars(&json, &mut els, |x, _| {
+            asked += 1;
+            let hit = inside.iter().find(|n| {
+                (n["frame"]["x"].as_i64().unwrap()..).contains(&(x as i64))
+                    && n["frame"]["x"].as_i64().unwrap() + n["frame"]["width"].as_i64().unwrap() > x as i64
+            });
+            Some(hit.cloned().unwrap_or_else(|| node("Group", "", "Group", [0, 62, 402, 812])).to_string())
+        });
+        let found: Vec<String> = els.iter().skip(4).map(|e| e.label()).collect();
+        assert_eq!(found, ["close", "New note", "Done"]);
+        assert!(asked <= 11, "{asked}");
+        // A bar that lists its buttons is left alone.
+        let json = screen(vec![inside[2].clone()]);
+        assert!(empty_bars(&json, &parse_describe_all(&json).unwrap()).is_empty());
     }
 }

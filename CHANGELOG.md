@@ -10,7 +10,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Comparing the screen with a picture: `compare_screenshot` (Maestro's `assertScreenshot`), of the whole screen or one element. What differs is marked in red; `graphene run --update-screenshots` takes the pictures.
 - Video: `start_recording` / `stop_recording` (Maestro's `startRecording` / `stopRecording`) on simulators, emulators and Android devices, and `evidence.video: true` to film every flow.
 - `launch` takes `arguments` for the app and can open another `app`; `press` knows tab, lock, power, volume and TV remote keys. Also from Maestro: `travel`, `toggleAirplaneMode` and the `traits` selector.
+- Saved tests run by name, without AI and from anywhere in the project: `graphene run login`, `graphene run "Cart"` for a feature or a tag, `graphene run all`. `graphene run` lists them. Where a part of a name fits several tests, they are listed and none is run.
 - `graphene run -e NAME=value`, `--tags` and `--exclude-tags`.
+- Renamed buttons are found without AI ("Add" → "Put in basket"): from what the step touched, and what else was on the screen, when the flow last passed (kept in `.graphene/known/`), or from the change to the text in the app's git history (Swift, Kotlin, Java, JavaScript, JSX and Dart code, and translation files). With two candidates graphene does not guess, and a new button that pays, sends or deletes, in any of the common languages, is named in the error instead of pressed.
 
 ### Changed
 - Android: taps, swipes and typing go through graphene's helper on the device instead of one `adb shell input` each, apps start without `monkey`, and the checks after each step are one call to the device instead of four.
@@ -21,8 +23,21 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `graphene init` lists the harness files it creates in the clone's `.git/info/exclude` (local, never committed) instead of leaving them untracked, and prints a short summary (`-v` lists every file).
 
 ### Fixed
+- A `point` in a flow no longer presses whatever is there after a redesign. graphene knows what was at the position when the flow last passed: it follows that control if it has moved, and names it in the flow file; if a different control is there instead, the step fails and touches nothing. The log says what is at a position, and so does the error of a step that fails right after it.
+- `left_of` and `right_of` find what is in the same row. A check box left of a text could lose to a wide button further up, whose middle was nearer.
+- Controls without a label are recorded by the text beside them instead of by their position.
+- Healing no longer takes the opposite for a close match ("Check in" → "Check out", "Enable" → "Disable"), nor a control that was there beside the missing one when the flow last passed.
+- A step for "Add" no longer presses "Add to list" when "Add" itself is gone, if both were there when the flow last passed; a partial match that is pressed is named in the log.
+- A number as a selector matches only that number: "0" is not found in "$1.00", nor "10" in "$10,000". Typing prefers a field over a text that contains the field's name.
+- A check for part of a text waits while the screen says it is loading, so it no longer passes on something else that is already there.
+- `assert_not_visible` no longer passes on a screen of which nothing can be read yet, as while the app is busy opening the next one.
+- An API failure whose answer comes after the next step, or the next test case, has begun is reported for the one that made the call.
+- A row of a list behind a fixed footer is scrolled clear before it is tapped: the tap went to the footer, and the step passed.
+- The name of a picture is no longer reported as text that overlaps another.
 - iOS 27: an app that takes a few seconds to draw its first screen is waited for. The clock and battery, which iOS 27 lists among the app's elements, were taken for that screen, which gave "Blank screen" and steps that failed. An empty screen is also read less often, which slowed such an app down.
 - iOS 27: a button behind the keyboard, which iOS no longer lists, is found: graphene puts the keyboard away and looks again.
+- iOS 27: the buttons and the title of a navigation bar or toolbar, which iOS leaves out of the list of elements, are found.
+- `scroll_to` waits for a screen that is still loading, like other steps do, instead of giving up because nothing moves.
 - Typing a variable that is not set says so, instead of typing nothing.
 - iOS: an app that is not installed, or a wrong bundle id, is said to be that at once, instead of "App closed unexpectedly" after a minute's wait for a crash report.
 - Android: "System UI isn't responding" and the like, questions about another app that cover the one under test, are closed with Wait.

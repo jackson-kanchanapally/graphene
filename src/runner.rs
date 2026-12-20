@@ -137,6 +137,8 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
     if let Some(app) = &f.app {
         s.use_app(app);
     }
+    // (Continued after a step: what the steps before it touched was saved, or not, when they ran.)
+    s.begin_known(f.source.as_deref());
     if start == 0 {
         s.begin_flow_vars(f.imported.then_some(crate::compat::FIND_MS));
     }
@@ -174,7 +176,8 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
             failed = Some(out.action.clone());
             // An element that is gone and could not be healed: noted with the screen it was looked for on, so the
             // flow can be repaired after the run (or the driving AI redoes the step by hand).
-            let lost = !compound && out.error.as_deref().is_some_and(|e| e.contains("not found within"));
+            let lost =
+                !compound && out.error.as_deref().is_some_and(|e| e.contains("not found within") || e.contains(crate::session::MOVED));
             if let (true, Some(path), Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. }) = (lost, &f.source, a)
             {
                 s.pending_heal = Some((path.clone(), i, a.describe(), out.index));
@@ -208,6 +211,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
     if failed.is_none() && ran > 0 {
         s.flow_evidence();
     }
+    s.end_known(failed.is_none() && ran > 0);
     s.end_flow();
     FlowResult { name: f.name.clone(), passed: failed.is_none(), steps: ran, failed_step: failed, mode: "flow".into() }
 }

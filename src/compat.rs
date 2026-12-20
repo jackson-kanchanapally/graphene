@@ -345,7 +345,7 @@ fn selector(v: &Value) -> Result<Selector> {
     let Value::Mapping(m) = v else {
         return Ok(Selector { matches: Some(plain(v).context("a text or a selector is needed")?), ..Default::default() });
     };
-    let mut s = Selector::default();
+    let mut s = Selector { by_distance: true, ..Default::default() };
     let mut size = (None, None, 0);
     for (k, x) in m {
         let key = k.as_str().unwrap_or_default();

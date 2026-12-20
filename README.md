@@ -175,9 +175,13 @@ steps:
 Run it:
 
 ```sh
-graphene run .graphene/flows/login.yaml      # one test
-graphene run .graphene/flows                 # every test in the folder
+graphene run            # list your tests
+graphene run login      # run one: its file name, or a part of it that no other test has
+graphene run "Cart"     # run every test of a feature (or with a tag)
+graphene run all        # run them all
 ```
+
+This uses no AI. If a part of a name fits several tests, graphene lists them and runs none. A path works too: `graphene run tests/login.yaml`.
 
 `launch` opens the app where it was left. Put `- stop` before it to start from the app's first screen, or use `clear_state: true` to start as after a fresh install.
 
@@ -231,12 +235,12 @@ It avoids buttons such as log out, delete and pay. It also writes a map of your 
 ### Useful options
 
 ```sh
-graphene run .graphene/flows -d "iPhone 17"                 # on one device
-graphene run .graphene/flows --split                        # share the tests between all running devices
-graphene run .graphene/flows --tags smoke                   # only the tests with this tag
-graphene run .graphene/flows --variants normal,dark,large-text   # once per device setting
-graphene run .graphene/flows -e ENV=staging                 # pass a value to the tests
-graphene run .graphene/flows --pdf                          # also write a PDF report
+graphene run all -d "iPhone 17"                 # on one device
+graphene run all --split                        # share the tests between all running devices
+graphene run --tags smoke                       # only the tests with this tag
+graphene run all --variants normal,dark,large-text   # once per device setting
+graphene run all -e ENV=staging                 # pass a value to the tests
+graphene run all --pdf                          # also write a PDF report
 ```
 
 ### In CI
@@ -388,7 +392,7 @@ Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<
 | `graphene devices` | Lists devices | No |
 | `graphene smoke` | Opens the app and checks the first screen | No |
 | `graphene test "…"` | Runs a test written in plain English | Only if a step is unclear and you set up a model, or with `--ai` |
-| `graphene run <path>` | Runs test files or folders | Only for unclear plain-English files with a model set up, or with `--ai` |
+| `graphene run <name>` | Runs saved tests by name, feature or tag, `all` of them, or files and folders. Without a name: lists them | Only for unclear plain-English files with a model set up, or with `--ai` |
 | `graphene explore` | Taps through the app by itself | No |
 | `graphene inspect` | Lists what is on the screen | No |
 | `graphene results` | Shows the last run's issues | No |

@@ -60,9 +60,38 @@ pub fn stable_selector(el: &Element, els: &[Element], screen: (i32, i32)) -> Sel
         };
         return with_index(exact, el, els, screen);
     }
+    if let Some(sel) = beside(el, els, screen) {
+        return sel;
+    }
     let (x, y) = el.touch_point();
     let pct = |v: i32, total: i32| format!("{:.0}%", v as f32 * 100.0 / total.max(1) as f32);
     Selector { point: Some(format!("{},{}", pct(x, screen.0), pct(y, screen.1))), ..Default::default() }
+}
+
+/// Where an element without a label is, relative to the text in its row: the check box left of "Remember me". Unlike a
+/// position on the screen, that still holds when the screen is laid out anew.
+pub fn beside(el: &Element, els: &[Element], screen: (i32, i32)) -> Option<Selector> {
+    let middle = |e: &Element| e.bounds.center().1;
+    let mut row: Vec<&Element> = ui::interesting(els, screen)
+        .into_iter()
+        .filter(|e| !(e.text.trim().is_empty() && e.desc.trim().is_empty()) && e.class != "Key")
+        .filter(|e| e.bounds.y1 <= middle(el) && middle(el) < e.bounds.y2 || el.bounds.y1 <= middle(e) && middle(e) < el.bounds.y2)
+        .collect();
+    row.sort_by_key(|e| (e.bounds.center().0 - el.bounds.center().0).abs());
+    row.into_iter().find_map(|e| {
+        let label = e.label();
+        // The longest part without digits: amounts, counts and dates change.
+        let part = label.split(|c: char| c.is_ascii_digit() || c == '\n').map(|p| p.trim_matches(|c: char| !c.is_alphanumeric()));
+        let part = part.max_by_key(|p| p.chars().count()).filter(|p| p.chars().filter(|c| c.is_alphabetic()).count() >= 3)?;
+        let text = Some(Box::new(Selector { contains: Some(part.to_string()), ..Default::default() }));
+        let class = Some(el.short_class().to_string());
+        [
+            Selector { class: class.clone(), left_of: text.clone(), ..Default::default() },
+            Selector { class, right_of: text, ..Default::default() },
+        ]
+        .into_iter()
+        .find(|s| ui::find(els, s, screen).is_some_and(|f| f.bounds == el.bounds))
+    })
 }
 
 fn with_index(mut sel: Selector, el: &Element, els: &[Element], screen: (i32, i32)) -> Selector {
@@ -88,6 +117,13 @@ pub fn selector_value(sel: &Selector) -> Value {
     ] {
         if let Some(v) = v {
             pairs.push((k, s(v)));
+        }
+    }
+    for (k, v) in
+        [("above", &sel.above), ("below", &sel.below), ("left_of", &sel.left_of), ("right_of", &sel.right_of), ("child_of", &sel.child_of)]
+    {
+        if let Some(v) = v {
+            pairs.push((k, selector_value(v)));
         }
     }
     if let Some(i) = sel.index {
@@ -305,8 +341,8 @@ pub fn flow_file(name: &str, feature: Option<&str>, header: &str, steps: &[Value
 
 /// The element a step meant, when its selector no longer matches: the selector's attributes one at a time
 /// (an id that stayed while the text changed, or the other way round), then a close text match. Only a single,
-/// clear candidate counts.
-pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<Element> {
+/// clear candidate counts, and none that `another` knows to be something else.
+pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32), another: impl Fn(&Element) -> bool) -> Option<Element> {
     let parts: Vec<Selector> = [
         sel.id.as_ref().map(|v| Selector { id: Some(v.clone()), ..Default::default() }),
         sel.text.as_ref().map(|v| Selector { text: Some(v.clone()), ..Default::default() }),
@@ -318,6 +354,9 @@ pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<Eleme
     if parts.len() >= 2 {
         for p in &parts {
             if let [one] = ui::find_all(els, p, screen).as_slice() {
+                if another(one) {
+                    continue;
+                }
                 return Some((*one).clone());
             }
         }
@@ -329,7 +368,7 @@ pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<Eleme
     }
     let mut scored: Vec<(f32, &Element)> = ui::interesting(els, screen)
         .into_iter()
-        .filter(|e| e.clickable || e.editable)
+        .filter(|e| (e.clickable || e.editable) && !another(e))
         .map(|e| (similarity(&want, &norm(&e.label())), e))
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -359,6 +398,16 @@ fn similarity(a: &str, b: &str) -> f32 {
     let wa: std::collections::HashSet<&str> = a.split(' ').collect();
     let wb: std::collections::HashSet<&str> = b.split(' ').collect();
     let words = wa.intersection(&wb).count() as f32 / wa.union(&wb).count() as f32;
+    // One word in the place of another is another button, however much the rest is alike: "Check in" and
+    // "Check out", "Enable alerts" and "Disable alerts".
+    let only = |a: &str, other: &std::collections::HashSet<&str>| a.split(' ').filter(|w| !other.contains(w)).collect::<String>();
+    let (oa, ob) = (only(a, &wb), only(b, &wa));
+    if !oa.is_empty() && !ob.is_empty() && (oa.len() < a.replace(' ', "").len() || ob.len() < b.replace(' ', "").len()) {
+        let swapped = similarity(&oa, &ob);
+        if swapped < 0.6 {
+            return swapped.min(edit);
+        }
+    }
     edit.max(words)
 }
 
@@ -508,6 +557,10 @@ mod tests {
         assert_eq!((s.id.as_deref(), s.text.as_deref()), (Some("pay"), None), "amounts change between runs");
         assert_eq!(stable_selector(&els[2], &els, SCREEN).any.as_deref(), Some("Help"));
         assert_eq!(stable_selector(&els[3], &els, SCREEN).point.as_deref(), Some("15%,40%"));
+        // A check box without a label: by the text beside it, without the amounts in that.
+        let row = vec![el("", "", 10, 300), el("Remind me below 200 a day", "", 150, 300), el("Help", "", 10, 200)];
+        let s = stable_selector(&row[0], &row, SCREEN);
+        assert_eq!(inline(&selector_value(&s)), "{ class: \"Button\", left_of: { contains: \"Remind me below\" } }");
         let twins = vec![el("Add", "", 10, 10), el("Add", "", 10, 100)];
         let s = stable_selector(&twins[1], &twins, SCREEN);
         assert_eq!((s.text.as_deref(), s.index), (Some("Add"), Some(1)));
@@ -515,17 +568,24 @@ mod tests {
 
     #[test]
     fn heals_renamed_and_re_identified_elements() {
+        let no = |_: &Element| false;
         let els = vec![el("Sign in", "login", 10, 10), el("Create account", "signup", 10, 100)];
         // The text changed but the id stayed.
         let sel = Selector { id: Some("login".into()), text: Some("Log in".into()), ..Default::default() };
-        assert_eq!(heal(&els, &sel, SCREEN).unwrap().text, "Sign in");
+        assert_eq!(heal(&els, &sel, SCREEN, no).unwrap().text, "Sign in");
         // A close text match.
-        assert_eq!(heal(&els, &Selector::any("Create an account"), SCREEN).unwrap().id, "signup");
+        assert_eq!(heal(&els, &Selector::any("Create an account"), SCREEN, no).unwrap().id, "signup");
         // Nothing close: no guess.
-        assert!(heal(&els, &Selector::any("Checkout"), SCREEN).is_none());
+        assert!(heal(&els, &Selector::any("Checkout"), SCREEN, no).is_none());
         // Two equally close candidates: no guess.
         let twins = vec![el("Pay now", "", 10, 10), el("Pay later", "", 10, 100)];
-        assert!(heal(&twins, &Selector::any("Pay soon"), SCREEN).is_none());
+        assert!(heal(&twins, &Selector::any("Pay soon"), SCREEN, no).is_none());
+        // The opposite is not a close match.
+        for (was, now) in [("Check in", "Check out"), ("Enable alerts", "Disable alerts")] {
+            assert!(heal(&[el(now, "", 10, 10)], &Selector::any(was), SCREEN, no).is_none(), "{was} is not {now}");
+        }
+        // What was there beside it when the flow passed is something else.
+        assert!(heal(&els, &Selector::any("Create an account"), SCREEN, |e| e.id == "signup").is_none());
     }
 
     #[test]

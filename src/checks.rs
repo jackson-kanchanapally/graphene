@@ -238,7 +238,8 @@ impl Checker {
                 }
             }
             let texts: Vec<&&Element> =
-                vis.iter().filter(|e| !e.text.trim().is_empty() && !e.clickable && !e.editable && !whole(e)).collect();
+                // (The text of a picture is its name, not something drawn over another text.)
+                vis.iter().filter(|e| !e.text.trim().is_empty() && !e.clickable && !e.editable && !whole(e) && !drawn(e)).collect();
             for (i, a) in texts.iter().enumerate() {
                 for b in texts.iter().skip(i + 1) {
                     if a.bounds.contains(&b.bounds) || b.bounds.contains(&a.bounds) || a.text == b.text {
@@ -415,6 +416,10 @@ mod tests {
         let screen = (390, 844);
         let titles =
             |els: &[Element]| -> Vec<String> { c.analyze(els, screen, 1.0, Platform::Ios, "com.x").into_iter().map(|i| i.title).collect() };
+        // A row of a list behind the logo at the bottom: the text of a picture is its name.
+        let logo = Element { class: "Image".into(), ..el("brand_logo", r(150, 780, 250, 810), false) };
+        let row = el("Last row of the list", r(60, 785, 320, 805), false);
+        assert!(titles(&[row, logo]).iter().all(|t| !t.starts_with("Overlapping text")));
         // Cards of a sideways carousel, an edge-to-edge banner, a whole screen sliding in.
         let carousel = [el("Card 2", r(300, 300, 570, 400), true), el("Card 3", r(586, 300, 856, 400), true)];
         assert!(titles(&carousel).is_empty(), "{:?}", titles(&carousel));

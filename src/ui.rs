@@ -35,6 +35,9 @@ pub struct Selector {
     pub below: Option<Box<Selector>>,
     pub left_of: Option<Box<Selector>>,
     pub right_of: Option<Box<Selector>>,
+    /// `above` … `right_of` go by distance alone, as Maestro's do.
+    #[serde(skip)]
+    pub by_distance: bool,
     /// Inside this element.
     pub child_of: Option<Box<Selector>>,
     /// With all of these inside it.
@@ -168,6 +171,21 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
     !needle.is_empty() && fold_ws(hay).contains(&needle)
 }
 
+/// Like `contains_ci`, but a number is only in a text as a number of its own: "0" is not in "$1.00", "10" not in "$10,000".
+fn mentions(hay: &str, needle: &str) -> bool {
+    let needle = fold_ws(needle);
+    if needle.is_empty() || !needle.chars().all(|c| c.is_ascii_digit()) {
+        return contains_ci(hay, &needle);
+    }
+    let hay = fold_ws(hay);
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    hay.match_indices(&needle).any(|(i, _)| {
+        let (mut before, mut after) = (hay[..i].chars().rev(), hay[i + needle.len()..].chars());
+        let (b, a) = (before.next(), after.next());
+        !(digit(b) || digit(a) || matches!(b, Some('.' | ',')) && digit(before.next()) || a == Some(',') && digit(after.next()))
+    })
+}
+
 fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
@@ -178,6 +196,11 @@ fn id_matches(el_id: &str, want: &str) -> bool {
     }
     let short = el_id.rsplit('/').next().unwrap_or(el_id);
     el_id == want || short == want || norm(short) == norm(want)
+}
+
+/// Is it on the screen, at least in part?
+pub fn in_view(e: &Element, screen: (i32, i32)) -> bool {
+    visible(e, screen)
 }
 
 fn visible(e: &Element, screen: (i32, i32)) -> bool {
@@ -228,9 +251,16 @@ fn fits(e: &Element, sel: &Selector, els: &[Element], screen: (i32, i32)) -> boo
         && sel.has.iter().all(|c| find_all(els, c, screen).iter().any(|c| c.bounds != e.bounds && e.bounds.contains(&c.bounds)))
 }
 
-/// Keep what is above, below or beside the elements the selector names, the nearest first.
+/// Do two spans (the heights of two elements, or their widths) lie in one line: half of the smaller one at least?
+fn in_line(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.1.min(b.1) - a.0.max(b.0)) * 2 >= (a.1 - a.0).min(b.1 - b.0)
+}
+
+/// Keep what is above, below or beside the elements the selector names, the nearest first. Beside is in the same
+/// row: the check box left of a text, not a wide button further up whose middle happens to be nearer. Above and below
+/// prefer the same column.
 fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &[Element], screen: (i32, i32)) -> Vec<&'a Element> {
-    let mut out: Vec<(i64, &Element)> = out.into_iter().map(|e| (0, e)).collect();
+    let mut out: Vec<(bool, i64, &Element)> = out.into_iter().map(|e| (false, 0, e)).collect();
     type Beside = fn(&Rect, &Rect) -> bool;
     let sides: [(&Option<Box<Selector>>, Beside); 4] = [
         (&sel.above, |e, o| e.y2 <= o.y1 || e.y1 < o.y1 && e.y2 < o.y2),
@@ -239,25 +269,32 @@ fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &[Element], screen: 
         (&sel.right_of, |e, o| e.x1 >= o.x2 || e.x1 > o.x1 && e.x2 > o.x2),
     ];
     let mut placed = false;
-    for (other, beside) in sides.iter().filter_map(|(o, f)| o.as_ref().map(|o| (o, f))) {
+    for (i, other, beside) in sides.iter().enumerate().filter_map(|(i, (o, f))| o.as_ref().map(|o| (i, o, f))) {
         placed = true;
+        let sideways = i >= 2;
+        let lined = |e: &Rect, a: &Rect| match sideways {
+            _ if sel.by_distance => true,
+            true => in_line((e.y1, e.y2), (a.y1, a.y2)),
+            false => in_line((e.x1, e.x2), (a.x1, a.x2)),
+        };
         let anchors = find_all(els, other, screen);
         out = out
             .into_iter()
-            .filter_map(|(far, e)| {
+            .filter_map(|(off, far, e)| {
                 let (x, y) = e.bounds.center();
                 let d = |a: &&Element| {
                     let (ax, ay) = a.bounds.center();
-                    i64::from(x - ax).pow(2) + i64::from(y - ay).pow(2)
+                    (!lined(&e.bounds, &a.bounds), i64::from(x - ax).pow(2) + i64::from(y - ay).pow(2))
                 };
-                anchors.iter().filter(|a| beside(&e.bounds, &a.bounds)).map(d).min().map(|d| (far + d, e))
+                let nearest = anchors.iter().filter(|a| beside(&e.bounds, &a.bounds)).map(d).min();
+                nearest.filter(|(o, _)| !(sideways && *o)).map(|(o, d)| (off || o, far + d, e))
             })
             .collect();
     }
     if placed {
-        out.sort_by_key(|(d, _)| *d);
+        out.sort_by_key(|(off, d, _)| (*off, *d));
     }
-    out.into_iter().map(|(_, e)| e).collect()
+    out.into_iter().map(|(_, _, e)| e).collect()
 }
 
 /// Find matching elements, best first.
@@ -269,7 +306,7 @@ pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> V
         if !exact.is_empty() {
             exact
         } else {
-            let by_text: Vec<&Element> = vis.iter().copied().filter(|e| contains_ci(&e.text, a) || contains_ci(&e.desc, a)).collect();
+            let by_text: Vec<&Element> = vis.iter().copied().filter(|e| mentions(&e.text, a) || mentions(&e.desc, a)).collect();
             if !by_text.is_empty() {
                 by_text
             } else {
@@ -319,6 +356,17 @@ pub fn fingerprint(els: &[Element]) -> u64 {
         (&e.class, &e.text, &e.desc, e.bounds).hash(&mut h);
     }
     h.finish()
+}
+
+/// Is the place where `e` is touched, at the bottom of the screen, under something drawn over it: a list's row behind a
+/// fixed footer? What is drawn later lies on top; what is inside the other belongs to it.
+pub fn under_footer(e: &Element, els: &[Element], screen: (i32, i32)) -> bool {
+    let Some(i) = els.iter().position(|x| x.bounds == e.bounds && x.class == e.class && x.text == e.text) else { return false };
+    e.touch_point().1 * 100 > screen.1 * 85
+        && els[i + 1..].iter().filter(|o| visible(o, screen) && o.class != "Key").any(|o| {
+            let apart = !o.bounds.contains(&e.bounds) && !e.bounds.contains(&o.bounds);
+            apart && o.bounds.y2 < screen.1 && e.bounds.intersection(&o.bounds) * 10 > o.bounds.area()
+        })
 }
 
 pub fn find<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Option<&'a Element> {
@@ -493,6 +541,45 @@ mod tests {
         assert_eq!(find(&els, &Selector { has: vec![sel("Order 8")], ..Default::default() }, s).unwrap().text, "card");
         let corner = Selector { offset: Some("100%,50%".into()), ..sel("Order 7") };
         assert_eq!(corner.touch_point(&els[0]), (80, 120));
+    }
+
+    #[test]
+    fn a_row_behind_a_fixed_footer_is_told() {
+        let at = |text: &str, x1, y1, x2, y2| Element { bounds: Rect { x1, y1, x2, y2 }, ..el(text, "", true) };
+        let screen = (400, 900);
+        let els = [at("Orders", 20, 850, 380, 890), at("logo", 100, 840, 160, 865)];
+        assert!(under_footer(&els[0], &els, screen));
+        // A tab of a tab bar is drawn over the rows, not under them; nor is what a row contains over it.
+        assert!(!under_footer(&els[1], &els, screen));
+        let els = [at("Orders", 20, 850, 380, 890), at("New", 300, 860, 340, 880)];
+        assert!(!under_footer(&els[0], &els, screen));
+    }
+
+    #[test]
+    fn a_number_is_not_found_inside_another() {
+        assert!(mentions("$100.00", "100") && mentions("Step 2 of 3", "2") && mentions("Total 0", "0"));
+        assert!(!mentions("Paid $1.00", "0") && !mentions("$10,000", "10") && !mentions("$1,100", "100") && !mentions("2100", "100"));
+        assert!(mentions("Payment", "pay"), "words as before");
+    }
+
+    #[test]
+    fn beside_is_in_the_same_row() {
+        let at = |text: &str, x1, y1, x2, y2| Element { bounds: Rect { x1, y1, x2, y2 }, ..el(text, "", true) };
+        // The middle of the wide row further up is nearer to the text's than the check box is.
+        let mut els = vec![at("History", 20, 400, 380, 450), at("", 14, 560, 38, 584), at("Remind me when it runs low", 50, 555, 390, 589)];
+        let sel: Selector = serde_yaml::from_str("{ class: Button, left_of: { contains: Remind me } }").unwrap();
+        let screen = (400, 800);
+        assert_eq!(find(&els, &sel, screen).unwrap().bounds.x1, 14);
+        // As Maestro does it: the nearest middle.
+        assert_eq!(find(&els, &Selector { by_distance: true, ..sel.clone() }, screen).unwrap().text, "History");
+        // The check box is gone: nothing is beside the text, rather than another button.
+        els.remove(1);
+        assert!(find(&els, &sel, screen).is_none());
+        // Below: the same column first, else the nearest.
+        let els = [at("Total", 20, 100, 120, 130), at("Help", 300, 140, 380, 170), at("Pay", 20, 200, 120, 240)];
+        let below: Selector = serde_yaml::from_str("{ class: Button, below: { text: Total } }").unwrap();
+        assert_eq!(find(&els, &below, screen).unwrap().text, "Pay");
+        assert_eq!(find(&els[..2], &below, screen).unwrap().text, "Help");
     }
 
     #[test]

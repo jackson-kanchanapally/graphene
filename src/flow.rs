@@ -865,6 +865,94 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// A saved test as it can be asked for on the command line.
+struct Saved {
+    path: PathBuf,
+    /// The file's name without its extension.
+    stem: String,
+    name: String,
+    feature: String,
+    id: String,
+    tags: Vec<String>,
+}
+
+fn saved(dir: &Path) -> Vec<Saved> {
+    let read = |path: PathBuf| {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let yaml = matches!(path.extension().and_then(|x| x.to_str()), Some("yaml" | "yml"));
+        // (A file with a mistake is still one that can be asked for: running it says what is wrong.)
+        let head = yaml.then(|| serde_yaml::Deserializer::from_str(&text).next()).flatten();
+        let head = head.and_then(|d| <Value as serde::Deserialize>::deserialize(d).ok()).unwrap_or(Value::Null);
+        let field = |k: &str| get_str(&head, k).unwrap_or_default();
+        let tags = get(&head, "tags").and_then(Value::as_sequence).cloned().unwrap_or_default();
+        Saved {
+            stem: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            name: field("name"),
+            feature: field("feature"),
+            id: field("id"),
+            tags: tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+            path,
+        }
+    };
+    collect_files(&[dir.to_path_buf()]).into_iter().map(read).collect()
+}
+
+fn list(tests: &[&Saved]) -> String {
+    let wide = tests.iter().map(|t| t.stem.chars().count()).max().unwrap_or(0);
+    let line = |t: &&Saved| {
+        let feature = if t.feature.is_empty() { String::new() } else { format!("  [{}]", t.feature) };
+        format!("  {:<wide$}  {}{feature}", t.stem, t.name).trim_end().to_string() + "\n"
+    };
+    tests.iter().map(line).collect()
+}
+
+/// The saved tests in `dir`, for choosing one.
+pub fn list_saved(dir: &Path) -> String {
+    list(&saved(dir).iter().collect::<Vec<_>>())
+}
+
+/// What `graphene run <what>` means: files and folders as they are, `all`, and names of the saved tests in `dir`. A
+/// test is asked for by its file name, id or name, a set by its feature or tag, in any case and without punctuation.
+/// A part of a name is enough where only one test has it; with several none is run, as it may be one that pays.
+pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let mut tests: Option<Vec<Saved>> = None;
+    let mut out: Vec<PathBuf> = vec![];
+    for w in what {
+        let text = w.to_string_lossy();
+        // (A path that is not there is reported as such when it is read.)
+        if w.exists() || w.components().count() > 1 || w.extension().is_some() {
+            out.push(w.clone());
+            continue;
+        }
+        let tests = tests.get_or_insert_with(|| saved(dir));
+        let want = plain(&text);
+        let of = |f: &dyn Fn(&Saved) -> bool| tests.iter().filter(|t| f(t)).collect::<Vec<_>>();
+        let same = |s: &str| !want.is_empty() && plain(s) == want;
+        let part = |s: &str| !want.is_empty() && plain(s).contains(&want);
+        let exact = [
+            of(&|t| same(&t.stem)),
+            of(&|t| same(&t.id) || same(&t.name)),
+            if want == "all" { of(&|_| true) } else { vec![] },
+            of(&|t| same(&t.feature) || t.tags.iter().any(|x| same(x))),
+        ];
+        if let Some(found) = exact.iter().find(|l| !l.is_empty()) {
+            out.extend(found.iter().map(|t| t.path.clone()));
+            continue;
+        }
+        let parts = [of(&|t| part(&t.stem)), of(&|t| part(&t.name) || part(&t.feature))];
+        match parts.iter().find(|l| !l.is_empty()).map(Vec::as_slice) {
+            Some([one]) => out.push(one.path.clone()),
+            Some(many) => bail!("\"{text}\" can be {} tests, so nothing was run. Name one of them:\n{}", many.len(), list(many)),
+            None if tests.is_empty() => bail!("there is no file \"{text}\", and there are no saved tests in {}", dir.display()),
+            None => bail!("there is no test \"{text}\". The saved tests:\n{}", list(&tests.iter().collect::<Vec<_>>())),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    Ok(out)
+}
+
 /// The flows that carry one of the tags `only` (when there are any) and none of `not`.
 pub fn with_tags(files: Vec<PathBuf>, only: &[String], not: &[String]) -> Vec<PathBuf> {
     if only.is_empty() && not.is_empty() {
@@ -948,6 +1036,40 @@ pub fn matching(dir: &Path, what: &str) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_are_asked_for_by_name() {
+        let dir = std::env::temp_dir().join(format!("graphene-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, head) in [
+            ("cart-add", "name: Add to cart\nfeature: Cart\nid: CART_001\ntags: [smoke]"),
+            ("cart-pay", "name: Pay for the cart\nfeature: Cart"),
+            ("orders", "name: Order history\nfeature: Orders"),
+            ("all-orders-sync", "name: Sync\nfeature: Orders"),
+        ] {
+            std::fs::write(dir.join(format!("{file}.yaml")), format!("{head}\nsteps:\n  - launch\n")).unwrap();
+        }
+        let pick = |w: &[&str]| -> Result<Vec<String>> {
+            let l = pick(&dir, &w.iter().map(PathBuf::from).collect::<Vec<_>>())?;
+            Ok(l.iter().map(|p| p.file_stem().unwrap().to_string_lossy().into_owned()).collect())
+        };
+        assert_eq!(pick(&["cart-pay"]).unwrap(), ["cart-pay"]);
+        assert_eq!(pick(&["Cart Pay"]).unwrap(), ["cart-pay"]);
+        assert_eq!(pick(&["cart_001"]).unwrap(), ["cart-add"]);
+        assert_eq!(pick(&["pay"]).unwrap(), ["cart-pay"], "a part that only one has");
+        assert_eq!(pick(&["history"]).unwrap(), ["orders"]);
+        assert_eq!(pick(&["orders"]).unwrap(), ["orders"], "the file before the feature of that name");
+        assert_eq!(pick(&["Cart"]).unwrap(), ["cart-add", "cart-pay"], "a feature");
+        assert_eq!(pick(&["smoke", "cart-add"]).unwrap(), ["cart-add"], "once");
+        assert_eq!(pick(&["all"]).unwrap().len(), 4);
+        let e = pick(&["car"]).unwrap_err().to_string();
+        assert!(e.contains("2 tests") && e.contains("nothing was run") && e.contains("cart-pay  Pay for the cart  [Cart]"), "{e}");
+        assert!(pick(&["login"]).unwrap_err().to_string().contains("no test \"login\""));
+        assert!(pick(&["-"]).is_err());
+        assert_eq!(pick(&["other/login.yaml"]).unwrap(), ["login"], "a path stays one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn picks_flows_by_tag() {

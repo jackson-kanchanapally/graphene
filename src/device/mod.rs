@@ -136,6 +136,12 @@ impl Element {
         self.class == "Spinner" || (self.class.ends_with("ProgressBar") && w > 0 && (w - h).abs() * 10 <= w)
     }
 
+    /// Says that what it stands for is still being fetched: a spinner, or "Loading…" in its place.
+    pub fn is_loading(&self) -> bool {
+        let says = |t: &str| ["loading", "please wait"].contains(&t.trim().trim_end_matches(['.', '…', ' ']).to_lowercase().as_str());
+        self.is_spinner() || says(&self.text) || says(&self.desc)
+    }
+
     /// Human-friendly label: text, else description, else short id, else class.
     pub fn label(&self) -> String {
         if !self.text.trim().is_empty() {

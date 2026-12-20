@@ -19,6 +19,7 @@ mod flow;
 mod flowreport;
 mod integrate;
 mod js;
+mod known;
 mod map;
 mod matrix;
 mod mcp;
@@ -118,9 +119,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Run YAML flows (graphene's or Maestro's) and/or plain-English scenario files (.md/.txt), or folders of them
+    /// Run saved tests, without AI: `graphene run` lists them, `graphene run login` runs one, `graphene run all` all
     Run {
-        #[arg(required = true)]
+        /// A test's name (or a part of it), a feature, a tag, `all`, or files and folders: YAML flows (graphene's or
+        /// Maestro's) and plain-English scenarios (.md/.txt). Nothing: list the saved tests
+        #[arg(value_name = "TEST")]
         paths: Vec<PathBuf>,
         /// Run everything once per device setting: normal, dark, large-text, larger-text, small-text, landscape
         #[arg(long, value_delimiter = ',')]
@@ -506,7 +509,7 @@ fn flow_notes(data: &RunData) -> Vec<String> {
         .collect()
 }
 
-fn real_main(cli: Cli) -> Result<i32> {
+fn real_main(mut cli: Cli) -> Result<i32> {
     let cfg = Config::load(cli.config.as_deref())?;
     // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
     if let Cmd::Run { env, .. } = &cli.cmd {
@@ -515,6 +518,21 @@ fn real_main(cli: Cli) -> Result<i32> {
     if let Cmd::Run { update_screenshots: true, .. } = &cli.cmd {
         // SAFETY: no other thread has been started yet. (The environment, for the runs `--split` starts.)
         unsafe { std::env::set_var(session::RENEW_SCREENSHOTS, "1") };
+    }
+    if let Cmd::Run { paths, tags, exclude_tags, .. } = &mut cli.cmd {
+        let dir = cfg.resolve(&cfg.flows.dir);
+        if paths.is_empty() && tags.is_empty() && exclude_tags.is_empty() {
+            let tests = flow::list_saved(&dir);
+            if tests.is_empty() {
+                anyhow::bail!("there are no saved tests in {} (run graphene in the app's project folder)", dir.display());
+            }
+            println!(
+                "Saved tests:\n\n{tests}\nRun one:        graphene run <name>\nRun a feature:  graphene run \"<feature>\"\nRun them all:   graphene run all"
+            );
+            // (Nothing was tested: not a success, for a script that forgot to say what to run.)
+            return Ok(2);
+        }
+        *paths = if paths.is_empty() { vec![dir] } else { flow::pick(&dir, paths)? };
     }
     if let Cmd::Run { split: true, opts, paths, variants, tags, exclude_tags, .. } = &cli.cmd {
         if std::env::var_os(queue::ENV).is_none() {

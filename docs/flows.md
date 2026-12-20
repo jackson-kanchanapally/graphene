@@ -1,6 +1,6 @@
 # Flow steps
 
-A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Maestro flow files run too: see [Running Maestro flows](compatible-flows.md).
+A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. `graphene run login` runs the saved flow `login.yaml`, `graphene run all` every one, and `graphene run` lists them. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Maestro flow files run too: see [Running Maestro flows](compatible-flows.md).
 
 ## Test-case fields
 
@@ -35,9 +35,9 @@ Anywhere a step targets an element:
 | `{ contains: "cart" }` | text, desc or id containing it |
 | `{ class: Button }` | class name suffix |
 | `{ text: "Buy", index: 1 }` | second match |
-| `{ point: "50%,80%" }` | screen coordinates (absolute or %) |
+| `{ point: "50%,80%" }` | screen coordinates (absolute or %). Only for what has no element: see [Fixed positions](#fixed-positions) |
 | `{ matches: "Order \\d+" }` | a regular expression that the whole text or description matches (`id_matches` for the id) |
-| `{ text: "Delete", right_of: { text: "Order 7" } }` | the nearest one `above`, `below`, `left_of` or `right_of` another element, or inside it (`child_of`) |
+| `{ text: "Delete", right_of: { text: "Order 7" } }` | the nearest one `above`, `below`, `left_of` or `right_of` another element, or inside it (`child_of`). `left_of` and `right_of` are in the same row: `{ class: Button, left_of: { contains: "Remind me" } }` is the check box beside that text |
 | `{ text: "Pay", enabled: true }` | only in that state: `enabled`, `checked`, `selected`, `focused` |
 
 ## Steps
@@ -140,7 +140,7 @@ On failure the remaining steps are skipped (marked `skipped`), unless `continue_
 
 When an AI drives graphene over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes: `.graphene/flows/<feature>.yaml` (or the run name). The next run is `graphene run .graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
 
-- Each tapped element is saved by a selector that finds it again: its id and text together when it has both, otherwise its text or description, or a relative point for unlabelled icons. Text with digits (amounts, counts, dates) is left out when there is an id.
+- Each tapped element is saved by a selector that finds it again: its id and text together when it has both, otherwise its text or description. One without a label is saved by the text beside it (`{ class: Button, left_of: { contains: "Remember me" } }`), and only where there is none by its position. Text with digits (amounts, counts, dates) is left out when there is an id.
 - Text typed from a variable is saved as the variable (`${APP_PIN}`), never its value. A secret typed without a variable is saved as `${APP_SECRET}`, and a keypad entry as `${APP_PIN}`. The file's header says which to set.
 - Recordings start with `stop` and `launch`, so a replay begins from a fresh app start (data and logins are kept).
 - An existing flow is never overwritten: the recording is then kept as `recorded-flow.yaml` in the run folder.
@@ -191,6 +191,29 @@ When a replayed step's element is not on the screen (a label or id changed), gra
 ```
 
 Only taps, long presses and typing into a field are healed. Assertions never are: a changed text there may be the bug.
+
+### Renamed buttons
+
+"Add" and "Put in basket" have nothing in common as texts, so a close match cannot find a button that was renamed like that. graphene tells it, without AI, from two things:
+
+1. **The last run that passed.** When a flow passes, graphene keeps what each step touched and which other controls were on that screen (`.graphene/known/`). If "Add" is gone later, most of the screen is as it was, and one new button of the same kind is in its place or of its size, that is the button.
+2. **The app's git history.** For a flow that never passed here, graphene looks for the change that took the text out of the code (`git log -S`, in `source_dirs` or the project) and for the text that was put in its place. If one button on the screen has that text, that is the button.
+
+With two candidates graphene does not guess: the step fails and the report lists what is on the screen. What was already on the screen beside the old button is never taken for it ("Add to list" is not the renamed "Add"), and neither is the opposite ("Check out" is not a close match of "Check in").
+
+A renamed button that pays, sends, deletes or the like (graphene knows the words in the most common languages; `explore.avoid` adds yours) is not pressed either way: it may do at once what the old one only led to ("Pay now" opened a choice, "Pay $10" pays). The step fails and its error names the new button, so that you can change the step.
+
+After an intended rename, run the flow once and look at the change graphene made to the file. `git diff` shows it, with the old name in a comment.
+
+### Fixed positions
+
+`tap: { point: "11%,60%" }` says where to touch, not what. After a redesign another button may be there. So graphene keeps what was at the position when the flow last passed, and on the next runs:
+
+- the same control is still there: it is touched;
+- it has moved: graphene touches it where it is now, and names it in the flow file instead of the position;
+- it is gone, and a different control is at the position: the step fails with both names, and nothing is touched.
+
+A flow that has not passed yet has nothing to compare with. The log then says what is at the position (`at this position: "Delete"`), and if the next step fails, so does its error. Name the element wherever it has one. For the keyboard use `hide_keyboard`.
 
 When graphene cannot find a clear candidate, that flow stops there and the run goes on with the next flow: nothing waits for a person or an AI. The step is listed in the run summary and in the run's analysis (`graphene results`) under *Flows to repair*, with the elements that were on screen and a screenshot, so the flow can be fixed afterwards by editing that one step (or reported as a bug if the control is really gone). The analysis ends with the command that re-runs just those files.
 

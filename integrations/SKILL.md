@@ -109,6 +109,7 @@ Drive by hand (below) only what no flow covers yet: a new feature, or a path the
 - Many flows: `graphene_run_suite` splits them between every booted device and runs them in parallel.
 - `graphene_act` already returns the new screen, so do not call `graphene_screen` after it.
 - Do not add `wait` steps or sleeps; graphene waits until the screen settles.
+- Never write a `point` for something that has an element: after a redesign another button is there. For an unlabelled check box or icon use the text beside it (`{ class: Button, left_of: { contains: "Remember me" } }`), and `hide_keyboard` for the keyboard's Done.
 - Analyse from the analysis in one read, not finding by finding.
 
 ## PINs, passwords and OTPs

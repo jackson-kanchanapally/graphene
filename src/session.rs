@@ -275,8 +275,20 @@ pub struct Session {
     pub record_text: Option<String>,
     /// The flow file (if any) and step being run, for healing.
     pub replaying: Option<(Option<PathBuf>, usize)>,
+    /// What the steps of the flow being run touched when it last passed (see known.rs).
+    known: crate::known::Known,
+    /// The step being run, as `known` calls it.
+    known_key: Option<String>,
+    /// What the app's git history says about texts that were not found.
+    replaced: std::collections::HashMap<String, Vec<crate::known::Replaced>>,
+    /// What a step that finds nothing may have been looking for.
+    hint: String,
+    /// The last fixed position touched: the step, and what was there.
+    blind: Option<(usize, String)>,
     /// The element the current action found, and a selector that finds it again.
     last_target: Option<(Element, Selector)>,
+    /// The current action types: into a field.
+    typing: bool,
     /// The current action may be healed (taps, long presses, typing into a field).
     healable: bool,
     /// A flow step that could not be found or healed: the driving AI redoes it with graphene_act and the step
@@ -433,7 +445,13 @@ impl Session {
             record_text: None,
             replaying: None,
             last_target: None,
+            typing: false,
             healable: false,
+            known: Default::default(),
+            known_key: None,
+            replaced: Default::default(),
+            hint: String::new(),
+            blind: None,
             pending_heal: None,
             heals: vec![],
             states: Default::default(),
@@ -610,7 +628,7 @@ impl Session {
             return Ok((Some(el.clone()), el.touch_point()));
         }
         if let Some(p) = sel.resolve_point(screen) {
-            return Ok((None, p));
+            return if touch && self.replaying.is_some() { self.resolve_position(sel, p, screen) } else { Ok((None, p)) };
         }
         let started = Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
@@ -634,14 +652,16 @@ impl Session {
         // (message, since): an error message the app has been showing instead of the element.
         let mut error: Option<(String, Instant)> = None;
         let visible = |els: &[Element]| -> String {
-            ui::interesting(els, screen)
-                .iter()
-                .take(20)
-                .map(|e| format!("\"{}\"", util::short(&e.label(), 30)))
-                .collect::<Vec<_>>()
-                .join(", ")
+            // (To touch something, what can be touched is of interest first.)
+            let (first, rest): (Vec<_>, Vec<_>) =
+                ui::interesting(els, screen).into_iter().partition(|e| touch && (e.clickable || e.editable) && e.class != "Key");
+            let list = first.iter().chain(&rest).take(30);
+            list.map(|e| format!("\"{}\"", util::short(&e.label(), 30))).collect::<Vec<_>>().join(", ")
         };
+        let before = self.known_key.as_ref().filter(|_| self.healable).and_then(|k| self.known.of(k)).cloned();
         let mut keyboard_up = true;
+        // (Something may load for ever: then the check is made all the same.)
+        let loaded = started + Duration::from_millis((timeout_ms / 2).min(10_000));
         loop {
             let els = match self.hierarchy() {
                 Err(_) if misread < 3 => {
@@ -658,7 +678,20 @@ impl Session {
             if same.is_none_or(|(s, _)| s != layout_sig) {
                 same = Some((layout_sig, self.seen.filter(|(s, _)| *s == layout_sig).map_or_else(Instant::now, |(_, t)| t)));
             }
-            let found = ui::find(&els, sel, screen);
+            let mut found = ui::find(&els, sel, screen);
+            // What is typed goes into a field, not into a text that happens to contain the field's name.
+            if self.typing && found.is_some_and(|e| !e.editable && !ui::exact(e, sel)) {
+                found = ui::find_all(&els, sel, screen).into_iter().find(|e| e.editable).or(found);
+            }
+            // A check for part of a text ("$") says little while the screen is still loading what it is about.
+            let loading = !touch && Instant::now() < loaded && els.iter().any(|e| e.is_loading() && ui::in_view(e, screen));
+            if loading && found.is_some_and(|e| sel.contains.is_some() || !ui::exact(e, sel)) {
+                found = None;
+            }
+            // "Add" is gone and "Add to list", which was there beside it when the flow last passed, contains it: not that.
+            if let Some(b) = before.as_ref().filter(|_| found.is_some_and(|e| !ui::exact(e, sel))) {
+                found = ui::find_all(&els, sel, screen).into_iter().find(|e| !b.was_another(e));
+            }
             let steady = same.is_some_and(|(_, t)| t.elapsed() >= settled);
             if let Some(e) = found {
                 // "PAY" contained in "Payment from …" may only mean the screen is still loading:
@@ -667,7 +700,12 @@ impl Session {
                 let still = !touch || self.placed.get(&place(e)).is_some_and(|t| t.elapsed() >= settled);
                 if (still && (steady || ui::exact(e, sel))) || Instant::now() >= deadline {
                     self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
-                    return Ok((Some(e.clone()), sel.touch_point(e)));
+                    let e = e.clone();
+                    if self.healable && !ui::exact(&e, sel) {
+                        self.log(&format!("       (\"{}\", which contains it)", util::short(&e.label(), 60)));
+                    }
+                    self.note_touched(Some(&e), &els, screen);
+                    return Ok((Some(e.clone()), sel.touch_point(&e)));
                 }
             }
             // iOS 27 leaves out what is behind the keyboard: put that away once, as a person would, and look again.
@@ -694,7 +732,15 @@ impl Session {
                     // (A second, exact read of the same screen may follow: waited for only where this one saw nothing.)
                     worth_waiting |= r.is_empty();
                     // (What was read of a screen that has changed since is out of date.)
-                    if let Some(e) = ui::find(&r, sel, screen).filter(|_| of == sig) {
+                    // (A part of the label of something that is known to be another element, as for what is found in the tree.)
+                    let another = |e: &Element| {
+                        let on = crate::known::element_at(&els, e.bounds.center(), screen);
+                        !ui::exact(e, sel) && before.as_ref().is_some_and(|b| b.was_another(e) || on.is_some_and(|x| b.was_another(&x)))
+                    };
+                    if let Some(e) = ui::find(&r, sel, screen).filter(|e| of == sig && !another(e)) {
+                        if self.healable {
+                            self.log(&format!("       (read from the screenshot: \"{}\")", util::short(&e.label(), 60)));
+                        }
                         self.last_target = Some((e.clone(), record::stable_selector(e, &r, screen)));
                         return Ok((Some(e.clone()), sel.touch_point(e)));
                     }
@@ -702,11 +748,14 @@ impl Session {
                 Some((_, Err(std::sync::mpsc::TryRecvError::Empty))) | None => {}
                 Some(_) => reading = None,
             }
-            if found.is_none() && may_heal && started.elapsed() >= Duration::from_millis(timeout_ms.min(2500)) {
+            // (On a screen that has settled: one still loading lacks more than this element.)
+            let waited = started.elapsed() >= Duration::from_millis(timeout_ms.min(2500));
+            if found.is_none() && may_heal && waited && (steady || halfway) {
                 may_heal = false;
-                if let Some(e) = record::heal(&els, sel, screen) {
+                if let Some((e, why)) = self.find_renamed(&els, sel, screen) {
                     let new_sel = record::stable_selector(&e, &els, screen);
-                    self.note_heal(sel, &new_sel, "graphene");
+                    self.note_heal(sel, &new_sel, &why);
+                    self.note_touched(Some(&e), &els, screen);
                     self.last_target = Some((e.clone(), new_sel));
                     return Ok((Some(e.clone()), e.touch_point()));
                 }
@@ -732,11 +781,143 @@ impl Session {
             let pending =
                 worth_waiting && reading.as_ref().is_some_and(|(of, _)| *of == sig) && started.elapsed() < deadline - started + OCR_LOAD;
             if Instant::now() >= deadline && !pending {
-                bail!("{} not found within {} ms. Visible: {}", sel.describe(), timeout_ms, visible(&els));
+                bail!(
+                    "{} not found within {} ms. Visible: {}{}",
+                    sel.describe(),
+                    timeout_ms,
+                    visible(&els),
+                    self.after_blind() + &std::mem::take(&mut self.hint)
+                );
             }
             self.invalidate();
             std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
         }
+    }
+
+    /// Where to touch for a fixed position in a flow. It says nothing about what it is meant for, so graphene goes by
+    /// what was there when the flow last passed: if that has moved, it is touched where it is now; if something
+    /// else is there now, the step fails instead of pressing that.
+    fn resolve_position(&mut self, sel: &Selector, at: (i32, i32), screen: (i32, i32)) -> Result<(Option<Element>, (i32, i32))> {
+        let before = self.known_key.as_ref().and_then(|k| self.known.of(k)).cloned();
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let (els, hit) = loop {
+            let els = self.hierarchy().unwrap_or_default();
+            let hit = crate::known::element_at(&els, at, screen);
+            // (The screen may still be on its way to what it was.)
+            let Some(b) = before.as_ref().filter(|b| b.target.is_some()) else { break (els, hit) };
+            if hit.as_ref().is_some_and(|e| b.is_target(e, &els, screen)) || Instant::now() >= deadline {
+                break (els, hit);
+            }
+            self.invalidate();
+            std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
+        };
+        let there = hit.as_ref().map_or("nothing that can be touched".into(), |e| {
+            let unlabelled = e.text.trim().is_empty() && e.desc.trim().is_empty();
+            if unlabelled { format!("an unlabelled {}", e.short_class()) } else { format!("\"{}\"", util::short(&e.label(), 60)) }
+        });
+        if let Some((b, was)) = before.as_ref().and_then(|b| b.target.as_ref().map(|t| (b, t))) {
+            if !hit.as_ref().is_some_and(|e| b.is_target(e, &els, screen)) {
+                let moved = b.find(&els, screen).filter(|_| self.healable && self.cfg.flows.heal);
+                if let (None, Some(_)) = (&moved, hit.as_ref().filter(|e| b.may_be(e))) {
+                    self.log(&format!("       (at this position: {there}; last time {})", was.describe()));
+                    self.blind = Some((self.steps.len() + 1, there));
+                    self.note_touched(hit.as_ref(), &els, screen);
+                    return Ok((None, at));
+                }
+                let Some(e) = moved else {
+                    bail!(
+                        "{} {MOVED}: {there} is there now, and it was {} when this flow last passed. Not touched. Name the element \
+                         instead of its position: {}",
+                        sel.describe(),
+                        was.describe(),
+                        self.on_screen(&els, screen)
+                    );
+                };
+                let new_sel = record::stable_selector(&e, &els, screen);
+                self.note_heal(sel, &new_sel, &format!("graphene (it has moved; {there} is at the old position now)"));
+                self.note_touched(Some(&e), &els, screen);
+                self.last_target = Some((e.clone(), new_sel));
+                return Ok((Some(e.clone()), e.touch_point()));
+            }
+        }
+        self.log(&format!("       (at this position: {there})"));
+        self.blind = Some((self.steps.len() + 1, there));
+        self.note_touched(hit.as_ref(), &els, screen);
+        Ok((None, at))
+    }
+
+    /// A renamed button that pays, sends, deletes or the like is not pressed on a guess, however good: it may
+    /// do at once what the old one only led to. It is named in the step's error instead.
+    fn unless_final(&mut self, e: Element, why: String) -> Option<(Element, String)> {
+        if crate::known::is_final(&e.label(), &self.cfg.explore.avoid) {
+            self.hint = format!(
+                ". It may be called \"{}\" now ({}). graphene does not press a button like that on a guess: if it is the one, change the step",
+                util::short(&e.label(), 60),
+                why.trim_start_matches("graphene (").trim_end_matches(')')
+            );
+            return None;
+        }
+        Some((e, why))
+    }
+
+    /// The element of a step whose selector finds nothing any more, and how it was told.
+    fn find_renamed(&mut self, els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<(Element, String)> {
+        let before = self.known_key.as_ref().and_then(|k| self.known.of(k)).cloned();
+        let another = |e: &Element| before.as_ref().is_some_and(|b| b.was_another(e));
+        if let Some(e) = record::heal(els, sel, screen, another) {
+            return Some((e, "graphene".into()));
+        }
+        if let Some(e) = before.as_ref().and_then(|b| b.renamed(els, screen)) {
+            return self.unless_final(e, "graphene (the new button in its place since this flow last passed)".into());
+        }
+        // (Only a text can have been replaced in the code, and only one that says which element is meant.)
+        let placed = [&sel.above, &sel.below, &sel.left_of, &sel.right_of, &sel.child_of].iter().any(|p| p.is_some());
+        let text = sel.any.as_ref().or(sel.text.as_ref()).or(sel.desc.as_ref()).or(sel.contains.as_ref())?.clone();
+        if placed || sel.index.is_some() {
+            return None;
+        }
+        let changes = self.replaced.entry(text.clone()).or_insert_with(|| crate::known::replaced_in_code(&self.cfg, &text)).clone();
+        let (e, commit) = changes.iter().find_map(|c| c.find(&text, els, screen).filter(|e| !another(e)).map(|e| (e, c.commit.clone())))?;
+        self.unless_final(e, format!("graphene (renamed in the app's code by {commit})"))
+    }
+
+    /// Remember what the current step touches, for the flow's next run.
+    fn note_touched(&mut self, e: Option<&Element>, els: &[Element], screen: (i32, i32)) {
+        if let (true, Some(key)) = (self.healable, self.known_key.clone()) {
+            self.known.note(key, crate::known::Touched::new(e, els, screen));
+        }
+    }
+
+    /// Start a flow: what its steps touched when it last passed.
+    pub fn begin_known(&mut self, source: Option<&Path>) {
+        self.known = crate::known::Known::load(&self.cfg, source, &self.meta.platform);
+        self.blind = None;
+    }
+
+    pub fn end_known(&mut self, passed: bool) {
+        if passed {
+            self.known.save(&self.cfg);
+        }
+        self.known = Default::default();
+        self.blind = None;
+    }
+
+    /// After a step that found nothing: the step before it touched a position, which may have been the wrong thing.
+    fn after_blind(&self) -> String {
+        match &self.blind {
+            Some((step, there)) if *step == self.steps.len() => format!(
+                ". The step before it touched a fixed position, where {there} was: if that is not what it was meant for, name the \
+                 element there instead of its position"
+            ),
+            _ => String::new(),
+        }
+    }
+
+    /// What can be seen, for an error message.
+    fn on_screen(&self, els: &[Element], screen: (i32, i32)) -> String {
+        let list: Vec<String> =
+            ui::interesting(els, screen).iter().take(20).map(|e| format!("\"{}\"", util::short(&e.label(), 30))).collect();
+        format!("on screen are {}", list.join(", "))
     }
 
     /// A replayed step now finds its element with `new`: say so, and update the step in its flow file.
@@ -750,7 +931,11 @@ impl Session {
                 new,
                 &format!("healed by {by} on {}: was {}", &util::now_rfc3339()[..10], old.describe()),
             ) {
-                Ok(()) => msg.push_str(&format!(" and updated {}", path.display())),
+                Ok(()) => {
+                    msg.push_str(&format!(" and updated {}", path.display()));
+                    // (The next run knows the step by what it says then.)
+                    self.known_key = self.known_key.take().map(|k| k.replace(&old.describe(), &new.describe()));
+                }
                 Err(e) => msg.push_str(&format!("; could not update {}: {e:#}", path.display())),
             }
         }
@@ -950,9 +1135,17 @@ impl Session {
 
     /// Find the element to touch, hiding the keyboard when that covers it: the tap would type a key instead.
     fn resolve_uncovered(&mut self, sel: &Selector, timeout_ms: u64) -> Result<(Option<Element>, (i32, i32))> {
-        let (el, at) = self.resolve(sel, timeout_ms, true)?;
+        let (mut el, mut at) = self.resolve(sel, timeout_ms, true)?;
         if el.as_ref().is_none_or(|e| e.class == "Key") {
             return Ok((el, at));
+        }
+        let screen = self.screen_size()?;
+        let els = self.hierarchy()?;
+        if keyboard_top(&els).is_none() && el.as_ref().is_some_and(|e| ui::under_footer(e, &els, screen)) {
+            self.log("       (scrolling it out from under what covers it at the bottom of the screen)");
+            self.drag_list(screen.1 * 30 / 100)?;
+            self.settle(None)?;
+            (el, at) = self.resolve(sel, timeout_ms, true)?;
         }
         let Some(top) = self.keyboard_over(at.1)? else { return Ok((el, at)) };
         self.hide_keyboard(top, sel)?;
@@ -1250,6 +1443,8 @@ impl Session {
                 let (mut overshot, mut back) = (false, false);
                 // Is the list one that moves with the swipes made for a target whose place is known?
                 let mut glides = true;
+                // A screen on which nothing moves may have nothing on it yet: it gets the time other steps give it.
+                let (mut moved, deadline) = (false, Instant::now() + Duration::from_millis(el_timeout));
                 while swipes <= *max {
                     let els = self.hierarchy()?;
                     if let Some(e) = ui::find(&els, target, screen) {
@@ -1296,11 +1491,24 @@ impl Session {
                     if ui::signature(&after) + &texts(&after) == before {
                         unchanged += 1;
                         if unchanged >= 2 {
+                            let mut more = false;
+                            while !moved && !more && Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
+                                self.invalidate();
+                                let now = self.hierarchy()?;
+                                more = ui::signature(&now) + &texts(&now) != before;
+                            }
+                            if more {
+                                (unchanged, swipes) = (0, 0);
+                                continue;
+                            }
                             if back || !overshot {
                                 break;
                             }
                             (back, unchanged, swipes) = (true, 0, 0);
                         }
+                    } else {
+                        moved = true;
                     }
                 }
                 let els = self.hierarchy()?;
@@ -1326,6 +1534,8 @@ impl Session {
                     self.invalidate();
                     let els = self.hierarchy()?;
                     match ui::find(&els, target, screen) {
+                        // (A screen of which nothing can be read, as while the app is busy, does not show that it is gone.)
+                        None if Instant::now() < deadline && ui::interesting(&els, screen).is_empty() => {}
                         None => return Ok(None),
                         Some(e) if Instant::now() >= deadline => {
                             let r = e.bounds;
@@ -1549,6 +1759,9 @@ impl Session {
         self.before_tap = None;
         self.last_target = None;
         self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
+        self.hint.clear();
+        self.typing = matches!(action, Action::Input { .. });
+        self.known_key = (self.healable && self.replaying.is_some()).then(|| self.known.key(&action.describe()));
         let profile = std::env::var_os("GRAPHENE_PROFILE").is_some();
         let mut marks: Vec<(&str, Instant)> = vec![("start", t0)];
         self.own_shot = None;
@@ -1902,8 +2115,19 @@ impl Session {
                 );
                 // Same endpoint + status counts once.
                 f.key = format!("api|{}|{}|{}", ex.method, ex.url.split('?').next().unwrap_or(""), ex.status);
-                if let Some(id) = self.record_finding(f, step, Some(&ex)) {
-                    ids.push(id);
+                // An answer that came late belongs to the step, and the test case, that asked.
+                let asked = self.step_at(ex.started_ms).filter(|i| ex.started_ms > 0 && step.is_none_or(|s| *i < s));
+                if let Some(s) = asked.and_then(|i| self.steps.get(i - 1)) {
+                    (f.flow, f.feature) = (s.flow.clone(), s.feature.clone());
+                }
+                let Some(id) = self.record_finding(f, asked.or(step), Some(&ex)) else { continue };
+                match asked.and_then(|i| self.steps.get_mut(i - 1)) {
+                    Some(s) => {
+                        s.findings.push(id.clone());
+                        let (n, title) = (s.index, self.findings.items.iter().find(|f| f.id == id).map(|f| f.title.clone()));
+                        self.log(&format!("       ⚑ {id} (step {n}) {}", title.unwrap_or_default()));
+                    }
+                    None => ids.push(id),
                 }
             }
         }
@@ -2840,6 +3064,9 @@ fn in_a_row(e: &Element, els: &[Element]) -> bool {
 
 /// A flicked iOS list glides on as far as its speed takes it in this time (`UIScrollView.DecelerationRate.normal`).
 const GLIDE_MS: i32 = 500;
+
+/// Says in an error that a fixed position no longer holds what it did.
+pub const MOVED: &str = "is no longer the same element";
 
 /// How long macOS may take to load its text recognition model.
 const OCR_LOAD: Duration = Duration::from_secs(90);
