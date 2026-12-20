@@ -954,6 +954,16 @@ fn read_saved(path: PathBuf) -> Saved {
     }
 }
 
+fn words_of(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// "activation" and "activate", "payments" and "payment": one word with another ending.
+fn nearly(a: &str, b: &str) -> bool {
+    let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    a == b || same >= 4 && a.chars().count() - same <= 3 && b.chars().count() - same <= 3
+}
+
 fn list(tests: &[&Saved]) -> String {
     let wide = tests.iter().map(|t| t.stem.chars().count()).max().unwrap_or(0);
     let line = |t: &&Saved| {
@@ -961,6 +971,12 @@ fn list(tests: &[&Saved]) -> String {
         format!("  {:<wide$}  {}{feature}", t.stem, t.name).trim_end().to_string() + "\n"
     };
     tests.iter().map(line).collect()
+}
+
+/// The same for choosing between a few, with their tags: they tell the one that pays from the one that stops before.
+fn choices(tests: &[&Saved]) -> String {
+    let tags = |t: &&Saved| if t.tags.is_empty() { String::new() } else { format!("  ({})", t.tags.join(", ")) };
+    list(tests).lines().zip(tests).map(|(l, t)| format!("{l}{}\n", tags(t))).collect()
 }
 
 /// The saved tests in `dir`, for choosing one.
@@ -1009,9 +1025,29 @@ pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let parts = [of(&|t| part(&t.stem)), of(&|t| part(&t.name) || part(&t.feature))];
         match parts.iter().find(|l| !l.is_empty()).map(Vec::as_slice) {
             Some([one]) => out.push(one.path.clone()),
-            Some(many) => bail!("\"{text}\" can be {} tests, so nothing was run. Name one of them:\n{}", many.len(), list(many)),
+            Some(many) => bail!("\"{text}\" can be {} tests, so nothing was run. Name one of them:\n{}", many.len(), choices(many)),
             None if tests.is_empty() => bail!("there is no file \"{text}\", and there are no saved tests in {}", dir.display()),
-            None => bail!("there is no test \"{text}\". The saved tests:\n{}", list(&tests.iter().collect::<Vec<_>>())),
+            None => {
+                // The words in any order ("activate cart" for "Cart: activate it"), then words that are nearly the same.
+                let asked = words_of(&text);
+                let found = |t: &Saved, same: &dyn Fn(&str, &str) -> bool| {
+                    let has = words_of(&format!("{} {} {}", t.stem, t.name, t.feature));
+                    asked.iter().filter(|w| has.iter().any(|h| same(w, h))).count()
+                };
+                let exact = of(&|t| !asked.is_empty() && found(t, &|a, b| a == b) == asked.len());
+                if let [one] = exact[..] {
+                    out.push(one.path.clone());
+                    continue;
+                }
+                // (A guess is named, never run: it may be one that pays.)
+                let best = tests.iter().map(|t| found(t, &nearly)).max().unwrap_or(0);
+                let close = of(&|t| best > 0 && found(t, &nearly) == best);
+                if close.is_empty() || close.len() > 12 {
+                    bail!("there is no test \"{text}\". The saved tests:\n{}", list(&tests.iter().collect::<Vec<_>>()));
+                }
+                let run = if let [one] = close[..] { format!("\nRun it: graphene run {}", one.stem) } else { "\nName one of them.".into() };
+                bail!("there is no test \"{text}\", so nothing was run. Did you mean:\n{}{run}", choices(&close))
+            }
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -1161,6 +1197,16 @@ mod tests {
         assert!(e.contains("2 tests") && e.contains("nothing was run") && e.contains("cart-pay  Pay for the cart  [Cart]"), "{e}");
         assert!(pick(&["login"]).unwrap_err().to_string().contains("no test \"login\""));
         assert!(pick(&["-"]).is_err());
+        // The words in another order; and another form of one, which is a guess and is not run.
+        assert_eq!(pick(&["pay cart"]).unwrap(), ["cart-pay"]);
+        let e = pick(&["cart adding"]).unwrap_err().to_string();
+        assert!(e.contains("cart-add") && e.contains("nothing was run"), "{e}");
+        let e = pick(&["cart payments"]).unwrap_err().to_string();
+        assert!(e.contains("nothing was run") && e.contains("cart-add  Add to cart  [Cart]  (smoke)"), "{e}");
+        std::fs::write(dir.join("gift.yaml"), "name: Activate a card\nfeature: Gift cards\ntags: [pays]\nsteps: [launch]\n").unwrap();
+        let e = pick(&["card activation"]).unwrap_err().to_string();
+        assert!(e.contains("gift  Activate a card  [Gift cards]  (pays)") && e.contains("Run it: graphene run gift"), "{e}");
+        assert!(!e.contains("orders"), "only the close ones: {e}");
         assert_eq!(pick(&["other/login.yaml"]).unwrap(), ["login"], "a path stays one");
         let _ = std::fs::remove_dir_all(&dir);
     }
