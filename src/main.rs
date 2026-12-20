@@ -524,7 +524,10 @@ fn real_main(mut cli: Cli) -> Result<i32> {
         if paths.is_empty() && tags.is_empty() && exclude_tags.is_empty() {
             let tests = flow::list_saved(&dir);
             if tests.is_empty() {
-                anyhow::bail!("there are no saved tests in {} (run graphene in the app's project folder)", dir.display());
+                anyhow::bail!(
+                    "there are no saved tests in {} yet. Save one there as a YAML flow (an example: .graphene/examples/flows/login.yaml), or try `graphene test \"open the app and verify 'Welcome' is shown\"`. If there should be some, run graphene in the app's project folder",
+                    dir.display()
+                );
             }
             println!(
                 "Saved tests:\n\n{tests}\nRun one:        graphene run <name>\nRun a feature:  graphene run \"<feature>\"\nRun them all:   graphene run all"
@@ -937,8 +940,12 @@ fn doctor(cfg: &Config) -> Result<i32> {
     );
     let found = config::CONFIG_NAMES.iter().any(|n| cfg.root.join(n).is_file());
     println!("{} config: {}", ok(found), if found { cfg.root.display().to_string() } else { "not found (run `graphene init`)".into() });
-    println!("  android app: {}", cfg.app_id(Platform::Android).unwrap_or_else(|| "-".into()));
-    println!("  ios app:     {}", cfg.app_id(Platform::Ios).unwrap_or_else(|| "-".into()));
+    let app = |p| match cfg.app_id(p) {
+        Some(id) if id == integrate::EXAMPLE_APP => format!("✗ {id} is the example: put your app's id in the config"),
+        id => id.unwrap_or_else(|| "-".into()),
+    };
+    println!("  android app: {}", app(Platform::Android));
+    println!("  ios app:     {}", app(Platform::Ios));
     #[cfg(feature = "proxy")]
     {
         let ca = network::proxy::ca_dir().join("graphene-ca.pem");

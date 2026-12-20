@@ -877,6 +877,10 @@ struct Saved {
 }
 
 fn saved(dir: &Path) -> Vec<Saved> {
+    // (A folder that is not there yet holds no tests; it is not one itself.)
+    if !dir.exists() {
+        return vec![];
+    }
     collect_files(&[dir.to_path_buf()]).into_iter().map(read_saved).collect()
 }
 
@@ -1250,6 +1254,14 @@ steps:
         let f = parse_flow("name: Cart\nsetup: logged-in\nsteps:\n  - tap: Cart\n", None).unwrap();
         assert_eq!(f.setup.as_deref(), Some("logged-in"));
         assert!(parse_flow("steps:\n  - tap: Cart\n", None).unwrap().setup.is_none());
+    }
+
+    #[test]
+    fn a_project_without_tests_lists_none() {
+        let dir = std::env::temp_dir().join(format!("graphene-no-flows-{}", std::process::id()));
+        assert_eq!(list_saved(&dir), "");
+        let why = pick(&dir, &[PathBuf::from("login")]).unwrap_err().to_string();
+        assert!(why.contains("no saved tests"), "{why}");
     }
 
     #[test]

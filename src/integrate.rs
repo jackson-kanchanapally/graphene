@@ -2,7 +2,8 @@
 
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub const HARNESSES: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini", "agents", "antigravity"];
 
@@ -96,42 +97,120 @@ fn upsert_marked(path: &Path, section: &str, log: &mut Vec<String>) -> Result<()
     Ok(())
 }
 
-/// Best-effort detection of the app ids from the project sources.
-fn detect_ids(root: &Path) -> (Option<String>, Option<String>) {
-    let mut android = None;
-    let mut ios = None;
+/// What `init` finds out about the project from its sources.
+#[derive(Debug, Default, PartialEq)]
+struct Detected {
+    android: Option<String>,
+    ios: Option<String>,
+    /// The folders with the apps' code, relative to the project folder.
+    sources: Vec<String>,
+}
+
+/// The app's bundle id in an Xcode project: that of the target with an app icon where there is one, not of a framework
+/// or a test. An id set through a variable (`$(APP_ID)`) is looked up in `values`.
+fn bundle_id(project: &str, values: &HashMap<String, String>) -> Option<String> {
+    let re = regex_lite::Regex::new(r#"PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";\n]+)"?\s*;"#).unwrap();
+    let var = regex_lite::Regex::new(r"\$[({](\w+)(?::\w+)?[)}]").unwrap();
+    let mut found: Vec<(u8, String)> = vec![];
+    for settings in project.split("buildSettings = {").skip(1) {
+        let settings = settings.split("\n\t\t\t};").next().unwrap_or(settings);
+        let Some(c) = re.captures(settings) else { continue };
+        let mut id = c[1].trim().to_string();
+        // (A variable may be made of others.)
+        for _ in 0..4 {
+            let Some(v) = var.captures(&id) else { break };
+            let Some(value) = values.get(&v[1]) else { break };
+            id = id.replace(&v[0], value);
+        }
+        let test = id.to_lowercase().contains("test") || settings.contains("TEST_HOST") || settings.contains("TEST_TARGET_NAME");
+        if id.contains('$') || id.contains(char::is_whitespace) || test || settings.contains("DYLIB_INSTALL_NAME_BASE") {
+            continue;
+        }
+        found.push((if settings.contains("ASSETCATALOG_COMPILER_APPICON_NAME") { 0 } else { 1 }, id));
+    }
+    found.into_iter().min_by_key(|(rank, _)| *rank).map(|(_, id)| id)
+}
+
+/// Best-effort detection of the app ids and the code's folders from the project sources.
+fn detect(root: &Path) -> Detected {
+    const SKIP: &[&str] = &["node_modules", "build", "Pods", "target", "DerivedData"];
     let re_android = regex_lite::Regex::new(r#"applicationId\s*=?\s*["']([\w.]+)["']"#).unwrap();
-    let re_ios = regex_lite::Regex::new(r#"PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([\w.\-]+)"?;"#).unwrap();
-    let mut stack = vec![(root.to_path_buf(), 0)];
-    let mut budget = 4000;
-    while let Some((dir, depth)) = stack.pop() {
+    let re_value = regex_lite::Regex::new(r"(?m)^\s*(\w+)\s*=\s*([^\s/;]+)").unwrap();
+    let folder = |p: Option<&Path>| {
+        let rel = p?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+        Some(if rel.is_empty() { ".".to_string() } else { rel })
+    };
+    let mut out = Detected::default();
+    let mut projects: Vec<(PathBuf, String)> = vec![];
+    let mut values: HashMap<String, String> = HashMap::new();
+    // Nearest folders first: the app is closer to the top than what it is built from.
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0)]);
+    let mut budget = 8000;
+    while let Some((dir, depth)) = queue.pop_front() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
             budget -= 1;
             if budget == 0 {
-                return (android, ios);
+                queue.clear();
+                break;
             }
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
             if p.is_dir() {
-                if depth < 5
-                    && !name.starts_with('.')
-                    && !["node_modules", "build", "Pods", "target", "DerivedData"].contains(&name.as_str())
-                {
-                    stack.push((p, depth + 1));
+                let asset = [".xcassets", ".xcframework", ".framework", ".bundle", ".lproj"].iter().any(|x| name.ends_with(x));
+                if depth < 5 && !name.starts_with('.') && !asset && !SKIP.contains(&name.as_str()) {
+                    queue.push_back((p, depth + 1));
                 }
-            } else if android.is_none() && (name == "build.gradle" || name == "build.gradle.kts") {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    android = re_android.captures(&t).map(|c| c[1].to_string());
+            } else if out.android.is_none() && (name == "build.gradle" || name == "build.gradle.kts") {
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                if let Some(c) = re_android.captures(&text) {
+                    out.android = Some(c[1].to_string());
+                    out.sources.extend(folder(p.parent().map(|d| d.join("src")).filter(|d| d.is_dir()).as_deref()));
                 }
-            } else if ios.is_none() && name == "project.pbxproj" {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    ios = re_ios.captures_iter(&t).map(|c| c[1].to_string()).find(|id| !id.to_lowercase().contains("test"));
+            } else if name == "project.pbxproj" {
+                projects.push((p.clone(), std::fs::read_to_string(&p).unwrap_or_default()));
+            } else if name.ends_with(".xcconfig") {
+                for c in re_value.captures_iter(&std::fs::read_to_string(&p).unwrap_or_default()) {
+                    values.entry(c[1].to_string()).or_insert_with(|| c[2].to_string());
                 }
             }
         }
     }
-    (android, ios)
+    for (p, text) in &projects {
+        if let Some(id) = bundle_id(text, &values) {
+            out.ios = Some(id);
+            // (<folder>/App.xcodeproj/project.pbxproj)
+            out.sources.extend(folder(p.parent().and_then(Path::parent)));
+            break;
+        }
+    }
+    out.sources.dedup();
+    out
+}
+
+/// The app id of the template: one that is still to be filled in.
+pub const EXAMPLE_APP: &str = "com.example.app";
+
+/// The config for a project: the template with what was found out about it. A platform the project has no app for is
+/// commented out when there is one for the other.
+fn config_text(root: &Path, d: &Detected) -> String {
+    let mut text = CONFIG_TEMPLATE.to_string();
+    if let Some(name) = root.file_name().map(|n| n.to_string_lossy().replace(['"', '\\'], "")) {
+        text = text.replace(": My App\n", &format!(": \"{name}\"\n"));
+    }
+    for (head, key, id) in [("  android:\n", "package", &d.android), ("  ios:\n", "bundle_id", &d.ios)] {
+        let line = format!("    {key}: {EXAMPLE_APP}\n");
+        match id {
+            Some(id) => text = text.replace(&line, &format!("    {key}: {id}\n")),
+            None if d.android.is_some() || d.ios.is_some() => {
+                text = text.replace(&format!("{head}{line}"), &format!("  #{}    #{}", &head[1..], &line[3..]));
+            }
+            None => {}
+        }
+    }
+    let sources = d.sources.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
+    text.replace("source_dirs: [android/app/src, ios]", &format!("source_dirs: [{sources}]"))
 }
 
 pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String>> {
@@ -148,17 +227,13 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
     let existing_cfg = crate::config::CONFIG_NAMES.iter().map(|n| root.join(n)).find(|p| p.is_file());
     let cfg_path = existing_cfg.clone().unwrap_or_else(|| ws.join("graphene.yaml"));
     if existing_cfg.is_none() || force {
-        let (a, i) = detect_ids(root);
-        let mut text = CONFIG_TEMPLATE.to_string();
-        if let Some(a) = &a {
-            text = text.replace("package: com.example.app", &format!("package: {a}"));
-        }
-        if let Some(i) = &i {
-            text = text.replace("bundle_id: com.example.app", &format!("bundle_id: {i}"));
-        }
-        write_new(&cfg_path, &text, true, &mut log)?;
-        if a.is_some() || i.is_some() {
-            log.push(format!("  detected  android={} ios={}", a.unwrap_or_else(|| "-".into()), i.unwrap_or_else(|| "-".into())));
+        let d = detect(root);
+        write_new(&cfg_path, &config_text(root, &d), true, &mut log)?;
+        if d.android.is_some() || d.ios.is_some() {
+            let or = |id: Option<String>| id.unwrap_or_else(|| "-".into());
+            log.push(format!("  detected  android={} ios={}", or(d.android), or(d.ios)));
+        } else {
+            log.push(format!("  note      no app id found in the project: put yours in {} in place of {EXAMPLE_APP}", cfg_path.display()));
         }
     } else {
         log.push(format!("  kept      {}", cfg_path.display()));
@@ -272,6 +347,38 @@ mod tests {
         let cursor = read(".cursor/commands/graphene.md");
         assert!(!cursor.starts_with("---") && !cursor.contains("{{"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_finds_the_app_among_the_targets() {
+        let root = std::env::temp_dir().join(format!("graphene-init-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |p: &str, text: &str| {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), text).unwrap();
+        };
+        let target = |settings: &str| format!("\t\t\tbuildSettings = {{\n{settings}\n\t\t\t}};\n");
+        // A framework, the app with its id in a variable, and its tests.
+        let project = target("PRODUCT_BUNDLE_IDENTIFIER = com.acme.kit;\nDYLIB_INSTALL_NAME_BASE = \"@rpath\";")
+            + &target("PRODUCT_BUNDLE_IDENTIFIER = com.acme.widget;")
+            + &target("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;\nPRODUCT_BUNDLE_IDENTIFIER = \"$(SHOP_ID)\";")
+            + &target("PRODUCT_BUNDLE_IDENTIFIER = com.acme.shopTests;");
+        write("Shop/Shop.xcodeproj/project.pbxproj", &project);
+        write("Shop/Config/Shop.xcconfig", "// the shop\nBASE = com.acme\nSHOP_ID = $(BASE).shop\n");
+        let d = detect(&root);
+        assert_eq!(d, Detected { android: None, ios: Some("com.acme.shop".into()), sources: vec!["Shop".into()] });
+
+        let text = config_text(&root, &d);
+        let cfg: crate::config::Config = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(cfg.app_id(crate::device::Platform::Ios).as_deref(), Some("com.acme.shop"));
+        assert_eq!(cfg.app_id(crate::device::Platform::Android), None, "there is no Android app");
+        assert_eq!(cfg.project_name(), root.file_name().unwrap().to_string_lossy());
+        assert_eq!(cfg.source_dirs, ["Shop"]);
+
+        // Nothing to go by: both stay, to be filled in.
+        let cfg: crate::config::Config = serde_yaml::from_str(&config_text(&root, &Detected::default())).unwrap();
+        assert_eq!(cfg.app_id(crate::device::Platform::Android).as_deref(), Some(EXAMPLE_APP));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -25,6 +25,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The PDF report has graphene's look: the logo, black and greys, with colour only for results and severities. `primary_color` and `logo` still make it yours.
 
 ### Fixed
+- `graphene init` finds a bundle id that is set through a variable in an `.xcconfig` file, takes the app's and not a framework's, names the project after its folder instead of "My App", and lists the code folders that are there. `graphene doctor` says when the app id is still the example.
+- `graphene run` in a project without tests says so, instead of listing a test called "flows".
 - A run of several tests is named after what they are together (`all-tests`, their feature, their folder) and its report after the project, instead of both after the first test. It is compared with the last run of the same set, no longer with a run of that first test alone.
 - A flow without a `feature` is no longer listed under the feature of the flow that ran before it.
 - The red box on a screenshot is left out when the tap led to another screen, where it was around something else.
