@@ -694,6 +694,13 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                     let at = table(&mut l, &heads, &widths, &rows);
                     l.to_findings = findings.iter().map(|f| f.id.clone()).zip(at).collect();
                 }
+                if let Some(open) = crate::rules::details(data) {
+                    l.heading("Not confirmed");
+                    for (i, line) in open.lines().enumerate() {
+                        let (size, ink) = if i == 0 { (10.5, INK) } else { (10.0, MUTED) };
+                        l.para(&t(line.trim()), size, Font::Regular, ink);
+                    }
+                }
                 let gaps = crate::coverage::load(input.run_dir).map(|c| (c.headline(), c.gaps())).filter(|(_, g)| !g.is_empty());
                 if let Some((head, gaps)) = gaps {
                     l.heading("Not tested");
@@ -1063,6 +1070,7 @@ fn render_part(l: &mut Layout, p: &Part, i: usize, several: Option<bool>, pc: &P
     row("Checks", case.scenario.filter(|s| *s != p.name));
     row("Precondition", case.precondition);
     row("Expected result", case.expected);
+    row("Rules", case.basis.filter(|b| b.ruled()).map(|b| b.text()));
     row("Device", p.run.map(|r| r.device.clone()));
     row("Steps", Some(format!("{passed} of {} passed in {}", p.steps.len(), took(p.duration_ms()))));
     l.kv(&rows);

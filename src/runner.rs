@@ -417,7 +417,8 @@ fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) ->
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let source = std::fs::canonicalize(path).unwrap_or(path.to_path_buf()).display().to_string();
     if matches!(ext, "md" | "txt") {
-        let (name, feature, case, body) = scenario::meta(&text);
+        let (name, feature, mut case, body) = scenario::meta(&text);
+        crate::rules::note(&s.cfg, path, s.feature.as_deref(), &mut case);
         let name = name.unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
         s.meta.sources.insert(name.clone(), source);
         return Ok((run_scenario(s, &name, feature.or_else(|| s.feature.clone()), &body, force_ai)?, case));
@@ -428,6 +429,7 @@ fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) ->
         f.feature = s.feature.clone();
     }
     let mut case = f.case.clone();
+    crate::rules::note(&s.cfg, path, s.feature.as_deref(), &mut case);
     if case.precondition.is_none() {
         case.precondition = f.setup.as_ref().map(|x| format!("Starts from the setup \"{x}\""));
     }

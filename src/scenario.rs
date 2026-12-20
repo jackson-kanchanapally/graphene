@@ -263,7 +263,7 @@ pub fn compile(text: &str) -> Compiled {
 }
 
 /// Front matter for scenario files: `# Title`, `Feature: X` (or `Module:`), `Scenario: Y`, and the test-case lines
-/// `ID:`, `Precondition:`, `Expected:` and `Priority:`.
+/// `ID:`, `Precondition:`, `Expected:`, `Priority:` and `Checks:` (the rules it checks).
 pub fn meta(text: &str) -> (Option<String>, Option<String>, crate::flow::TestCase, String) {
     let mut name = None;
     let mut feature = None;
@@ -291,6 +291,8 @@ pub fn meta(text: &str) -> (Option<String>, Option<String>, crate::flow::TestCas
             case.expected = Some(x);
         } else if let Some(x) = field(l, &["priority"]) {
             case.priority = Some(x);
+        } else if let Some(x) = field(l, &["checks", "rules"]).filter(|x| x.split(',').all(|r| !r.trim().contains(' '))) {
+            case.checks = x.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
         } else {
             body.push(line);
         }

@@ -195,6 +195,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
         None
     };
     let code = children.iter().map(|c| c.status.unwrap_or(2)).max().unwrap_or(2);
+    let code = crate::rules::exit_code(&data, code);
     let rows: Vec<Value> = children
         .iter()
         .map(|c| {
@@ -215,7 +216,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
                 "status": data.meta.status, "run_dir": dir, "workbook": crate::workbook::path(cfg),
                 "analysis": crate::analysis::run_text(&dir).ok(), "stuck": data.meta.stuck, "flaky": data.meta.flaky,
                 "changes_since_last_run": data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)).map(|c| c.headline()),
-                "pdf": pdf_path, "devices": rows,
+                "not_confirmed": crate::rules::details(&data), "pdf": pdf_path, "devices": rows,
             }))?
         );
     } else {
@@ -246,6 +247,9 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
         }
         if let Some(c) = data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)) {
             eprintln!("{}", c.headline());
+        }
+        if let Some(n) = crate::rules::summary(&data) {
+            eprintln!("\n{n}");
         }
         if let Some(g) = crate::coverage::after_run(&dir) {
             eprintln!("\n{g}");

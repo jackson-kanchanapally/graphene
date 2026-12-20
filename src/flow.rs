@@ -390,6 +390,12 @@ pub struct TestCase {
     pub expected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    /// The rules of the feature it checks (`checks: [R1]`, see rules.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// What the expected result rests on, as it was when the test ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<crate::rules::Basis>,
 }
 
 impl TestCase {
@@ -422,7 +428,7 @@ pub struct Flow {
 }
 
 /// A text field that may also be written as a list (one item per line).
-fn get_text(v: &Value, keys: &[&str]) -> Option<String> {
+pub fn get_text(v: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| match get(v, k)? {
         Value::Sequence(items) => {
             let lines: Vec<String> = items.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect();
@@ -867,6 +873,8 @@ fn parse_at(text: &str, source: Option<&Path>, mut at: Place) -> Result<Flow> {
             precondition: get_text(&meta, &["precondition", "pre_condition", "preconditions"]),
             expected: get_text(&meta, &["expected", "expected_result", "expected_results"]),
             priority: get_text(&meta, &["priority"]),
+            checks: crate::rules::named_rules(&meta),
+            basis: None,
         },
         tags: get(&meta, "tags")
             .and_then(Value::as_sequence)

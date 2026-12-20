@@ -29,6 +29,7 @@ mod publish;
 mod queue;
 mod record;
 mod report;
+mod rules;
 mod runner;
 mod scenario;
 mod security;
@@ -150,6 +151,10 @@ enum Cmd {
         /// Take the pictures that `compare_screenshot` / `assertScreenshot` compare with anew, instead of comparing.
         #[arg(long)]
         update_screenshots: bool,
+        /// Do not count the run as passed while what a test expects is confirmed by no requirement and no person
+        /// (see `graphene rules`)
+        #[arg(long)]
+        require_confirmed: bool,
         #[command(flatten)]
         opts: RunOpts,
     },
@@ -303,6 +308,26 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What is right, apart from what the app does: the rules of a feature, which tests check them and which nobody has
+    /// confirmed. In a terminal it asks about each of those. Without AI and without a device
+    Rules {
+        /// The feature, as its tests call it (default: list all)
+        feature: Option<String>,
+        /// Write what the feature's tests expect now as rules (.graphene/features/<feature>.yaml) to correct or approve
+        #[arg(long, requires = "feature")]
+        save: bool,
+        /// Approve these rules at once: R1,R2 or all (only a person in a terminal can)
+        #[arg(long, value_delimiter = ',', requires = "feature", conflicts_with = "save")]
+        approve: Vec<String>,
+        /// Add a rule in your own words: --add "A cart holds at most 10 of one item"
+        #[arg(long, value_name = "RULE", requires = "feature", conflicts_with_all = ["save", "approve"])]
+        add: Option<String>,
+        /// Where the added rule is written down, e.g. "Requirements, page 4"
+        #[arg(long, requires = "add")]
+        source: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the MCP server on stdio (used by AI harnesses)
     Mcp,
 }
@@ -367,11 +392,12 @@ fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Valu
             Err(e) => eprintln!("\npublish failed: {e:#}"),
         }
     }
-    Ok(match data.meta.status.as_str() {
+    let code = match data.meta.status.as_str() {
         "error" => 2,
         "failed" => 1,
         _ => 0,
-    })
+    };
+    Ok(rules::exit_code(&data, code))
 }
 
 /// Run flows from a split run's queue until it is empty. A flow that fails is put back once for another device.
@@ -445,6 +471,7 @@ fn print_summary(
             "analysis": analysis::run_text(dir).ok(),
             "stuck": data.meta.stuck,
             "coverage": coverage::load(dir),
+            "not_confirmed": rules::details(data),
             "pdf": pdf,
             "steps": {"total": data.steps.len(), "failed": data.steps.iter().filter(|s| s.status == session::StepStatus::Failed).count()},
             "flows": flows,
@@ -497,6 +524,9 @@ fn print_summary(
             eprintln!("  ✗ {} step {} ({}): {}", st.file, st.step, st.flow, st.action);
         }
     }
+    if let Some(n) = rules::summary(data) {
+        eprintln!("\n{n}");
+    }
     if let Some(g) = coverage::after_run(dir) {
         eprintln!("\n{g}");
     }
@@ -546,6 +576,9 @@ fn real_main(mut cli: Cli) -> Result<i32> {
     if let Cmd::Run { update_screenshots: true, .. } = &cli.cmd {
         // SAFETY: no other thread has been started yet. (The environment, for the runs `--split` starts.)
         unsafe { std::env::set_var(session::RENEW_SCREENSHOTS, "1") };
+    }
+    if let Cmd::Run { require_confirmed: true, .. } = &cli.cmd {
+        rules::require();
     }
     if let Cmd::Run { paths, tags, exclude_tags, .. } = &mut cli.cmd {
         let dir = cfg.resolve(&cfg.flows.dir);
@@ -920,6 +953,50 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 }
             }
             Ok(if c.complete() { 0 } else { 1 })
+        }
+        Cmd::Rules { feature, save, approve, add, source, json } => {
+            use std::io::IsTerminal;
+            // (Approving is a person's word. An agent or a script has no terminal to give it in.)
+            let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if let (Some(f), Some(words)) = (&feature, &add) {
+                let mut typed = std::io::stdin().lock();
+                let input = person.then_some(&mut typed as &mut dyn std::io::BufRead);
+                rules::add(&cfg, f, words, source.as_deref(), input, &mut std::io::stdout())?;
+                return Ok(0);
+            }
+            if let (Some(f), true) = (&feature, save) {
+                let (file, n) = rules::draft(&cfg, f)?;
+                println!(
+                    "{} in {}\nCorrect them there, or go through them one by one: graphene rules \"{f}\"",
+                    if n == 1 { "1 rule written".into() } else { format!("{n} rules written") },
+                    file.display()
+                );
+                return Ok(0);
+            }
+            if let (Some(f), false) = (&feature, approve.is_empty()) {
+                if !person {
+                    anyhow::bail!("rules are approved by a person: run this in a terminal yourself");
+                }
+                println!("Approved: {}", rules::approve_named(&cfg, f, &approve)?);
+                return Ok(0);
+            }
+            let all = rules::overview(&cfg, feature.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&all)?);
+                return Ok(0);
+            }
+            print!("{}", all.text());
+            let Some(f) = &feature else {
+                println!("\nOne feature, and its rules to approve: graphene rules \"<feature>\"");
+                return Ok(0);
+            };
+            if !all.without_rule.is_empty() {
+                println!("\nTo write what these tests expect as rules to correct or approve: graphene rules \"{f}\" --save");
+            }
+            if person && all.rules.iter().any(|r| !r.confirmed) {
+                rules::review(&cfg, f, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
+            }
+            Ok(0)
         }
         Cmd::Mcp => {
             mcp::serve(cfg)?;

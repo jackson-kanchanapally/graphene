@@ -31,6 +31,7 @@ graphene must work for every app. Do not tune a check, a word list or a default 
 | Built-in AI agent | `src/agent.rs` |
 | Exploration | `src/explore.rs` |
 | What is not tested | `src/coverage.rs` |
+| Rules and what is not confirmed | `src/rules.rs` |
 | UI heuristics | `src/checks.rs` |
 | Network capture & triage | `src/network/` |
 | Findings, fix prompts, findings.md | `src/findings.rs` |

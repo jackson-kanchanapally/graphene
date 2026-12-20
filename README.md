@@ -428,6 +428,16 @@ Buttons in the app's code for this, never on screen in any test (a screen or sta
 
 To say what the flows of a feature are, run `graphene coverage "Cart" --save` and correct the list it writes: [how it works](docs/flows.md#every-flow-of-a-feature).
 
+## When the code itself is wrong
+
+A test written from the app's code expects what the code does, also when that is a mistake. So say what is right, in plain words:
+
+```sh
+graphene rules "Cart" --add "A cart holds at most 10 of one item"
+```
+
+graphene asks which test checks it. A test whose rules come from you or from a requirement is confirmed. One whose rule comes only from the code is marked **not confirmed**, in the terminal and in the reports. Rules are optional: use them where a mistake is costly. `graphene rules "Cart"` shows the rules and asks you about the open ones; no AI can approve them for you: [how it works](docs/flows.md#rules-what-is-right-not-only-what-the-app-does).
+
 ## Commands at a glance
 
 | Command | What it does | Uses AI |
@@ -441,6 +451,7 @@ To say what the flows of a feature are, run `graphene coverage "Cart" --save` an
 | `graphene explore` | Taps through the app by itself | No |
 | `graphene inspect` | Lists what is on the screen | No |
 | `graphene coverage` | Says what of a feature has no test yet | No |
+| `graphene rules` | Shows what is right by your rules, adds one (`--add "…"`), and asks you to approve or correct the open ones | No |
 | `graphene results` | Shows the last run's issues | No |
 | `graphene verify GF-…` | Checks whether an issue is fixed | No |
 | `graphene compare` | Compares two runs | No |

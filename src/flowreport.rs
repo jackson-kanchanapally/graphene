@@ -176,6 +176,7 @@ fn case_json<'a>(dir: &Path, data: &'a RunData, api: &[ApiCall], c: &'a CaseResu
         description: case.scenario.as_deref(),
         precondition: case.precondition.as_deref(),
         expected: case.expected.as_deref(),
+        expected_from: case.basis.as_ref(),
         priority: case.priority.as_deref(),
         issues_count: issues.len(),
         failed_step,
@@ -211,6 +212,9 @@ struct CaseFile<'a> {
     precondition: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected: Option<&'a str>,
+    /// The rules behind the expected result, and whether a requirement or a person confirms them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_from: Option<&'a crate::rules::Basis>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priority: Option<&'a str>,
     issues_count: usize,

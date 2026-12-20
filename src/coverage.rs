@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use crate::config::Config;
 use crate::flow::{self, Saved};
 use crate::session::{FlowRun, RunData, StepRecord};
-use crate::{ui, util};
+use crate::{rules, ui, util};
 
 /// Where the lists of a feature's flows are, beside the saved tests.
 const FEATURES: &str = "features";
@@ -63,6 +63,9 @@ pub struct Coverage {
     pub untouched: Vec<Untouched>,
     /// Buttons in the feature's code that were never on screen, with the file they are in.
     pub never_seen: Vec<(String, String)>,
+    /// The feature's rules, with the tests that check them (see rules.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<rules::RuleState>,
 }
 
 /// A flow in the list of a feature's flows.
@@ -75,7 +78,7 @@ struct Wanted {
 }
 
 /// Letters and digits only, in lower case.
-fn plain(s: &str) -> String {
+pub fn plain(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
@@ -208,7 +211,12 @@ fn checklist(cfg: &Config, feature: &str) -> anyhow::Result<Option<(PathBuf, Str
 fn parse_checklist(text: &str) -> anyhow::Result<(String, Vec<Wanted>)> {
     use anyhow::Context;
     let v: serde_yaml::Value = serde_yaml::from_str(text)?;
-    let list = v.get("flows").and_then(|f| f.as_sequence()).context("a list of `flows:` is needed (`- Add a product`)")?;
+    // (A file with only the rules of a feature says nothing about its flows.)
+    let ruled = !rules::parse(&v)?.is_empty();
+    let list = match v.get("flows").and_then(|f| f.as_sequence()) {
+        None if ruled => &vec![],
+        l => l.context("a list of `flows:` is needed (`- Add a product`)")?,
+    };
     let mut out = vec![];
     for (i, f) in list.iter().enumerate() {
         let get = |k: &str| f.get(k).and_then(|x| x.as_str()).map(str::to_string);
@@ -449,7 +457,9 @@ pub fn of(cfg: &Config, feature: Option<&str>) -> anyhow::Result<Coverage> {
         Some(f) => unseen_in_code(cfg, f, &here, &elsewhere),
         None => vec![],
     };
-    Ok(Coverage { feature: name, checklist: list.map(|(p, _, _)| p), flows, untouched: by_step, never_seen })
+    let rules = name.as_deref().map(|f| rules::overview(cfg, Some(f)).rules).unwrap_or_default();
+    let checklist = list.filter(|(_, _, l)| !l.is_empty()).map(|(p, _, _)| p);
+    Ok(Coverage { feature: name, checklist, flows, untouched: by_step, never_seen, rules })
 }
 
 /// Code that makes something to press, by the names everyone gives it.
@@ -570,6 +580,7 @@ impl Coverage {
         self.flows.iter().all(|f| matches!(f.state, State::Passed | State::Skipped))
             && self.untouched.is_empty()
             && self.never_seen.is_empty()
+            && self.rules.iter().all(|r| !r.tests.is_empty())
     }
 
     /// One line: "Cart: 5 flows, 3 passed, 1 failed, 1 without a test".
@@ -607,6 +618,9 @@ impl Coverage {
         for u in &self.untouched {
             out.push(format!("on screen after {}, never used: {}", util::short(&lower_first(&u.after), 60), some(&u.controls, 8)));
         }
+        for r in self.rules.iter().filter(|r| r.tests.is_empty()) {
+            out.push(format!("rule {}, no test checks it: {}", r.id, r.rule));
+        }
         if !self.never_seen.is_empty() {
             let l: Vec<String> = self.never_seen.iter().map(|(l, _)| l.clone()).collect();
             out.push(format!("in the app's code, never on screen: {}", some(&l, 12)));
@@ -628,6 +642,9 @@ impl Coverage {
             let of = if f.tests.is_empty() { String::new() } else { format!("  [{}]", f.tests.join(", ")) };
             let note = if f.note.is_empty() { String::new() } else { format!("  ({})", f.note) };
             let _ = writeln!(s, "  {mark} {:<wide$}  {what}{of}{note}", f.flow);
+        }
+        if !self.rules.is_empty() {
+            let _ = write!(s, "\nRules:\n{}", rules::list(&self.rules));
         }
         if !self.untouched.is_empty() {
             s.push_str("\nOn screen during these tests, and never used by any test:\n");
@@ -688,10 +705,17 @@ pub fn save_checklist(cfg: &Config, c: &Coverage) -> anyhow::Result<PathBuf> {
     let dir = features_dir(cfg);
     std::fs::create_dir_all(&dir)?;
     let p = dir.join(format!("{}.yaml", util::slug(feature)));
+    let mut text = c.draft();
     if p.exists() {
-        anyhow::bail!("there is a file already: {}", p.display());
+        // (One with the feature's rules alone: the flows go below them.)
+        let old = std::fs::read_to_string(&p)?;
+        let only_rules = parse_checklist(&old).is_ok_and(|(_, l)| l.is_empty()) && !old.lines().any(|l| l.starts_with("flows:"));
+        let Some(flows) = text.find("\nflows:").filter(|_| only_rules) else {
+            anyhow::bail!("there is a file already: {}", p.display());
+        };
+        text = format!("{}\n{}", old.trim_end(), &text[flows..]);
     }
-    std::fs::write(&p, c.draft())?;
+    std::fs::write(&p, text)?;
     Ok(p)
 }
 

@@ -19,7 +19,10 @@ pub fn write(dir: &Path, data: &RunData) -> std::io::Result<PathBuf> {
     let path = dir.join(FILE);
     std::fs::write(
         &path,
-        render(data, compare::load(dir).as_ref()) + &crate::coverage::section(dir) + &timings(data, &compare::load_api(dir)),
+        render(data, compare::load(dir).as_ref())
+            + &crate::rules::section(data)
+            + &crate::coverage::section(dir)
+            + &timings(data, &compare::load_api(dir)),
     )?;
     Ok(path)
 }
@@ -28,6 +31,7 @@ pub fn write(dir: &Path, data: &RunData) -> std::io::Result<PathBuf> {
 pub fn run_text(dir: &Path) -> anyhow::Result<String> {
     let data = RunData::load(dir)?;
     Ok(render(&data, compare::load(dir).as_ref())
+        + &crate::rules::section(&data)
         + &crate::coverage::section(dir)
         + &timings(&data, &compare::load_api(dir))
         + &files_section(dir))

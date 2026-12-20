@@ -53,3 +53,36 @@ fn a_broken_page_is_reported() {
     assert!(text.contains("Step failed: Verify \"Total $101.00\" is visible"), "{text}");
     assert!(text.contains("JavaScript error: ReferenceError: nowhere is not defined"), "{text}");
 }
+
+/// The code may be wrong: what comes from it alone is not confirmed, and a rule from a requirement finds the mistake.
+#[test]
+fn a_rule_finds_what_the_code_gets_wrong() {
+    let Some(dir) = shop("rules") else { return };
+    let features = dir.join("features");
+    std::fs::create_dir_all(&features).unwrap();
+    std::fs::write(features.join("cart.yaml"), "feature: Cart\nflows:\n  - Remove\n").unwrap();
+    let (code, text) = graphene(&dir, &["run", "cart"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("1 test passed without a rule") && !text.contains("not confirmed"), "{text}");
+    assert_eq!(graphene(&dir, &["run", "cart", "--require-confirmed"]).0, 1);
+
+    let rule = |source: &str| {
+        let list = format!(
+            "feature: Cart\nrules:\n  - id: R1\n    rule: The total is the price of every item\n    source: {source}\n    tests: [cart]\n"
+        );
+        std::fs::write(features.join("cart.yaml"), list).unwrap();
+    };
+    rule("code");
+    let (code, text) = graphene(&dir, &["run", "cart"]);
+    assert!(code == 0 && text.contains("R1 comes from the app's code and nobody approved it"), "{text}");
+    let (code, text) = graphene(&dir, &["rules", "cart", "--approve", "R1"]);
+    assert!(code == 2 && text.contains("approved by a person"), "not without a terminal: {text}");
+    rule("Requirements, page 2");
+    let (code, text) = graphene(&dir, &["run", "cart", "--require-confirmed"]);
+    assert!(code == 0 && !text.contains("not confirmed"), "{text}");
+
+    let page = std::fs::read_to_string(dir.join("index.html")).unwrap();
+    std::fs::write(dir.join("index.html"), page.replace("products[i][1] * n, 0)", "products[i][1] * n, 1)")).unwrap();
+    let (code, text) = graphene(&dir, &["run", "cart", "--require-confirmed"]);
+    assert!(code == 1 && text.contains("Step failed: Verify \"Total $101.00\" is visible"), "{text}");
+}

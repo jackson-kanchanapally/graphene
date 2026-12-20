@@ -565,6 +565,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
         ("Executed On", 17.0),
         ("Device", 20.0),
         ("Earlier Results", 16.0),
+        ("Expected Result Confirmed", 34.0),
     ];
     let mut cases = Sheet::new("Test Cases", case_columns);
     let mut history = Sheet::new(
@@ -612,6 +613,11 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             Cell::text(when(&e.run.data.meta.started_at)),
             Cell::text(&e.device),
             Cell::text(earlier),
+            e.case
+                .basis
+                .as_ref()
+                .filter(|b| b.ruled())
+                .map_or(Cell::empty(), |b| Cell::text(b.text()).styled(if b.confirmed { Style::Good } else { Style::Warn })),
         ]
     };
 

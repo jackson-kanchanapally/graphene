@@ -15,10 +15,11 @@ expected:                              # Expected Result (a string or a list)
   - The payment confirmation is shown
   - The bill is marked as paid
 priority: High
+checks: [R1, R4]                       # the rules of the feature it checks, see "Rules" below
 steps: [...]
 ```
 
-Without them, graphene fills the row itself: an id numbered per module (`PAY_001`, `PAY_002`…, kept in `.graphene/test-cases.json` so it stays the same between runs), the setup flow as the precondition, and the expected results from the flow's checks (`assert_visible`, `wait_for`, `expect_api`). Scenario files take the same fields as lines: `ID:`, `Module:`, `Precondition:`, `Expected:` and `Priority:`.
+Without them, graphene fills the row itself: an id numbered per module (`PAY_001`, `PAY_002`…, kept in `.graphene/test-cases.json` so it stays the same between runs), the setup flow as the precondition, and the expected results from the flow's checks (`assert_visible`, `wait_for`, `expect_api`). Scenario files take the same fields as lines: `ID:`, `Module:`, `Precondition:`, `Expected:`, `Priority:` and `Checks:`.
 
 The Status column says Pass, Fail, Flaky (failed, then passed when run again) or Blocked (not run because its setup failed). Evidence shows the screenshot of the failed step, or for a passed test case the screen it ended on; click it for the full-size file.
 
@@ -171,6 +172,76 @@ flows:
 ```
 
 Where the flows folder is not in `.graphene/`, the list is in a `features/` folder beside it.
+
+## Rules: what is right, not only what the app does
+
+A test written from the app's code expects what the code does. If the code is wrong, so is the test, and it passes. So write down what is right, in plain words, in the feature's list:
+
+```yaml
+# .graphene/features/cart.yaml
+feature: Cart
+rules:
+  - id: R1
+    rule: "A cart holds at most 10 of one item"
+    source: Requirements, page 4
+  - id: R2
+    rule: "Delivery is free above $50"
+    source: code               # only the app says so
+flows:
+  - Add a product
+```
+
+and name the rules in the tests that check them:
+
+```yaml
+name: Most of one item
+feature: Cart
+checks: [R1]
+steps:
+  - launch
+  # …
+  - assert_visible: "You can buy 10 of these"
+```
+
+(A Maestro flow, which graphene does not change, is named by the rule instead: `tests: [cart-max]`. In a plain-English scenario it is a line, `Checks: R1`.)
+
+You do not have to write YAML for the rules. Type one as a sentence, and graphene asks which test checks it:
+
+```
+$ graphene rules "Cart" --add "A cart holds at most 10 of one item"
+The tests of Cart, and what each expects:
+   1  cart-add: "Total $101.00" is shown
+   2  cart-max: "You can buy 10 of these" is shown
+Which of them checks exactly this rule? Numbers (1,3), or Enter for none yet: 2
+Added to Cart: R1  A cart holds at most 10 of one item
+Checked by cart-max
+```
+
+graphene does not read the sentence: the test's steps do the checking. So name a test that checks exactly this, with exact values.
+
+A test is **confirmed** when it has a step that checks something, and each of its rules comes from a requirement or was typed or approved by a person. Otherwise it is **not confirmed**: it can pass because the app and the test are wrong in the same way. The end of a run, the PDF, the workbook, the JSON output and the analysis say which those are.
+
+Rules are optional, and best kept for what is costly to get wrong: money, limits, cancelling. Where none of the tests that ran names a rule, the run says so in one line and the reports leave it out.
+
+```
+$ graphene run Cart
+…
+3 tests passed, 1 of them not confirmed: nobody has said that what they expect is right, so a mistake in the app's code can pass.
+  - Free delivery: R2 comes from the app's code and nobody approved it
+```
+
+| | |
+|---|---|
+| `graphene rules` | Every rule, the tests that check it, and the tests without one |
+| `graphene rules "Cart"` | The same for one feature. In a terminal it then asks about each rule that is not confirmed: approve, correct or skip |
+| `graphene rules "Cart" --add "…"` | Adds a rule in your own words (`--source "Requirements, page 4"` says where it is written). From an agent or a script, without a source, it is not confirmed |
+| `graphene rules "Cart" --save` | Writes what tests without a rule expect now as rules with `source: code`, to correct or approve |
+| `graphene rules "Cart" --approve R1,R2` | Approves several at once (or `all`). Only in a terminal: an AI agent or a script cannot |
+| `graphene run Cart --require-confirmed` | Exits with 1 when a test is not confirmed, for CI |
+
+An approval is kept in `approved.json` beside the lists, with what the tests checked at that time. When the rule or those checks change, the test is not confirmed again. Other steps can change: a renamed button needs no new approval. After you correct a rule, its tests stay not confirmed until what they check is changed too.
+
+graphene cannot know a rule that nobody wrote down, and does not judge one that was approved. `graphene coverage "Cart"` also names the rules no test checks. None of this uses AI, and it adds nothing to the time a step takes: a test's rules are read once, when it starts.
 
 ## Setup flows: log in once, not in every flow
 
