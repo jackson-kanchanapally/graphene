@@ -44,6 +44,7 @@ It is one program of about 12 MB, with nothing to add to your app, no app to ins
 - [Reading the results](#reading-the-results)
 - [What it catches](#what-it-catches)
 - [What is not tested yet](#what-is-not-tested-yet)
+- [Speed, compared with Maestro](#speed-compared-with-maestro)
 - [Commands at a glance](#commands-at-a-glance)
 - [When something does not work](#when-something-does-not-work)
 - [More documentation](#more-documentation)
@@ -437,6 +438,23 @@ graphene rules "Cart" --add "A cart holds at most 10 of one item"
 ```
 
 graphene asks which test checks it. A test whose rules come from you or from a requirement is confirmed. One whose rule comes only from the code is marked **not confirmed**, in the terminal and in the reports. Rules are optional: use them where a mistake is costly. `graphene rules "Cart"` shows the rules and asks you about the open ones; no AI can approve them for you: [how it works](docs/flows.md#rules-what-is-right-not-only-what-the-app-does).
+
+## Speed, compared with Maestro
+
+The same steps on the same device, from the command to its end. Each time is the median of 5 rounds in which the two took turns, after one round that does not count. Every test passed in every round with both.
+
+| | Tests | graphene | Maestro | |
+|---|---|---|---|---|
+| **Web** (Chrome) | 3 | **6.4 s** | 38.2 s | 6.0x faster |
+| | 1 | **3.4 s** | 14.9 s | 4.4x faster |
+| **iPhone** (simulator) | 5 | **55.7 s** | 80.5 s | 1.4x faster |
+| | 1 | **7.8 s** | 16.8 s | 2.2x faster |
+| **Android** (emulator) | 3 | **64.0 s** | 87.3 s | 1.4x faster |
+| | 1 | **33.5 s** | 45.6 s | 1.4x faster |
+
+graphene 0.2.0 and Maestro 2.12.1 with their default settings, on an Apple M5 with 16 GB. The tests are short ones of the Settings, Contacts and Clock apps that come with the devices, and of the [example shop](examples/web). On phones both ran the same files. Maestro's web support is in beta.
+
+This is our own measurement, and your app and computer will give other numbers. Times on phones varied between rounds: the 5 iPhone tests took graphene 42 to 73 s, and Maestro 75 to 103 s.
 
 ## Commands at a glance
 
