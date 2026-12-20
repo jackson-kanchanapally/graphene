@@ -95,6 +95,10 @@ const VERBS: &[&str] = &[
     "expect",
     "assert",
     "long-press",
+    "hover",
+    "choose",
+    "pick",
+    "visit",
 ];
 
 /// Regex split that never cuts inside quoted strings.
@@ -154,6 +158,13 @@ fn target(s: &str) -> String {
     unquote(&t)
 }
 
+/// "the Colour drop-down" → "Colour".
+fn dropdown(s: &str) -> String {
+    static NOUN: OnceLock<Regex> = OnceLock::new();
+    let re = NOUN.get_or_init(|| Regex::new(r"(?i)\s+(?:drop-?\s?down|list|select(?:or| box)?|picker|menu)$").unwrap());
+    target(&re.replace(s.trim(), ""))
+}
+
 struct Rule {
     re: Regex,
     build: fn(&regex_lite::Captures) -> Option<Action>,
@@ -171,7 +182,10 @@ fn rules() -> &'static Vec<Rule> {
             r(r"(?:go\s+(?:to\s+(?:the\s+)?)?home(?:\s+screen)?|press\s+home)", |_| Some(Action::Press(Key::Home))),
             r(r"(?:press|hit|tap)\s+(?:the\s+)?(?:enter|return|submit|done)(?:\s+key)?", |_| Some(Action::Press(Key::Enter))),
             r(r"(?:take\s+(?:a\s+)?)?screenshot(?:\s+(?:of|named|called)\s+(.+))?", |c| Some(Action::Screenshot(c.get(1).map(|m| unquote(m.as_str()))))),
-            r(r"(?:open|visit|go to)\s+(?:the\s+)?(?:deep\s*link|link|url)\s+(\S+)", |c| Some(Action::OpenLink(unquote(&c[1])))),
+            r(r"(?:open|visit|go to)\s+(?:the\s+)?(?:deep\s*link|link|url|page|address)\s+(\S*[/:.]\S*)", |c| Some(Action::OpenLink(unquote(&c[1])))),
+            r(r"(?:open|visit|go to|navigate to)\s+(https?://\S+|/\S*)", |c| Some(Action::OpenLink(unquote(&c[1])))),
+            r(&format!(r"(?:select|choose|pick)\s+(?:the\s+option\s+)?{q}\s+(?:from|in|as|for)\s+(?:the\s+)?(.+)"), |c| Some(crate::flow::select(Selector::any(&dropdown(&c[2])), &unquote(&c[1])))),
+            r(r"(?:hover|move the mouse)\s+(?:over\s+)?(.+)", |c| Some(Action::Hover(Selector::any(&target(&c[1]))))),
             r(r"(?:wait|pause|sleep)(?:\s+for)?\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?)?", |c| {
                 let n: f64 = c[1].parse().ok()?;
                 let ms = if c.get(2).is_some_and(|u| u.as_str().starts_with('m')) { n } else { n * 1000.0 };
@@ -395,6 +409,10 @@ mod tests {
         for text in phrases.chain(quoted) {
             let c = compile(text);
             assert!(c.complete() && !c.clauses.is_empty(), "{text}: {}", c.plan());
+        }
+        // SAFETY: test-only variables, not read by other tests.
+        unsafe {
+            std::env::set_var("TEST_PASSWORD", "not a real one");
         }
         let file = compile(&meta(&block("use a text file such as", "markdown")).3);
         assert!(file.complete(), "{}", file.plan());

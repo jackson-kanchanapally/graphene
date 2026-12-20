@@ -1,0 +1,9 @@
+# The smallest configuration of a web app. With a server of its own:
+#   url: http://localhost:3000
+#   start: npm run dev
+project: Corner Shop
+app:
+  web:
+    url: index.html
+flows:
+  dir: flows

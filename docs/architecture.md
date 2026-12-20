@@ -32,6 +32,8 @@ Around a run:
 | `xlsx.rs` | A small in-house `.xlsx` writer (zip of XML parts; text, numbers, links, a few styles) |
 | `map.rs` | The screen map (`.graphene/map.json` and `map.md`) built by exploration: screens, elements, routes from launch |
 | `publish.rs` | JUnit XML, GitHub (via `gh`) and Jira issues, Slack summaries |
+| `coverage.rs` | What of a feature has no test: its list of flows, controls that were on screen and never used, buttons in the code that never appeared (`graphene coverage`, the end of a run, the PDF) |
+| `device/web.rs` | Web apps: starts an installed browser with an empty profile and drives it over the DevTools protocol (`cdp.rs`, a small WebSocket client). `web.js` reads the page as the same elements a phone's screen gives |
 | `verify.rs` | Replays the flow behind a finding and records whether it is fixed |
 | `network/macproxy.rs` | Saves, sets and restores the Mac's proxy for iOS simulator capture, with a watchdog for crashes |
 

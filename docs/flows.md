@@ -65,8 +65,11 @@ Anywhere a step targets an element:
 | screenshot | `- screenshot: "cart with 2 items"` |
 | compare_screenshot | `- compare_screenshot: shots/home.png` · `{ path: shots/total.png, crop: { id: total }, least: 98 }` (percent that must look the same, 95 unless said). `graphene run … --update-screenshots` takes the pictures |
 | start_recording / stop_recording | `- start_recording: checkout` films until `- stop_recording` or the end of the flow |
-| open_link | `- open_link: "myapp://orders/42"` |
+| open_link | `- open_link: "myapp://orders/42"` · web: `- open_link: /orders/42` or a whole address |
 | double_tap | `- double_tap: "Photo"` |
+| hover | `- hover: "Account"` (web: menus that open under the pointer) |
+| select | `- select: { option: "Express", from: "Delivery" }` (a drop-down) |
+| drag | `- drag: { from: "Task A", to: "Done" }` (elements or positions) |
 | hide_keyboard / erase_text | `- hide_keyboard` · `- erase_text: 10` |
 | wait_still | `- wait_still` (until nothing moves, at most 15 s; taps already wait for their target) |
 | clear_state | `- clear_state` (removes everything the app has stored) |
@@ -91,11 +94,11 @@ finally:                                  # runs whether the flow passed or not
   - tap: "Sign out"
 ```
 
-Conditions are `visible`, `not_visible` and `platform` (`ios` or `android`). They are decided once the screen has been still for 1.5 s. Use `setup:` (below) rather than `run:` for signing in: it is done once per run instead of once per flow.
+Conditions are `visible`, `not_visible` and `platform` (`ios` or `android`). `platform` can also be `web`. They are decided once the screen has been still for 1.5 s. Use `setup:` (below) rather than `run:` for signing in: it is done once per run instead of once per flow.
 
 ### PINs, passwords and other secrets
 
-Keep them out of flow files: reference a variable, e.g. `keypad: "${APP_PIN}"` or `input: { into: Password, text: "${APP_PASSWORD}" }`. graphene looks for `${NAME}` in the flow's `env:`, then its own environment, then (macOS) the Keychain item with service `graphene` and account `NAME`. The Keychain is the easiest place for a PIN: store it once with `security add-generic-password -U -s graphene -a APP_PIN -w` (it prompts for the value), and it works even in an AI harness that started graphene before you set anything. Typed text whose variable name contains PIN, PASS, SECRET, OTP, TOKEN, KEY or CVV is masked as `••••••` in step names, findings, fix prompts and reports, and so is every `keypad` step. Add `secret: true` to mask any other input.
+Keep them out of flow files: reference a variable, e.g. `keypad: "${APP_PIN}"` or `input: { into: Password, text: "${APP_PASSWORD}" }`. graphene looks for `${NAME}` in the flow's `env:`, then its own environment, then (macOS) the Keychain item with service `graphene` and account `NAME`. A name without a value is reported before the flow's first step, so a payment never stops halfway for want of a PIN. The Keychain is the easiest place for a PIN: store it once with `security add-generic-password -U -s graphene -a APP_PIN -w` (it prompts for the value), and it works even in an AI harness that started graphene before you set anything. Typed text whose variable name contains PIN, PASS, SECRET, OTP, TOKEN, KEY or CVV is masked as `••••••` in step names, findings, fix prompts and reports, and so is every `keypad` step. Add `secret: true` to mask any other input.
 
 ### Screens hidden from accessibility
 
@@ -145,6 +148,29 @@ When an AI drives graphene over MCP, or you run a plain-English scenario, the se
 - Recordings start with `stop` and `launch`, so a replay begins from a fresh app start (data and logins are kept).
 - An existing flow is never overwritten: the recording is then kept as `recorded-flow.yaml` in the run folder.
 - Exploration and smoke tests are not recorded. Turn recording off with `flows.record: false`, or per session with `graphene_finish {save_flow: false}`.
+
+## Every flow of a feature
+
+Testing a feature means all of its flows, not only the main one. `graphene run "Cart"` runs every test whose `feature` is Cart, and ends with what they do not cover. `graphene coverage "Cart"` says the same at any time (`graphene coverage` for the whole app), without a device and without AI. It looks at three things:
+
+1. **The list of the feature's flows**, `.graphene/features/cart.yaml`, when there is one. Each flow passed, failed, was not run, or has no test.
+2. **What was on the screen.** Buttons and fields that appeared while the feature was tested and that no test ever used. Controls that the tests of other features show too, such as tabs, are left out.
+3. **The app's code** (`source_dirs`). Buttons in the feature's own files that no test ever got to see: a screen or a state, such as a paused subscription, that is never reached. It is a search for texts, so a few may not be buttons.
+
+`graphene coverage "Cart" --save` writes the list with the tests there are and everything found without one. Correct it by hand:
+
+```yaml
+# .graphene/features/cart.yaml
+feature: Cart
+flows:
+  - Add a product                    # tested by the test whose name has these words
+  - name: Remove a product
+    tests: [cart-remove, cart-undo]  # or by the ones it names
+  - name: Pay with a real card
+    skip: it moves real money        # left out on purpose, with the reason
+```
+
+Where the flows folder is not in `.graphene/`, the list is in a `features/` folder beside it.
 
 ## Setup flows: log in once, not in every flow
 

@@ -27,9 +27,10 @@ use crate::scenario;
 use crate::session::{Session, StartOptions};
 use crate::ui::Selector;
 
-const INSTRUCTIONS: &str = "graphene tests Android/iOS apps on a real device or emulator/simulator. \
+const INSTRUCTIONS: &str = "graphene tests Android and iOS apps on a real device or emulator/simulator, and web apps in an installed browser. \
 Fastest: prepare the test cases first, run them all in one call (graphene_run_flow with paths, or graphene_run_suite across devices) without stepping in, then graphene_finish and evaluate each test case's result file with graphene_results {flow}; drive by hand only what no flow covers yet. \
 Typical use: graphene_start → (graphene_test_scenario for a described scenario | graphene_run_flow for YAML flows | graphene_explore for testing without test cases | graphene_screen + graphene_act + graphene_assert to drive manually) → graphene_finish (returns the analysis of the run, adds it to the results workbook graphene-results.xlsx, optional PDF). graphene_results gives a past run's analysis or one finding's details and fix prompt. \
+Testing a feature means every flow of it, unless the user names one: list them from the code and the screens (its states too: empty, active, paused, failed), keep the list in .graphene/features/<feature>.yaml, write a test for each, run them all, and name the ones that are not tested with the reason (graphene_coverage). \
 While driving manually, read the element lists critically and call graphene_report_issue for defects graphene cannot detect itself. Screenshots come back only when a step fails or graphene finds a serious issue (layout findings such as small touch targets come as text); ask for one (screenshot: true) when you need to see the layout. \
 Elements are referenced by the numbers shown in the latest screen listing. \
 graphene_finish says what changed since the last run of the same test (new and fixed issues, steps that broke, screens and API responses that changed, slower launches and calls): lead with regressions when you report. \
@@ -101,7 +102,7 @@ fn tools() -> Value {
     json!([
         tool(
             "graphene_devices",
-            "List connected Android devices/emulators and booted iOS simulators/devices. A device a graphene run is testing on (from any harness or terminal) has `in_use_by`.",
+            "List connected Android devices/emulators, booted iOS simulators/devices and installed browsers for web apps (`chrome`, and `chrome-phone` for a phone-sized window). A device a graphene run is testing on (from any harness or terminal) has `in_use_by`.",
             json!({}),
             &[]
         ),
@@ -111,12 +112,12 @@ fn tools() -> Value {
             json!({
                 "name": {"type": "string", "description": "Run name, e.g. 'Checkout regression'"},
                 "feature": {"type": "string", "description": "Feature under test (used for findings and the PDF)"},
-                "platform": {"type": "string", "enum": ["android", "ios"]},
+                "platform": {"type": "string", "enum": ["android", "ios", "web"]},
                 "device": {"type": "string", "description": "Device serial/UDID or name. Left out while other sessions are active, a free booted device is picked. A device another session is using is refused."},
-                "app": {"type": "string", "description": "Package name / bundle id (default from graphene.yaml)"},
+                "app": {"type": "string", "description": "Package name / bundle id / address of a web app such as http://localhost:3000 (default from graphene.yaml)"},
                 "launch": {"type": "boolean", "description": "Launch the app (default true)"},
                 "screenshots": {"type": "string", "enum": ["on_issue", "every_step", "off"], "description": "Which steps get a screenshot in the run folder and reports. Default on_issue (failed steps and steps with findings). Use every_step only when the user asks for screenshots of the flow."},
-                "clear_state": {"type": "boolean", "description": "Clear app data before launch (Android)"}
+                "clear_state": {"type": "boolean", "description": "Clear app data before launch (Android, web)"}
             }),
             &[]
         ),
@@ -132,10 +133,10 @@ fn tools() -> Value {
             "graphene_act",
             "Perform one action as a recorded test step (crash/UI/API checks; screenshot evidence when the step fails or finds an issue). Returns the result and the new screen's element list, with a screenshot only when something went wrong. For a PIN or password use `keypad` (on-screen PIN pads, also ones hidden from accessibility) or `type` with `text: \"${VAR}\"`: graphene reads the value from its environment and masks it everywhere, so never ask the user to paste a PIN into the chat.",
             json!({
-                "action": {"type": "string", "enum": ["tap", "long_press", "type", "keypad", "scroll", "scroll_to", "swipe", "back", "home", "enter", "wait", "launch", "stop", "open_link", "network", "device"]},
+                "action": {"type": "string", "enum": ["tap", "long_press", "hover", "type", "keypad", "scroll", "scroll_to", "swipe", "back", "home", "enter", "wait", "launch", "stop", "open_link", "network", "device"]},
                 "element": {"type": "integer", "description": "Element number from the latest screen listing"},
                 "target": {"type": "string", "description": "Alternative to element: visible text, content description or resource id"},
-                "text": {"type": "string", "description": "Text to type, keys for keypad, URL for open_link, milliseconds for wait; for network: offline, online, slow, 2g or fail:/path:503; for device: dark, light, large-text, larger-text, small-text, landscape, portrait or default. `${VAR}` is replaced from graphene's environment (e.g. \"${APP_PIN}\")"},
+                "text": {"type": "string", "description": "Text to type, keys for keypad, URL for open_link (on the web also a path like /cart), milliseconds for wait; for network: offline, online, slow, 2g or fail:/path:503; for device: dark, light, large-text, larger-text, small-text, landscape, portrait or default. `${VAR}` is replaced from graphene's environment (e.g. \"${APP_PIN}\")"},
                 "secret": {"type": "boolean", "description": "type: mask the text in step names and reports (automatic for keypad and for variables named like PIN, PASSWORD, OTP, TOKEN)"},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "scroll: content direction to reveal (down = further down). swipe: finger direction."},
                 "clear": {"type": "boolean", "description": "type: clear the field first (default true when element/target given)"},
@@ -206,7 +207,7 @@ fn tools() -> Value {
             json!({
                 "path": {"type": "string", "description": "Folder or file of flows (default: the recorded flows in .graphene/flows)"},
                 "devices": {"type": "string", "description": "Comma-separated device names or ids, or `all` (default: all booted devices for the app)"},
-                "platform": {"type": "string", "enum": ["android", "ios"]},
+                "platform": {"type": "string", "enum": ["android", "ios", "web"]},
                 "feature": {"type": "string"},
                 "pdf": {"type": "boolean"}
             }),
@@ -239,6 +240,14 @@ fn tools() -> Value {
                 "finding": {"type": "string", "description": "Finding id, e.g. GF-003 (default: the whole run)"},
                 "flow": {"type": "string", "description": "A test case: its number in the run, its Test Case ID or part of its name"},
                 "run_dir": {"type": "string", "description": "Run folder (default: the newest run)"}
+            }),
+            &[]
+        ),
+        tool(
+            "graphene_coverage",
+            "What of a feature is tested and what is not (no device, no session): its flows with their last result, controls that were on screen and no test used, and buttons in the app's code no test ever reached. Call it before and after testing a feature: testing a feature means all of its flows.",
+            json!({
+                "feature": {"type": "string", "description": "The feature, as its tests call it (default: the whole app)"}
             }),
             &[]
         ),
@@ -644,6 +653,7 @@ impl Server {
                     (None, None) => crate::analysis::run_text(&dir)?,
                 })
             }
+            "graphene_coverage" => text(crate::coverage::of(&self.cfg, s_arg("feature").as_deref())?.markdown()),
             "graphene_verify" => {
                 if !lock(&self.slots).is_empty() {
                     bail!("a session is active: call graphene_finish first, then graphene_verify");
@@ -697,6 +707,7 @@ impl Server {
                 let action = match act.as_str() {
                     "tap" => Action::Tap(need(sel)?),
                     "long_press" => Action::LongPress(need(sel)?),
+                    "hover" => Action::Hover(need(sel)?),
                     "type" => Action::Input {
                         clear: args.get("clear").and_then(Value::as_bool).unwrap_or(sel.is_some()),
                         target: sel,

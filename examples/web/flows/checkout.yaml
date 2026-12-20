@@ -1,0 +1,15 @@
+name: Check out
+feature: Checkout
+steps:
+  - launch: { clear_state: true }
+  - tap: { text: Add to cart, right_of: { text: Desk lamp } }
+  - tap: Cart (1)
+  - tap: Check out
+  - tap: Place order
+  - assert_visible: Enter your name
+  - input: { into: Full name, text: Ana Costa }
+  - input: { into: Email, text: ana@example.com }
+  - select: { option: Express, from: Delivery }
+  - tap: I accept the terms
+  - tap: Place order
+  - assert_visible: "Ana Costa, your order of $49.00 comes by express delivery."

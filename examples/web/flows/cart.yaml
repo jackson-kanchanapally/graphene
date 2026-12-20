@@ -1,0 +1,12 @@
+name: Add to the cart and remove
+feature: Cart
+steps:
+  - launch: { clear_state: true }
+  - tap: { text: Add to cart, right_of: { text: Wool blanket } }
+  - tap: { text: Add to cart, right_of: { text: Coffee mug } }
+  - tap: Cart (2)
+  - assert_visible: "Total $101.00"
+  - tap: Remove Coffee mug
+  - assert_visible: "Total $89.00"
+  - tap: Keep shopping
+  - assert_not_visible: Your cart

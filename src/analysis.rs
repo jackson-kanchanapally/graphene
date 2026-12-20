@@ -17,14 +17,20 @@ pub const FILE: &str = "analysis.md";
 /// Write `analysis.md` into the run folder. Returns its path.
 pub fn write(dir: &Path, data: &RunData) -> std::io::Result<PathBuf> {
     let path = dir.join(FILE);
-    std::fs::write(&path, render(data, compare::load(dir).as_ref()) + &timings(data, &compare::load_api(dir)))?;
+    std::fs::write(
+        &path,
+        render(data, compare::load(dir).as_ref()) + &crate::coverage::section(dir) + &timings(data, &compare::load_api(dir)),
+    )?;
     Ok(path)
 }
 
 /// The analysis of the run in `dir`, as `graphene_finish` and `graphene results` give it.
 pub fn run_text(dir: &Path) -> anyhow::Result<String> {
     let data = RunData::load(dir)?;
-    Ok(render(&data, compare::load(dir).as_ref()) + &timings(&data, &compare::load_api(dir)) + &files_section(dir))
+    Ok(render(&data, compare::load(dir).as_ref())
+        + &crate::coverage::section(dir)
+        + &timings(&data, &compare::load_api(dir))
+        + &files_section(dir))
 }
 
 /// How long things took: each test case, the app's launches and memory, and the API endpoints by latency
@@ -551,6 +557,7 @@ mod tests {
             findings: vec![],
             started_ms: 0,
             controls: vec![],
+            touched: vec![],
         }
     }
 

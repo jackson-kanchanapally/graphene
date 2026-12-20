@@ -6,14 +6,16 @@ Thanks for helping! graphene aims to stay **small, fast and dependency-light**. 
 
 ```sh
 cargo build
-cargo test                      # unit tests run without any device
+cargo test                      # runs without any device; the example web shop is tested when a browser is installed
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
 
 Most logic is pure and unit-tested without a device: hierarchy parsing, selectors, UI checks, triage, the logcat parser, the proxy's HTTP handling, scenario compilation and the PDF writer. When you fix a bug, add a test next to the code (`#[cfg(test)] mod tests`).
 
-To try changes against a real app, start an emulator or simulator and run `graphene doctor`, then `graphene smoke`.
+To try changes against a real app, the quickest is the example shop: `cd examples/web && cargo run -- run all`. For phones, start an emulator or simulator and run `graphene doctor`, then `graphene smoke`.
+
+graphene must work for every app. Do not tune a check, a word list or a default to one app or one kind of business, and keep names and data of private apps out of code, tests and examples.
 
 ## Where things live
 
@@ -21,12 +23,14 @@ To try changes against a real app, start an emulator or simulator and run `graph
 |---|---|
 | CLI | `src/main.rs` |
 | Device drivers (`Device` trait) | `src/device/` |
+| Web driver | `src/device/web.rs`, `web.js` (reads the page), `cdp.rs` (DevTools protocol) |
 | Device helpers | `src/device/android-helper/` (rebuild `graphene-hierarchy.jar` with its `build.sh` after changing the Java), `src/device/idb_server.py`, `src/device/ocr.swift` |
 | Step execution, evidence, triage | `src/session.rs` |
 | Flow format | `src/flow.rs` |
 | Plain-English compiler | `src/scenario.rs` |
 | Built-in AI agent | `src/agent.rs` |
 | Exploration | `src/explore.rs` |
+| What is not tested | `src/coverage.rs` |
 | UI heuristics | `src/checks.rs` |
 | Network capture & triage | `src/network/` |
 | Findings, fix prompts, findings.md | `src/findings.rs` |

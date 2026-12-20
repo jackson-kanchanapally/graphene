@@ -622,6 +622,7 @@ impl Device for Android {
             Key::Enter => 66,
             Key::Delete => 67,
             Key::Tab => 61,
+            Key::Escape => 111,
             Key::Lock | Key::Power => 26,
             Key::VolumeUp => 24,
             Key::VolumeDown => 25,

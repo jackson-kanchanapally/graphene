@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::device::{Element, Key};
+use crate::device::{Element, Key, Platform};
 use crate::flow::Action;
 use crate::map::{self, MapEdge, MapScreen};
 use crate::session::Session;
@@ -35,7 +35,13 @@ pub struct ExploreOptions {
 }
 
 fn key_of(e: &Element) -> String {
-    format!("{}|{}|{}|{}", e.short_class(), e.id, e.text.trim(), e.desc.trim())
+    // (What is in a field changes when something is typed into it.)
+    format!("{}|{}|{}|{}", e.short_class(), e.id, if e.editable { "" } else { e.text.trim() }, e.desc.trim())
+}
+
+/// The same without numbers: "Cart, 2 items" is what "Cart, 1 item" was.
+fn kind_of(e: &Element) -> String {
+    key_of(e).chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 
 /// Explore the app. Exploration is not recorded as a flow: its taps are not a test case.
@@ -63,6 +69,8 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
     let deadline = Instant::now() + Duration::from_secs(o.max_minutes * 60);
 
     let mut tried: HashMap<String, HashSet<String>> = HashMap::new();
+    // What was touched on any screen: a menu that is on every page is gone through once, before it is done again.
+    let mut touched: HashSet<String> = HashSet::new();
     let mut depth_of: HashMap<String, usize> = HashMap::new();
     let mut actions = 0;
     let mut relaunches = 0;
@@ -121,9 +129,13 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
         depth = *depth_of.entry(sig.clone()).or_insert(depth);
         let done = tried.entry(sig.clone()).or_default();
 
+        // (A web page says what is on it further down, too.)
+        let web = s.device.platform() == Platform::Web;
+        let below = els.iter().filter(|e| web && !ui::in_view(e, screen) && e.bounds.x2 > crate::device::web::COVERED);
         let mut candidates: Vec<&Element> = ui::interesting(&els, screen)
             .into_iter()
-            .filter(|e| (e.clickable || e.editable) && e.enabled)
+            .chain(below)
+            .filter(|e| (e.clickable || e.editable) && e.enabled && e.short_class() != "PickerField")
             .filter(|e| !done.contains(&key_of(e)))
             .filter(|e| {
                 let l = e.label().to_lowercase();
@@ -133,7 +145,8 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
         // Focus keywords first, then inputs, then top-to-bottom.
         candidates.sort_by_key(|e| {
             let l = e.label().to_lowercase();
-            (!focus.iter().any(|f| l.contains(f.as_str())), !e.editable, e.bounds.y1, e.bounds.x1)
+            let again = touched.contains(&kind_of(e));
+            (!focus.iter().any(|f| l.contains(f.as_str())), again, !e.editable, e.bounds.y1, e.bounds.x1)
         });
 
         pending.insert(sig.clone(), candidates.len());
@@ -141,9 +154,11 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
         match next {
             Some(e) if depth < o.max_depth => {
                 tried.get_mut(&sig).unwrap().insert(key_of(&e));
-                let (cx, cy) = e.touch_point();
+                touched.insert(kind_of(&e));
+                let shown = if ui::in_view(&e, screen) { None } else { s.device.reveal(&e).ok().flatten() };
+                let (cx, cy) = shown.map_or_else(|| e.touch_point(), |r| r.bounds.center());
                 let point = Selector { point: Some(format!("{cx},{cy}")), ..Default::default() };
-                let label = e.label();
+                let label = if e.password && !e.desc.trim().is_empty() { e.desc.trim().to_string() } else { e.label() };
                 if e.editable {
                     if e.text.trim().is_empty() || e.password {
                         let text = if e.password {

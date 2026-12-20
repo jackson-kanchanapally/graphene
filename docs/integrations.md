@@ -52,6 +52,39 @@ Gemini CLI (`.gemini/settings.json`), Cursor (`.cursor/mcp.json`), Antigravity (
 
 pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore … --json`.
 
+## GitHub action
+
+`jackson-kanchanapally/graphene` installs graphene, runs your saved tests, writes the results on the job's page and keeps the reports as an artifact. No AI and no account.
+
+```yaml
+name: Tests
+on: [push, pull_request]
+jobs:
+  web:
+    runs-on: ubuntu-latest            # has Chrome
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - uses: jackson-kanchanapally/graphene@main
+        with:
+          tests: |                    # default: all
+            Checkout
+            login
+          options: -d chrome-phone --pdf
+        env:
+          TEST_PASSWORD: ${{ secrets.TEST_PASSWORD }}
+```
+
+| Input | Default | |
+|---|---|---|
+| `tests` | `all` | One per line: a test's name, a feature, a tag, files and folders. Empty: only install graphene |
+| `options` | – | More options of `graphene run` |
+| `working-directory` | `.` | The folder with graphene's config |
+| `version` | newest | Such as `v0.2.0` |
+| `artifact` | `graphene-results` | Name of the artifact. Empty: none |
+
+For an Android app, start an emulator first, for example with [`reactivecircus/android-emulator-runner`](https://github.com/ReactiveCircus/android-emulator-runner), and run `graphene run all` in its script. For iOS, use a macOS runner, boot a simulator with `xcrun simctl boot` and install idb. The config and the tests must be in git: `git add -f .graphene/graphene.yaml .graphene/flows`.
+
 ## Tools
 
 | Tool | Purpose |
@@ -68,6 +101,7 @@ pi and other CLI agents read `AGENTS.md` and call `graphene test|run|explore …
 | `graphene_run_suite` | A folder of flows split between every booted device and run in parallel, with no session and no AI. Returns the status and the run's analysis |
 | `graphene_explore` | Autonomous exploration; updates the screen map `.graphene/map.md` |
 | `graphene_finish` | Record findings and fix prompts, add the run to `graphene-results.xlsx`, and return the analysis (root causes, new vs known, flows to repair), optional PDF. Says what changed since the previous run of the same test |
+| `graphene_coverage` | What of a feature is tested and what is not: flows without a test, controls no test used, buttons in the code no test reached |
 | `graphene_results` | A finished run's analysis, or one finding in full: details, steps to reproduce, evidence, API call, fix prompt |
 | `graphene_report` | PDF for an existing run |
 | `graphene_verify` | After a fix: replay the flow that found an issue and mark it verified or still present |

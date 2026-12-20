@@ -655,6 +655,7 @@ fn hid_key(key: Key) -> &'static str {
         Key::Enter => "40",
         Key::Delete => "42",
         Key::Tab => "43",
+        Key::Escape => "41",
         _ => "",
     }
 }

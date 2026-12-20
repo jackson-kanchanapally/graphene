@@ -64,6 +64,22 @@ pub fn resolve(cfg: &Config, spec: &str, platform: Option<Platform>) -> Result<V
     Ok(out)
 }
 
+/// The devices that share out the flows of a split run. One browser is started several times instead of all of them
+/// once: a flow runs in one of them only.
+pub fn for_split(cfg: &Config, spec: Option<&str>, platform: Option<Platform>) -> Result<Vec<DeviceInfo>> {
+    let mut v = resolve(cfg, spec.unwrap_or("all"), platform)?;
+    if spec.is_none_or(|s| s.trim().eq_ignore_ascii_case("all")) && v.iter().any(|d| d.platform == Platform::Web) {
+        let phones = v.iter().any(|d| d.platform != Platform::Web);
+        if phones {
+            v.retain(|d| d.platform != Platform::Web);
+        } else {
+            let cores = std::thread::available_parallelism().map_or(2, usize::from);
+            v = (1..=(cores / 2).clamp(1, 6)).map(|n| device::web::copy(&v[0], &n.to_string())).collect();
+        }
+    }
+    Ok(v)
+}
+
 /// The command line with the device and platform options taken out (each device gets its own).
 fn args_without_device() -> Vec<String> {
     let mut out = vec![];
@@ -121,6 +137,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             devices.iter().map(|d| format!("{} ({})", d.name, d.platform)).collect::<Vec<_>>().join(", ")
         );
     }
+    let _server = if devices.iter().any(|d| d.platform == Platform::Web) { device::web::shared_server(cfg)? } else { None };
     let mut handles = vec![];
     for (i, d) in devices.iter().enumerate() {
         let mut args = base_args.clone();
@@ -229,6 +246,9 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
         }
         if let Some(c) = data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)) {
             eprintln!("{}", c.headline());
+        }
+        if let Some(g) = crate::coverage::after_run(&dir) {
+            eprintln!("\n{g}");
         }
         eprintln!();
         if let Some(b) = crate::workbook::path(cfg) {
@@ -494,6 +514,7 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
     std::fs::write(dir.join("run.json"), serde_json::to_vec_pretty(&data)?)?;
     let mut meta_json = serde_json::to_value(&data.meta)?;
     meta_json["feature"] = Value::String(data.meta.feature.clone().unwrap_or_else(|| "-".into()));
+    crate::coverage::write(cfg, &dir, &data);
     if cfg.report.markdown {
         crate::findings::write_files(&dir, &meta_json, &store)?;
         let _ = crate::analysis::write(&dir, &data);
@@ -549,6 +570,7 @@ mod tests {
             findings: vec![],
             started_ms: 0,
             controls: vec![],
+            touched: vec![],
         };
         let fr = |file: &str, attempt, passed, first, last| FlowRun {
             name: file.into(),

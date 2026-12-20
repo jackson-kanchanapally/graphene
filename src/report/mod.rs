@@ -694,6 +694,14 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                     let at = table(&mut l, &heads, &widths, &rows);
                     l.to_findings = findings.iter().map(|f| f.id.clone()).zip(at).collect();
                 }
+                let gaps = crate::coverage::load(input.run_dir).map(|c| (c.headline(), c.gaps())).filter(|(_, g)| !g.is_empty());
+                if let Some((head, gaps)) = gaps {
+                    l.heading("Not tested");
+                    l.para(&t(&format!("{head}.")), 10.5, Font::Regular, INK);
+                    for g in &gaps {
+                        l.para(&t(&format!("- {g}")), 10.0, Font::Regular, MUTED);
+                    }
+                }
                 if let Some(c) = crate::compare::load(input.run_dir) {
                     l.heading("Changes since the last run");
                     l.para(&t(&c.headline()), 10.5, Font::Regular, INK);
@@ -1367,6 +1375,7 @@ mod tests {
             findings: vec![],
             started_ms: 0,
             controls: vec![],
+            touched: vec![],
         }
     }
 

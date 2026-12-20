@@ -437,6 +437,7 @@ mod tests {
             findings: vec![],
             started_ms: 0,
             controls: vec![],
+            touched: vec![],
         };
         let mut f = Finding::new("Crash: <NullPointer> & more", Severity::Critical, Category::Crash, Owner::Client, "boom");
         f.id = "GF-001".into();

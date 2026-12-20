@@ -49,6 +49,8 @@ pub enum Action {
     Install(String),
     Tap(Selector),
     LongPress(Selector),
+    /// Move the mouse over it (web).
+    Hover(Selector),
     Input {
         target: Option<Selector>,
         text: String,
@@ -228,6 +230,7 @@ impl Action {
             Action::Install(p) => format!("Install {p}"),
             Action::Tap(s) => format!("Tap {}", s.describe()),
             Action::LongPress(s) => format!("Long-press {}", s.describe()),
+            Action::Hover(s) => format!("Hover over {}", s.describe()),
             Action::Input { target, text, secret, .. } => {
                 let shown = if *secret {
                     MASK.to_string()
@@ -245,6 +248,9 @@ impl Action {
                 format!("Enter {} keys on the keypad{}", keys.chars().count(), if *submit { " and submit" } else { "" })
             }
             Action::Swipe(d) => format!("Swipe {d:?}").to_lowercase().replacen("swipe", "Swipe", 1),
+            Action::SwipePoints { from, to, .. } if from.point.is_none() || to.point.is_none() => {
+                format!("Drag {} to {}", from.describe(), to.describe())
+            }
             Action::SwipePoints { from, to, .. } => format!("Swipe {} → {}", from.describe(), to.describe()),
             Action::ScrollTo { target, .. } => format!("Scroll to {}", target.describe()),
             Action::Press(k) => format!("Press {}", k.name()),
@@ -336,6 +342,7 @@ impl Action {
         match self {
             Action::Tap(t)
             | Action::LongPress(t)
+            | Action::Hover(t)
             | Action::CopyText(t)
             | Action::MultiTap { target: t, .. }
             | Action::SwipeFrom { from: t, .. }
@@ -480,6 +487,22 @@ fn expand(v: &Value, vars: &HashMap<String, String>) -> Value {
     }
 }
 
+/// The first `${VAR}` in a YAML value that has no value anywhere.
+fn missing(v: &Value, vars: &HashMap<String, String>) -> Option<String> {
+    match v {
+        Value::String(s) => crate::util::missing_vars(s, vars).into_iter().next(),
+        Value::Sequence(seq) => seq.iter().find_map(|x| missing(x, vars)),
+        Value::Mapping(m) => m.values().find_map(|x| missing(x, vars)),
+        _ => None,
+    }
+}
+
+/// Open a drop-down and take one of its options.
+pub fn select(from: Selector, option: &str) -> Action {
+    let label = Some(format!("Select \"{option}\" from {}", from.describe()));
+    Action::Block(Box::new(Block { steps: vec![Action::Tap(from), Action::Tap(Selector::any(option))], label, ..Default::default() }))
+}
+
 pub fn parse_step(step: &Value) -> Result<Action> {
     let (key, val) = match step {
         Value::String(s) => (s.trim().to_string(), Value::Null),
@@ -510,6 +533,15 @@ pub fn parse_step(step: &Value) -> Result<Action> {
         "install" => Action::Install(val.as_str().context("install needs a path")?.into()),
         "tap" | "click" | "press_on" => Action::Tap(target_of(&val)?),
         "long_press" | "longpress" => Action::LongPress(target_of(&val)?),
+        "hover" | "hover_over" => Action::Hover(target_of(&val)?),
+        "select" | "choose" | "select_option" => {
+            let option = ["option", "value", "text"].iter().find_map(|k| get_str(&val, k));
+            let from = ["from", "in", "target", "field"].iter().find_map(|k| get(&val, k));
+            let (Some(option), Some(from)) = (option, from) else {
+                bail!("select needs the option and the drop-down: `select: {{ option: Blue, from: Colour }}`")
+            };
+            select(Selector::from_yaml(from)?, &option)
+        }
         "input" | "type" | "enter_text" | "fill" => match &val {
             Value::String(s) => Action::Input { target: None, text: s.clone(), clear: false, enter: false, secret: false },
             _ => {
@@ -548,7 +580,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
             let at = |k: &str| get_str(&val, k).with_context(|| format!("location needs `{k}`"));
             Action::Location(at("latitude")?, at("longitude")?)
         }
-        "swipe" => match &val {
+        "swipe" | "drag" => match &val {
             Value::String(s) => Action::Swipe(Dir::parse(s)?),
             v if get(v, "direction").is_some() && get(v, "from").is_some() => Action::SwipeFrom {
                 from: Selector::from_yaml(get(v, "from").unwrap_or(&Value::Null))?,
@@ -559,8 +591,13 @@ pub fn parse_step(step: &Value) -> Result<Action> {
                 if let Some(d) = get_str(&val, "direction") {
                     Action::Swipe(Dir::parse(&d)?)
                 } else {
+                    // A position (`50%,80%`), or an element: dragged from one to the other.
                     let pt = |k| -> Result<Selector> {
-                        Ok(Selector { point: Some(get_str(&val, k).with_context(|| format!("swipe needs `{k}`"))?), ..Default::default() })
+                        let v = get(&val, k).with_context(|| format!("{key} needs `{k}`"))?;
+                        let at = v
+                            .as_str()
+                            .filter(|s| Selector { point: Some(s.to_string()), ..Default::default() }.resolve_point((100, 100)).is_some());
+                        at.map_or_else(|| Selector::from_yaml(v), |s| Ok(Selector { point: Some(s.into()), ..Default::default() }))
                     };
                     Action::SwipePoints { from: pt("from")?, to: pt("to")?, ms: get(&val, "duration").and_then(parse_ms).unwrap_or(300) }
                 }
@@ -708,7 +745,13 @@ fn parse_steps(list: &[Value], at: &Place) -> Result<Vec<Action>> {
     for (i, s) in list.iter().enumerate() {
         let mut action = match parse_block(s, at).with_context(|| format!("step {}", i + 1))? {
             Some(a) => a,
-            None => parse_step(&expand(s, &at.vars)).with_context(|| format!("step {}", i + 1))?,
+            None => {
+                // (Told before the first step runs: a test without its PIN would otherwise stop halfway, with things changed.)
+                if let Some(name) = missing(s, &at.vars) {
+                    bail!("step {}: {}", i + 1, crate::util::missing_var_help(&name));
+                }
+                parse_step(&expand(s, &at.vars)).with_context(|| format!("step {}", i + 1))?
+            }
         };
         // Typing a variable named like a secret (`${APP_PASSWORD}`, `${OTP}`) is masked automatically.
         if let Action::Input { secret, .. } = &mut action {
@@ -866,17 +909,18 @@ pub fn collect_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// A saved test as it can be asked for on the command line.
-struct Saved {
-    path: PathBuf,
+#[derive(Debug, Clone, Default)]
+pub struct Saved {
+    pub path: PathBuf,
     /// The file's name without its extension.
-    stem: String,
-    name: String,
-    feature: String,
-    id: String,
-    tags: Vec<String>,
+    pub stem: String,
+    pub name: String,
+    pub feature: String,
+    pub id: String,
+    pub tags: Vec<String>,
 }
 
-fn saved(dir: &Path) -> Vec<Saved> {
+pub fn saved(dir: &Path) -> Vec<Saved> {
     // (A folder that is not there yet holds no tests; it is not one itself.)
     if !dir.exists() {
         return vec![];
@@ -927,7 +971,8 @@ pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let text = w.to_string_lossy();
         // (A path that is not there is reported as such when it is read.)
         if w.exists() || w.components().count() > 1 || w.extension().is_some() {
-            out.push(w.clone());
+            let saved = dir.join(w);
+            out.push(if !w.exists() && saved.is_file() { saved } else { w.clone() });
             continue;
         }
         let tests = tests.get_or_insert_with(|| saved(dir));
@@ -935,11 +980,19 @@ pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let of = |f: &dyn Fn(&Saved) -> bool| tests.iter().filter(|t| f(t)).collect::<Vec<_>>();
         let same = |s: &str| !want.is_empty() && plain(s) == want;
         let part = |s: &str| !want.is_empty() && plain(s).contains(&want);
+        // (A feature is all of its tests, also where one of them has its name. That one's file name with `.yaml` is it alone.)
+        let feature = of(&|t| same(&t.feature));
+        // "photos" for the feature "Shared photos", when no other feature has the word.
+        let says = |s: &str| !want.is_empty() && s.split(|c: char| !c.is_alphanumeric()).any(|x| plain(x) == want);
+        let named = of(&|t| says(&t.feature));
+        let one = named.first().is_some_and(|f| named.iter().all(|t| plain(&t.feature) == plain(&f.feature)));
         let exact = [
+            if feature.len() > 1 { feature.clone() } else { vec![] },
             of(&|t| same(&t.stem)),
             of(&|t| same(&t.id) || same(&t.name)),
             if want == "all" { of(&|_| true) } else { vec![] },
             of(&|t| same(&t.feature) || t.tags.iter().any(|x| same(x))),
+            if one { named } else { vec![] },
         ];
         if let Some(found) = exact.iter().find(|l| !l.is_empty()) {
             out.extend(found.iter().map(|t| t.path.clone()));
@@ -1091,7 +1144,8 @@ mod tests {
         assert_eq!(pick(&["cart_001"]).unwrap(), ["cart-add"]);
         assert_eq!(pick(&["pay"]).unwrap(), ["cart-pay"], "a part that only one has");
         assert_eq!(pick(&["history"]).unwrap(), ["orders"]);
-        assert_eq!(pick(&["orders"]).unwrap(), ["orders"], "the file before the feature of that name");
+        assert_eq!(pick(&["orders"]).unwrap(), ["all-orders-sync", "orders"], "a feature is all of its tests");
+        assert_eq!(pick(&["orders.yaml"]).unwrap(), ["orders"], "and its file only that one");
         assert_eq!(pick(&["Cart"]).unwrap(), ["cart-add", "cart-pay"], "a feature");
         assert_eq!(pick(&["smoke", "cart-add"]).unwrap(), ["cart-add"], "once");
         assert_eq!(pick(&["all"]).unwrap().len(), 4);
@@ -1101,6 +1155,14 @@ mod tests {
         assert!(pick(&["-"]).is_err());
         assert_eq!(pick(&["other/login.yaml"]).unwrap(), ["login"], "a path stays one");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_variable_is_told_before_anything_runs() {
+        let e = parse_flow("name: Pay\nsteps:\n  - tap: Pay\n  - keypad: \"${SURELY_UNSET_PIN_7}\"\n", None).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("step 2") && e.contains("SURELY_UNSET_PIN_7 is not set"), "{e}");
+        assert!(parse_flow("env: { PIN: \"\" }\nsteps:\n  - keypad: \"${PIN}\"\n", None).is_ok(), "set, and empty");
     }
 
     #[test]
@@ -1199,7 +1261,10 @@ finally:
     #[test]
     fn secrets_are_masked() {
         // SAFETY: test-only variable, not read by other tests.
-        unsafe { std::env::set_var("GRAPHENE_TEST_APP_PIN", "246810") };
+        unsafe {
+            std::env::set_var("GRAPHENE_TEST_APP_PIN", "246810");
+            std::env::set_var("GRAPHENE_TEST_PASSWORD", "not a real one");
+        }
         let f = parse_flow(
             "steps:\n  - keypad: \"${GRAPHENE_TEST_APP_PIN}\"\n  - input: { into: Password, text: \"${GRAPHENE_TEST_PASSWORD}\" }\n  - input: { into: Name, text: Sam }\n",
             None,

@@ -23,7 +23,7 @@ const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
-const SYSTEM: &str = "You are a meticulous mobile QA engineer driving a real device through the graphene test tool. \
+const SYSTEM: &str = "You are a meticulous QA engineer driving a real device or browser through the graphene test tool. \
 Execute the test scenario faithfully, one action per turn, and verify every expected outcome it states. \
 While doing so, watch for defects: wrong or missing text, broken layout, overlapping or cut-off elements, \
 unexpected errors, wrong navigation, stuck loading, data that looks wrong. Report each distinct defect once with \
@@ -39,7 +39,7 @@ fn schema() -> Value {
         "type": "object",
         "properties": {
             "reasoning": {"type": "string", "description": "One or two sentences: what you see and why this action."},
-            "action": {"type": "string", "enum": ["tap", "long_press", "type", "scroll", "scroll_to", "back", "home", "enter", "wait", "launch", "open_link", "assert_visible", "assert_not_visible", "report_issue", "done"]},
+            "action": {"type": "string", "enum": ["tap", "long_press", "hover", "type", "scroll", "scroll_to", "back", "home", "enter", "wait", "launch", "open_link", "assert_visible", "assert_not_visible", "report_issue", "done"]},
             "element": {"type": "integer", "description": "Element number from the listing, or -1."},
             "text": {"type": "string", "description": "Text to type, text to find (scroll_to/asserts), URL, or wait ms. Empty if unused."},
             "direction": {"type": "string", "enum": ["up", "down", "left", "right", "none"], "description": "For scroll: which way the content should move to reveal more (down = see content further down)."},
@@ -221,6 +221,7 @@ fn to_action(d: &Value) -> Option<Action> {
     Some(match d["action"].as_str()? {
         "tap" => Action::Tap(sel()),
         "long_press" => Action::LongPress(sel()),
+        "hover" => Action::Hover(sel()),
         "type" => Action::Input { target: (el >= 0).then(sel), text, clear: el >= 0, enter: false, secret: false },
         "scroll" => Action::Swipe(match d["direction"].as_str().unwrap_or("down") {
             "up" => Dir::Down,
@@ -344,6 +345,7 @@ pub fn run(s: &mut Session, scenario: &str, plan_hint: Option<&str>) -> Result<A
             (
                 Action::Tap(_)
                 | Action::LongPress(_)
+                | Action::Hover(_)
                 | Action::Input { .. }
                 | Action::AssertVisible { .. }
                 | Action::AssertNotVisible { .. },

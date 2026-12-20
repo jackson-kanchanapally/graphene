@@ -1,11 +1,11 @@
 ---
 name: graphene
-description: Test the Android/iOS app on a device, emulator or simulator with graphene, and make PDFs from the results (test reports, release notes, QA sign-off). Simple verbs - /graphene test "<feature or steps>", /graphene pdf "<document>", explore, run, bug, findings, fix GF-xxx (fix, re-test and mark verified), compare, publish, devices. Use when the user invokes /graphene or $graphene, or asks to test, QA, verify, smoke-test or reproduce something in the mobile app, or wants a test report or release notes for a feature.
+description: Test the web, Android or iOS app with graphene (in an installed browser, or on a device, emulator or simulator), and make PDFs from the results (test reports, release notes, QA sign-off), or find out what of a feature has no test yet. Simple verbs - /graphene test "<feature or steps>", /graphene pdf "<document>", explore, run, bug, findings, fix GF-xxx (fix, re-test and mark verified), compare, publish, devices. Use when the user invokes /graphene or $graphene, or asks to test, QA, verify, smoke-test or reproduce something in the app or website, or wants a test report or release notes for a feature.
 ---
 
-# graphene: test the mobile app and report on it
+# graphene: test the app and report on it
 
-The user types `/graphene <verb> "<what>"`. Read the first word as the verb and the rest as what it applies to; quotes are optional. No verb means `test`. Words like "iOS", "iPhone", "Android" or "Pixel" choose the platform (`platform` in `graphene_start`); otherwise use the default device.
+The user types `/graphene <verb> "<what>"`. Read the first word as the verb and the rest as what it applies to; quotes are optional. No verb means `test`. Words like "iOS", "iPhone", "Android", "Pixel", "web" or "Chrome" choose the platform (`platform` in `graphene_start`); otherwise use the default device. A web app runs in an installed browser: `device: "chrome"`, or `"chrome-phone"` for a phone-sized window.
 
 | The user types | Do |
 |---|---|
@@ -19,6 +19,7 @@ The user types `/graphene <verb> "<what>"`. Read the first word as the verb and 
 | `/graphene fix "<GF-xxx>"` | Fix it, rebuild, and verify. See **fix** below. |
 | `/graphene compare` | What changed since the previous run of the same test: `graphene compare` (CLI), or the start of `graphene_results`. |
 | `/graphene publish "<github, jira or slack>"` | `graphene_publish {targets}` for the newest run. Do a `dry_run: true` first and show the user what would be sent, unless they already said to send it. |
+| `/graphene coverage "<feature>"` | `graphene_coverage {feature}`: what is tested and what is not. Offer to write the missing tests. |
 | `/graphene devices` | `graphene_devices`. |
 
 Every testing verb ends with `graphene_finish {feature}`. Add `pdf: true` only when the user asked for a PDF or report.
@@ -38,14 +39,23 @@ Testing is fastest when you work **before** the run (plan) and **after** it (ana
 - **Steps** ("tap Sign in, enter qa@x.com into Email, verify Welcome is shown"): `graphene_start {feature}` → `graphene_test_scenario {scenario}`. graphene runs the clear steps itself and hands you the rest from the first step it cannot compile, with the current screen. Then `graphene_finish` and **analyse**.
 - **A feature or flow** ("the checkout flow in the iOS app"):
   1. Name the feature in Title Case ("Checkout"). Pass it as `feature` everywhere, so findings and PDFs are grouped under it.
-  2. Look for test cases in `.graphene/flows/` or `.graphene/scenarios/` (file name or `feature:`). If there are any, run them: `graphene_start {feature, platform}` → `graphene_run_flow {path}` (a folder runs in one call) → `graphene_finish {feature}`. Then **analyse**. Maestro flows (usually in `.maestro/`) run the same way, as they are: do not convert them. `docs/compatible-flows.md` lists the few commands that are not supported.
+  2. Look for test cases in `.graphene/flows/` or `.graphene/scenarios/` (file name or `feature:`), and at `graphene_coverage {feature}` for flows without one. Write the missing ones (see **every flow of a feature**), then run them all: `graphene_start {feature, platform}` → `graphene_run_flow {path}` (a folder runs in one call) → `graphene_finish {feature}`. Then **analyse**. Maestro flows (usually in `.maestro/`) run the same way, as they are: do not convert them. `docs/compatible-flows.md` lists the few commands that are not supported.
   3. If there are none, **plan** them, run them, then **analyse**.
+
+### every flow of a feature
+
+When the user names a feature ("test the wallet"), they mean **all of it**. Only when they name one flow ("test adding money to the wallet") test that one alone.
+
+1. **List the flows.** Read the feature's code, not only its screens: every button and row, every state it can be in (empty, not set up, active, paused, expired, failed) and what each state offers, every confirmation and its way back, the limits and errors, and what happens by itself (a renewal, a refill). Then `graphene_coverage {feature}` adds what was on screen and never used, and buttons in the code no test ever reached.
+2. **Keep the list** in `.graphene/features/<feature>.yaml` (`graphene coverage "<feature>" --save` writes a first one). One entry per flow: `name`, `tests: [file names]`, and `skip: <reason>` for what cannot be tested here.
+3. **Write a test for each.** A flow that needs a state (paused) starts by making it, or runs after the test that does. Tag the ones that pay, delete, send or change the account, and say so in `precondition`: run those only when the user agrees.
+4. **Run them all**, then `graphene_coverage` again. In your answer name every flow that passed, failed or is **not tested**, with the reason. Never let "all passed" stand for a feature while flows have no test.
 
 ### plan (no device)
 
 1. Read `.graphene/map.md`: each screen, the way there from launch, and its elements with labels and ids. If it is missing, or the feature's screens are not in it, run `graphene_start {feature}` → `graphene_explore {focus: [feature words], minutes: 3}` → `graphene_finish {save_flow: false}` once to build it.
 2. Read the app's code for the feature: its screens, navigation, strings and accessibility ids, validation rules and the API calls it makes.
-3. Write the flows as YAML in `.graphene/flows/` (`<feature>-<case>.yaml`), each a test case with `feature` (its module), and `precondition`, `expected` and `priority` when you know them (they fill the Test Cases sheet of the results workbook; graphene gives ids itself): the main path to the end, plus the edge cases that matter (empty or invalid input, back navigation, an API failure with a `network:` step). End each with the checks that prove it worked (`assert_visible`, `expect_api`). Use labels and ids exactly as the map or the code has them. Step syntax: `docs/flows.md`.
+3. Write the flows as YAML in `.graphene/flows/` (`<feature>-<case>.yaml`), each a test case with `feature` (its module), and `precondition`, `expected` and `priority` when you know them (they fill the Test Cases sheet of the results workbook; graphene gives ids itself): the main path of every flow to the end, plus the edge cases that matter (empty or invalid input, back navigation, an API failure with a `network:` step). End each with the checks that prove it worked (`assert_visible`, `expect_api`). Use labels and ids exactly as the map or the code has them. Step syntax: `docs/flows.md`.
 4. Steps several flows share (sign in, onboarding) go in a setup flow, `.graphene/setup/<name>.yaml`, ending with a check of the state it leaves (`assert_visible: "Home"`). Each flow names it with `setup: <name>`. graphene runs it once and restores the state before every other flow.
 5. Run all of them in one call: `graphene_run_flow {path: ".graphene/flows"}` in a session, or `graphene_run_suite` to use every booted device. A step whose element is not found does not stop the run: fix the flows it lists by editing that step (the elements on screen are in the analysis), then run just those files again.
 
@@ -137,6 +147,7 @@ graphene run .graphene/flows --split --json                          # every boo
 graphene explore --focus "checkout" --feature "Checkout" --json     # also updates .graphene/map.md
 graphene pdf --feature "Checkout"                                   # test report from the newest run
 graphene pdf --feature "Checkout" --doc release-notes.md            # a document, e.g. release notes
+graphene coverage "Checkout"                                         # flows without a test, controls no test used
 graphene devices
 graphene inspect                                                    # numbered elements on the current screen
 graphene run .graphene/flows --variants dark,large-text              # once per device setting
@@ -147,4 +158,4 @@ graphene compare                                                    # what chang
 graphene publish github slack --dry-run                             # issues and a summary for the team
 graphene setup-capture                                              # once: capture iOS simulator API calls
 ```
-Add `-p ios` or `-p android` to pick the platform, and `--screenshots every-step` when the user wants a screenshot of every step. `--json` prints a machine-readable summary. Exit code 1 means issues were found, 2 means an error.
+Add `-p ios`, `-p android` or `-p web` to pick the platform, and `--screenshots every-step` when the user wants a screenshot of every step. `--json` prints a machine-readable summary. Exit code 1 means issues were found, 2 means an error.

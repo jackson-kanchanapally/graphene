@@ -4,6 +4,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 ### Added
+- **Web apps**: flows, plain-English tests, exploration, checks and reports for any website, in the Chrome, Edge, Brave or Chromium that is installed. No browser driver, nothing to add to the app. `graphene init` finds the address and the start command of the usual frameworks, and `-d chrome-phone` tests in a phone-sized window. New steps `hover`, `select` and `drag`, and new checks: JavaScript errors, missing files, broken images, pages wider than the window. See `docs/web.md`.
+- **`graphene coverage`** says what of a feature is not tested, without AI: flows of its list (`.graphene/features/<feature>.yaml`) without a passing test, controls that were on screen and no test used, and buttons in the app's code no test ever reached. A run of a feature ends with the same, and so do its analysis and PDF. Agents get it as `graphene_coverage`, and are told that testing a feature means all of its flows.
+- Install scripts for macOS, Linux and Windows (`install.sh`, `install.ps1`), and a GitHub action that runs the saved tests.
 - **Maestro flows run as they are**: `graphene run .maestro/` reads Maestro's YAML (header, `---`, commands), with subflows, `when`, `repeat`, `retry`, `optional`, hooks, `env` and `-e`, regular-expression, state and relative selectors, `copyTextFrom` and `config.yaml` workspaces. No `graphene.yaml` is needed and the files are not changed. A command graphene does not support is named before the flow starts. See `docs/compatible-flows.md`.
 - Flow steps made of other steps: `run` (another flow), `if` / `else`, `repeat`, `retry`, `optional: true`, and `finally` for steps that run whether the flow passed or not. New steps: `double_tap`, `hide_keyboard`, `erase_text`, `wait_still`, `clear_state`, `permissions`, `location`. New selectors: `matches`, `above`, `below`, `left_of`, `right_of`, `child_of`, and `enabled`, `checked`, `selected`, `focused`.
 - Maestro flows can use JavaScript in full: `runScript`, and in `${…}` anything the language has, with `output` (functions too), `http`, `json()`, `console.log` and `faker`. The engine is written in Rust and needs nothing installed.
@@ -24,8 +27,14 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `graphene init` lists the harness files it creates in the clone's `.git/info/exclude` (local, never committed) instead of leaving them untracked, and prints a short summary (`-v` lists every file).
 - The PDF report has graphene's look: the logo, black and greys, with colour only for results and severities. `primary_color` and `logo` still make it yours.
 
+- `graphene run <feature>` runs all tests of the feature, also when one of them has the feature's name (`login.yaml` is that one alone), and a word of the feature's name is enough where only one feature has it.
+
 ### Fixed
+- Reports show graphene's logo again: `graphene init` wrote the made-up company "Acme Inc." into the config, which took its place. It is ignored in configs that have it. `company` and `logo` are for your own.
+- A flow whose `${NAME}` has no value is stopped before its first step, not typed as nothing halfway through.
+- A step for "PAY" no longer touches the heading "Pay anyone" while the button is still on its way from the server.
 - `graphene init` finds a bundle id that is set through a variable in an `.xcconfig` file, takes the app's and not a framework's, names the project after its folder instead of "My App", and lists the code folders that are there. `graphene doctor` says when the app id is still the example.
+- `graphene init` finds the ids of React Native apps (an iOS id made of the product's name) and Expo apps (`app.json`, `app.config.*`), and takes the JavaScript, Dart or other modules' code along in `source_dirs`, not just the native folder. An app whose id it cannot tell stays in the config, to be filled in.
 - `graphene run` in a project without tests says so, instead of listing a test called "flows".
 - A run of several tests is named after what they are together (`all-tests`, their feature, their folder) and its report after the project, instead of both after the first test. It is compared with the last run of the same set, no longer with a run of that first test alone.
 - A flow without a `feature` is no longer listed under the feature of the flow that ran before it.

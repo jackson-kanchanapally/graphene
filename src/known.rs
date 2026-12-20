@@ -271,6 +271,10 @@ const FINAL: &[&str] = &[
     "buy",
     "erase",
     "remove",
+    "publish",
+    "donate",
+    "order now",
+    "book now",
     "confirm", // English
     "pagar",
     "eliminar",
@@ -375,7 +379,7 @@ fn history(dir: &Path, text: &str, deadline: Instant) -> String {
 
 /// The texts in a line of code, markup or a strings file, in any of their usual quotes or in none: `"Add"`, `'Add'`,
 /// `<string name="add">Add</string>`, `<Text>Add</Text>`, `add=Add`, and a line that is only a text.
-fn literals(line: &str) -> Vec<String> {
+pub fn literals(line: &str) -> Vec<String> {
     let mut out = vec![];
     let mut rest = line;
     let mut before = ' ';

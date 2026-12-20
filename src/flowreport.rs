@@ -318,6 +318,7 @@ mod tests {
             findings: if status == StepStatus::Failed { vec!["GF-001".into()] } else { vec![] },
             started_ms,
             controls: vec![],
+            touched: vec![],
         }
     }
 

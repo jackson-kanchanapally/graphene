@@ -1,0 +1,75 @@
+name: graphene
+description: Test web, Android and iOS apps with graphene, without AI. Writes the results on the job's summary page and keeps reports and screenshots.
+branding:
+  icon: check-circle
+  color: gray-dark
+
+inputs:
+  tests:
+    description: "What to run, one per line: `all`, a test's name, a feature, a tag, or files and folders. Empty: only install graphene."
+    default: all
+  options:
+    description: "More options of `graphene run`, such as `-d chrome-phone --pdf` (separated by spaces)"
+    default: ""
+  working-directory:
+    description: The folder of the project that has graphene's config
+    default: .
+  version:
+    description: "graphene's version, such as v0.2.0 (default: the newest release)"
+    default: ""
+  artifact:
+    description: "Name of the artifact with the reports and screenshots. Empty: none"
+    default: graphene-results
+
+runs:
+  using: composite
+  steps:
+    - name: Install graphene
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        GRAPHENE_VERSION: ${{ inputs.version }}
+        GRAPHENE_INSTALL_DIR: ${{ runner.temp }}/graphene-bin
+      run: |
+        sh "$GITHUB_ACTION_PATH/install.sh"
+        echo "$GRAPHENE_INSTALL_DIR" >> "$GITHUB_PATH"
+
+    - name: Install graphene
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        GRAPHENE_VERSION: ${{ inputs.version }}
+        GRAPHENE_INSTALL_DIR: ${{ runner.temp }}\graphene-bin
+      run: |
+        & "$env:GITHUB_ACTION_PATH\install.ps1"
+        $env:GRAPHENE_INSTALL_DIR >> $env:GITHUB_PATH
+
+    - name: Run the tests
+      if: inputs.tests != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TESTS: ${{ inputs.tests }}
+        OPTIONS: ${{ inputs.options }}
+      run: |
+        tests=()
+        while IFS= read -r line; do
+          line="${line%$'\r'}"
+          if [ -n "${line//[[:space:]]/}" ]; then tests+=("$line"); fi
+        done <<< "$TESTS"
+        read -r -a options <<< "$OPTIONS"
+        code=0
+        graphene run "${tests[@]}" ${options[@]+"${options[@]}"} || code=$?
+        graphene results >> "$GITHUB_STEP_SUMMARY" || true
+        exit "$code"
+
+    - name: Keep the results
+      if: always() && inputs.tests != '' && inputs.artifact != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        include-hidden-files: true
+        if-no-files-found: ignore
+        path: |
+          ${{ inputs.working-directory }}/.graphene/runs
+          ${{ inputs.working-directory }}/graphene-results.xlsx

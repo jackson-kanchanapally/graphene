@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Corner Shop</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: #222 }
+  header { position: sticky; top: 0; display: flex; justify-content: space-between; align-items: center; padding: 8px 16px; background: #fff; border-bottom: 1px solid #ccc }
+  main { max-width: 640px; margin: auto; padding: 16px }
+  button, input, select { font: inherit; padding: 10px 14px }
+  .product { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-bottom: 1px solid #ddd }
+  .product h3 { flex: 1; margin: 0; font-size: 16px }
+  label { display: block; margin-top: 12px }
+  input:not([type=checkbox]), select { display: block; width: 100% }
+  [hidden] { display: none !important }
+</style>
+<header><strong>Corner Shop</strong><button id="open-cart">Cart (0)</button></header>
+<main>
+  <section id="shop">
+    <h1>Our products</h1>
+    <label>Search <input id="search" type="search"></label>
+    <div id="products"></div>
+    <p id="nothing" hidden>Nothing found</p>
+  </section>
+  <section id="checkout" hidden>
+    <h1>Checkout</h1>
+    <form novalidate>
+      <label>Full name <input id="name"></label>
+      <label>Email <input id="email" type="email"></label>
+      <label>Delivery <select id="delivery"><option>Standard</option><option>Express</option><option>Pick up</option></select></label>
+      <label><input id="terms" type="checkbox"> I accept the terms</label>
+      <p id="problem" role="alert"></p>
+      <button>Place order</button>
+    </form>
+  </section>
+  <section id="done" hidden><h1>Thank you!</h1><p id="summary"></p></section>
+</main>
+<dialog id="cart"><h2>Your cart</h2><div id="lines"></div><p id="total"></p>
+  <button id="pay">Check out</button> <button id="close">Keep shopping</button></dialog>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const products = [['Desk lamp', 49], ['Wool blanket', 89], ['Coffee mug', 12], ['Notebook', 6], ['Plant pot', 18]];
+  const cart = new Map();
+  const show = (id) => ['shop', 'checkout', 'done'].forEach((s) => { $(s).hidden = s !== id; });
+  const total = () => [...cart].reduce((sum, [i, n]) => sum + products[i][1] * n, 0);
+  const draw = () => {
+    $('open-cart').textContent = `Cart (${[...cart.values()].reduce((a, b) => a + b, 0)})`;
+    $('total').textContent = cart.size ? `Total $${total()}.00` : 'Your cart is empty';
+    $('pay').disabled = !cart.size;
+    $('lines').replaceChildren(...[...cart].map(([i, n]) => {
+      const line = Object.assign(document.createElement('p'), { textContent: `${n} × ${products[i][0]} ` });
+      const remove = Object.assign(document.createElement('button'), { textContent: 'Remove' });
+      remove.setAttribute('aria-label', `Remove ${products[i][0]}`);
+      remove.onclick = () => { cart.delete(i); draw(); };
+      line.append(remove);
+      return line;
+    }));
+  };
+  products.forEach(([name, price], i) => {
+    const row = document.createElement('div');
+    row.className = 'product';
+    row.innerHTML = `<h3>${name}</h3><span>$${price}.00</span><button>Add to cart</button>`;
+    row.querySelector('button').onclick = () => { cart.set(i, (cart.get(i) || 0) + 1); draw(); };
+    $('products').append(row);
+  });
+  $('search').oninput = (e) => {
+    const rows = [...document.querySelectorAll('.product')];
+    rows.forEach((r) => { r.hidden = !r.textContent.toLowerCase().includes(e.target.value.toLowerCase()); });
+    $('nothing').hidden = rows.some((r) => !r.hidden);
+  };
+  $('open-cart').onclick = () => { draw(); $('cart').showModal(); };
+  $('close').onclick = () => $('cart').close();
+  $('pay').onclick = () => { $('cart').close(); show('checkout'); };
+  document.querySelector('form').onsubmit = (e) => {
+    e.preventDefault();
+    const missing = !$('name').value ? 'Enter your name' : !$('email').value.includes('@') ? 'Enter a valid email' : !$('terms').checked ? 'Accept the terms first' : '';
+    $('problem').textContent = missing;
+    if (missing) return;
+    $('summary').textContent = `${$('name').value}, your order of $${total()}.00 comes by ${$('delivery').value.toLowerCase()} delivery.`;
+    cart.clear(); draw(); show('done');
+  };
+</script>
+</html>

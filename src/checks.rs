@@ -49,11 +49,13 @@ impl Checker {
     /// Is there nothing between the title bar and the tab bar? (Going by the elements: what is drawn without any, like
     /// a game or a map, has to be looked for in a screenshot.)
     pub fn blank(&self, els: &[Element], screen: (i32, i32)) -> bool {
+        // (A web page has no title bar of its own.)
+        let (top, bottom) = if els.iter().any(|e| e.class == "web.Page") { (0, 100) } else { (14, 92) };
         self.cfg.blank_screen
             && !els
                 .iter()
-                .filter(|e| !matches!(e.class.as_str(), "Application" | "Window" | "Key"))
-                .filter(|e| e.bounds.w() > 0 && e.bounds.y2 > screen.1 * 14 / 100 && e.bounds.y1 < screen.1 * 92 / 100)
+                .filter(|e| !matches!(e.class.as_str(), "Application" | "Window" | "Key" | "web.Page"))
+                .filter(|e| e.bounds.w() > 0 && e.bounds.y2 > screen.1 * top / 100 && e.bounds.y1 < screen.1 * bottom / 100)
                 .any(|e| !e.text.trim().is_empty() || !e.desc.trim().is_empty() || e.clickable || e.is_spinner() || drawn(e))
     }
 
@@ -188,13 +190,46 @@ impl Checker {
             }
         }
 
+        if let Some(p) = vis.iter().find(|e| e.class == "web.Page").filter(|p| self.cfg.offscreen && p.bounds.w() > screen.0 + 8) {
+            let wide = |e: &&&Element| e.class != "web.Page" && !e.in_scroll && e.bounds.x2 > p.bounds.x1 + screen.0 + 8;
+            let widest = vis.iter().filter(wide).max_by_key(|e| e.bounds.x2);
+            let mut i = issue(
+                Category::Ui,
+                Severity::Medium,
+                &format!("The page is wider than the window ({} of {} px)", p.bounds.w(), screen.0),
+                &format!(
+                    "It has to be scrolled sideways to see all of it, which is a nuisance on a phone.{}",
+                    widest.map(|e| format!(" Sticking out: {}.", e.summary())).unwrap_or_default()
+                ),
+                widest.unwrap_or(p),
+                "wide-page",
+            );
+            i.key = format!("wide-page|{}", p.bounds.w());
+            // (What sticks out is named there.)
+            out.retain(|i| !i.key.starts_with("offscreen|"));
+            out.push(i);
+        }
+
+        // Pictures that did not load.
+        for e in vis.iter().filter(|e| e.class == "web.BrokenImage") {
+            out.push(issue(
+                Category::Ui,
+                Severity::Medium,
+                &format!("Image does not load: \"{}\"", crate::util::short(&name(e), 40)),
+                "The browser got no picture from the image's address (missing file, wrong path, or not an image).",
+                e,
+                "broken-image",
+            ));
+        }
+
         // Overlapping tap targets / overlapping text.
         if self.cfg.overlap {
             // A popup's backdrop ("Dismiss context menu", "dismiss popup") and full-screen containers cover
             // everything by design.
             let whole = |e: &Element| e.bounds.area() * 10 >= (screen.0 as i64 * screen.1 as i64) * 9;
             let backdrop = |e: &Element| name(e).trim().to_lowercase().starts_with("dismiss");
-            let clickable: Vec<&&Element> = vis.iter().filter(|e| e.clickable && e.enabled && !whole(e) && !backdrop(e)).collect();
+            let clickable: Vec<&&Element> =
+                vis.iter().filter(|e| e.clickable && e.enabled && !whole(e) && !backdrop(e) && e.class != "web.Option").collect();
             let mut pairs = vec![];
             for (i, a) in clickable.iter().enumerate() {
                 for b in clickable.iter().skip(i + 1) {
@@ -272,11 +307,22 @@ impl Checker {
 
         // Accessibility.
         if self.cfg.accessibility {
-            let unit = if platform == Platform::Ios { "pt" } else { "dp" };
+            let web = platform == Platform::Web;
+            let unit = match platform {
+                Platform::Ios => "pt",
+                Platform::Android => "dp",
+                Platform::Web => "px",
+            };
+            // What WCAG 2.2 asks of a web page (2.5.8), which exempts links in a line of text and the browser's own controls.
+            let least = if web { self.cfg.min_touch_target.min(24.0) } else { self.cfg.min_touch_target };
+            let in_text = |e: &Element| {
+                let around = |t: &&&Element| t.class == "web.Text" && t.text.len() > e.text.len() && t.bounds.intersection(&e.bounds) > 0;
+                web && (matches!(e.class.as_str(), "web.CheckBox" | "web.RadioButton" | "web.Option") || vis.iter().any(|t| around(&t)))
+            };
             for e in vis.iter().filter(|e| e.clickable && e.enabled) {
                 let (w, h) = (e.bounds.w() as f32 / density, e.bounds.h() as f32 / density);
                 // A text field is measured by its text, not by the box around it that takes the tap.
-                let small = w < self.cfg.min_touch_target || h < self.cfg.min_touch_target;
+                let small = w < least || h < least;
                 // A row of a scrolling list that is only partly in view has the size of the part that is.
                 let cut = e.in_scroll
                     && vis.iter().any(|s| {
@@ -288,12 +334,16 @@ impl Checker {
                 let bar = e.bounds.y2 < screen.1 * 14 / 100 && w.min(h) >= 30.0;
                 let in_field = vis.iter().any(|f| f.editable && f.bounds.contains(&e.bounds));
                 let eased = platform == Platform::Ios && e.class == "Button" && (bar || in_field);
-                if small && !cut && !eased && w > 1.0 && h > 1.0 && !e.editable && !system_sized(e) {
+                if small && !cut && !eased && w > 1.0 && h > 1.0 && !e.editable && !system_sized(e) && !in_text(e) {
                     out.push(issue(
                         Category::Accessibility,
                         Severity::Low,
                         &format!("Small touch target: \"{}\" ({:.0}x{:.0}{unit})", name(e), w, h),
-                        &format!("Minimum recommended size is {}{unit} (Android 48dp, iOS 44pt).", self.cfg.min_touch_target),
+                        &if web {
+                            format!("The least size is {least}px (WCAG 2.5.8, level AA); 44px is easy to hit with a finger.")
+                        } else {
+                            format!("Minimum recommended size is {least}{unit} (Android 48dp, iOS 44pt).")
+                        },
                         e,
                         "small-target",
                     ));
@@ -309,7 +359,11 @@ impl Checker {
                             "Unlabelled interactive element ({})",
                             if e.id.is_empty() { e.short_class().to_string() } else { e.short_id().to_string() }
                         ),
-                        "Screen readers cannot announce this control. Add contentDescription (Android) / accessibilityLabel (iOS).",
+                        if web {
+                            "Screen readers cannot announce this control. Give it a text, an aria-label or a <label>; an image needs an alt text."
+                        } else {
+                            "Screen readers cannot announce this control. Add contentDescription (Android) / accessibilityLabel (iOS)."
+                        },
                         e,
                         "unlabelled",
                     ));
@@ -539,7 +593,7 @@ mod tests {
         let r = Rect { x1: 0, y1: 0, x2: 300, y2: 40 };
         for msg in ["Unable to process your request", "We couldn’t process your request. Please try again", "Could not complete payment"]
         {
-            assert_eq!(c.error_message(&[el("UPI Lite", r, false), el(msg, r, false)]), Some(msg));
+            assert_eq!(c.error_message(&[el("Your cart", r, false), el(msg, r, false)]), Some(msg));
         }
         // Ordinary screens, a field holding typed text and failed rows in a history list are not errors.
         let field = Element { editable: true, ..el("something went wrong", r, false) };

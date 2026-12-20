@@ -1,4 +1,4 @@
-//! graphene — lightweight, AI-native mobile app tester for Android & iOS.
+//! graphene — lightweight, AI-native tester for Android, iOS and web apps.
 
 // Proxy plumbing is unused when the `proxy` feature is off.
 #![cfg_attr(not(feature = "proxy"), allow(dead_code))]
@@ -10,6 +10,7 @@ mod claim;
 mod compare;
 mod compat;
 mod config;
+mod coverage;
 mod device;
 mod evidence;
 mod explore;
@@ -51,7 +52,7 @@ use session::{RunData, Session, StartOptions};
 #[command(
     name = "graphene",
     version,
-    about = "Test Android & iOS apps: flows, plain-English scenarios or autonomous exploration — with screenshot evidence, client/backend triage, fix prompts and PDF reports."
+    about = "Test Android, iOS and web apps: flows, plain-English scenarios or autonomous exploration — with screenshot evidence, client/backend triage, fix prompts and PDF reports."
 )]
 struct Cli {
     /// Path to graphene.yaml (default: search current directory and parents)
@@ -69,15 +70,18 @@ struct RunOpts {
     /// Feature under test (findings + PDF are scoped to it)
     #[arg(long, short = 'f')]
     feature: Option<String>,
-    /// android | ios
+    /// android | ios | web
     #[arg(long, short = 'p')]
     platform: Option<Platform>,
-    /// Device serial / UDID / name
+    /// Device serial / UDID / name, or a browser: chrome, chrome-phone, edge, brave…
     #[arg(long, short = 'd')]
     device: Option<String>,
-    /// App package / bundle id (overrides config)
+    /// App package / bundle id / address of a web app (overrides config)
     #[arg(long)]
     app: Option<String>,
+    /// Show the browser's window while testing a web app
+    #[arg(long)]
+    headed: bool,
     /// Install the APK/.app from config before testing
     #[arg(long)]
     install: bool,
@@ -114,7 +118,7 @@ enum Cmd {
     },
     /// Check tools, devices, config, CA and AI credentials
     Doctor,
-    /// List devices, emulators and simulators
+    /// List devices, emulators, simulators and browsers
     Devices {
         #[arg(long)]
         json: bool,
@@ -182,6 +186,9 @@ enum Cmd {
         platform: Option<Platform>,
         #[arg(long, short = 'd')]
         device: Option<String>,
+        /// Address of a web app (default: app.web.url)
+        #[arg(long)]
+        app: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -282,6 +289,17 @@ enum Cmd {
         /// Run folder to compare with (default: the previous run of the same test)
         #[arg(long)]
         against: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What of a feature is tested and what is not, without AI and without a device: its flows with their last result,
+    /// controls that were on screen and no test used, and buttons in the app's code no test ever reached
+    Coverage {
+        /// The feature, as its tests call it (default: every saved test)
+        feature: Option<String>,
+        /// Write the list of the feature's flows (.graphene/features/<feature>.yaml) for you to correct
+        #[arg(long)]
+        save: bool,
         #[arg(long)]
         json: bool,
     },
@@ -426,6 +444,7 @@ fn print_summary(
             "workbook": book,
             "analysis": analysis::run_text(dir).ok(),
             "stuck": data.meta.stuck,
+            "coverage": coverage::load(dir),
             "pdf": pdf,
             "steps": {"total": data.steps.len(), "failed": data.steps.iter().filter(|s| s.status == session::StepStatus::Failed).count()},
             "flows": flows,
@@ -478,6 +497,9 @@ fn print_summary(
             eprintln!("  ✗ {} step {} ({}): {}", st.file, st.step, st.flow, st.action);
         }
     }
+    if let Some(g) = coverage::after_run(dir) {
+        eprintln!("\n{g}");
+    }
     eprintln!();
     if let Some(b) = book {
         eprintln!("results:  {}", b.display());
@@ -510,6 +532,12 @@ fn flow_notes(data: &RunData) -> Vec<String> {
 }
 
 fn real_main(mut cli: Cli) -> Result<i32> {
+    if let Cmd::Run { opts, .. } | Cmd::Test { opts, .. } | Cmd::Smoke { opts } | Cmd::Explore { opts, .. } = &cli.cmd {
+        if opts.headed {
+            // SAFETY: no other thread has been started yet. (The environment, for the runs on several browsers.)
+            unsafe { std::env::set_var("GRAPHENE_HEADED", "1") };
+        }
+    }
     let cfg = Config::load(cli.config.as_deref())?;
     // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
     if let Cmd::Run { env, .. } = &cli.cmd {
@@ -539,7 +567,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
     }
     if let Cmd::Run { split: true, opts, paths, variants, tags, exclude_tags, .. } = &cli.cmd {
         if std::env::var_os(queue::ENV).is_none() {
-            let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or("all"), opts.platform)?;
+            let devices = matrix::for_split(&cfg, opts.device.as_deref(), opts.platform)?;
             if devices.len() > 1 {
                 let files = flow::with_tags(flow::collect_files(paths), tags, exclude_tags);
                 if files.is_empty() {
@@ -575,7 +603,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             println!(
                 "\ngraphene keeps its runs and recorded flows in the hidden .graphene/ folder, which git ignores.\n\
                  Config: {cfg_file} (`graphene init -v` lists every file written).\n\
-                 \nNext: start an emulator/simulator, check `graphene doctor`, then try:\n  graphene smoke\n  graphene test \"open the app and verify 'Sign in' is shown\"\n\
+                 \nNext: start an emulator or simulator (a web app needs none), check `graphene doctor`, then try:\n  graphene smoke\n  graphene test \"open the app and verify 'Sign in' is shown\"\n\
                  In your AI harness, ask: \"test the login flow with graphene and give me the PDF\"."
             );
             Ok(0)
@@ -586,7 +614,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&claim::with_holders(&d))?);
             } else if d.is_empty() {
-                println!("No devices. Start an Android emulator or boot an iOS simulator.");
+                println!("No devices. Start an Android emulator, boot an iOS simulator, or install Chrome for web apps.");
             } else {
                 for x in d {
                     let busy = claim::holder(&x.id).map(|h| format!("  · in use by \"{}\" (process {})", h.run, h.pid)).unwrap_or_default();
@@ -608,9 +636,14 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             }
             // Maestro flows say which app they test: no graphene.yaml is needed to run them.
             let mut cfg = cfg;
-            if opts.app.is_none() && cfg.app.android.is_none() && cfg.app.ios.is_none() {
+            let mut opts = opts;
+            if opts.app.is_none() && opts.platform.is_none() && cfg.app.web.is_none() {
                 let app = files.iter().find_map(|f| flow::parse_flow(&std::fs::read_to_string(f).ok()?, Some(f)).ok()?.app);
-                cfg.app.set_both(app);
+                let web = app.as_deref().is_some_and(device::web::is_address);
+                if web || cfg.app.is_empty() {
+                    cfg.app.set_both(app);
+                }
+                opts.platform = web.then_some(Platform::Web);
             }
             // Named after the whole set, so every device's part of a split run has the same name.
             let default_name = flow::set_name(&cfg.resolve(&cfg.flows.dir), &files);
@@ -696,7 +729,13 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             let r = runner::smoke(&mut s);
             finish(&cfg, s, &opts, vec![serde_json::to_value(&r)?])
         }
-        Cmd::Inspect { platform, device, json, screenshot } => {
+        Cmd::Inspect { platform, device, app, json, screenshot } => {
+            let mut cfg = cfg;
+            let url = app.filter(|a| device::web::is_address(a));
+            let platform = platform.or(url.is_some().then_some(Platform::Web));
+            if url.is_some() {
+                cfg.app.set_both(url);
+            }
             let mut d = device::connect(&cfg, platform, device.as_deref())?;
             let els = d.hierarchy()?;
             let screen = d.screen_size()?;
@@ -863,6 +902,25 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             }
             Ok(if c.now_failing.is_empty() { 0 } else { 1 })
         }
+        Cmd::Coverage { feature, save, json } => {
+            let c = coverage::of(&cfg, feature.as_deref())?;
+            if save {
+                println!(
+                    "Written: {}\nCorrect it: one line per flow of the feature. Runs of it name the ones without a test.",
+                    coverage::save_checklist(&cfg, &c)?.display()
+                );
+                return Ok(0);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!("{}", c.markdown().trim_end());
+                if let (Some(f), None) = (&c.feature, &c.checklist) {
+                    println!("\nTo say what its flows are: graphene coverage \"{f}\" --save writes a list to correct.");
+                }
+            }
+            Ok(if c.complete() { 0 } else { 1 })
+        }
         Cmd::Mcp => {
             mcp::serve(cfg)?;
             Ok(0)
@@ -928,7 +986,13 @@ fn doctor(cfg: &Config) -> Result<i32> {
         (false, false) => format!(" — {}", device::ios::IDB_INSTALL),
     };
     println!("{} idb + idb_companion (iOS UI automation){missing}", ok(idb && companion));
-    let devices = device::list_devices();
+    let (browsers, devices): (Vec<_>, Vec<_>) = device::list_devices().into_iter().partition(|d| d.platform == Platform::Web);
+    let names: Vec<&str> = browsers.iter().filter(|b| !b.id.ends_with("-phone")).map(|b| b.name.as_str()).collect();
+    println!(
+        "{} browsers (web apps): {}",
+        ok(!names.is_empty()),
+        if names.is_empty() { "none — install Chrome, Edge, Brave or Chromium".into() } else { names.join(", ") }
+    );
     println!(
         "{} devices: {}",
         ok(!devices.is_empty()),
@@ -946,6 +1010,7 @@ fn doctor(cfg: &Config) -> Result<i32> {
     };
     println!("  android app: {}", app(Platform::Android));
     println!("  ios app:     {}", app(Platform::Ios));
+    println!("  web app:     {}", app(Platform::Web));
     #[cfg(feature = "proxy")]
     {
         let ca = network::proxy::ca_dir().join("graphene-ca.pem");
@@ -974,5 +1039,5 @@ fn doctor(cfg: &Config) -> Result<i32> {
     let out = cfg.output_root();
     let writable = std::fs::create_dir_all(&out).is_ok();
     println!("{} output: {}", ok(writable), out.display());
-    Ok(if devices.is_empty() { 1 } else { 0 })
+    Ok(if devices.is_empty() && browsers.is_empty() { 1 } else { 0 })
 }

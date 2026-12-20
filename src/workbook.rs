@@ -863,6 +863,7 @@ mod tests {
             findings: vec![],
             started_ms: 0,
             controls: vec![],
+            touched: vec![],
         }
     }
 

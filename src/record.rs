@@ -150,6 +150,7 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
         Action::Install(p) => map(vec![("install", s(p))]),
         Action::Tap(t) => map(vec![("tap", selector_value(t))]),
         Action::LongPress(t) => map(vec![("long_press", selector_value(t))]),
+        Action::Hover(t) => map(vec![("hover", selector_value(t))]),
         Action::Input { target, text, clear, enter, secret } => {
             let text = match raw_text {
                 Some(raw) if raw.contains("${") => raw.to_string(),
@@ -184,8 +185,8 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
         Action::SwipePoints { from, to, ms: dur } => map(vec![(
             "swipe",
             map(vec![
-                ("from", s(from.point.as_deref().unwrap_or("50%,50%"))),
-                ("to", s(to.point.as_deref().unwrap_or("50%,50%"))),
+                ("from", from.point.as_deref().map_or_else(|| selector_value(from), s)),
+                ("to", to.point.as_deref().map_or_else(|| selector_value(to), s)),
                 ("duration", ms(*dur)),
             ]),
         )]),

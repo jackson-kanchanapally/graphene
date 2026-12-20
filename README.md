@@ -4,10 +4,11 @@
   <img src="assets/graphene-logo.png" alt="graphene" width="420" />
 </p>
 
-**Test your Android and iOS app by describing it. Get back the bugs, the proof, and the fix.**
+**Test your web, Android and iOS app by describing it. Get back the bugs, the proof, and the fix.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
+![Web](https://img.shields.io/badge/Web-Chrome%20%2B%20Edge-4285F4.svg)
 ![Android](https://img.shields.io/badge/Android-adb-3DDC84.svg)
 ![iOS](https://img.shields.io/badge/iOS-simctl%20%2B%20idb-black.svg)
 ![MCP](https://img.shields.io/badge/MCP-ready-8A2BE2.svg)
@@ -29,9 +30,9 @@ $ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and 
 ❌ FAILED — 4 steps, 2 findings (3.1s)
 ```
 
-graphene drives your app on an emulator, simulator or phone and checks every step for crashes, broken API calls, UI glitches and accessibility gaps. Each issue comes with a screenshot and is sorted into **client** issues, which get a ready-to-paste fix prompt, and **backend** issues, which get the exact request and response.
+graphene drives your app in a browser or on an emulator, simulator or phone, and checks every step for crashes, broken API calls, UI glitches and accessibility gaps. Each issue comes with a screenshot and is sorted into **client** issues, which get a ready-to-paste fix prompt, and **backend** issues, which get the exact request and response.
 
-It is one program of about 12 MB, with no app to install on the device and no telemetry.
+It is one program of about 12 MB, with nothing to add to your app, no app to install on the device and no telemetry. It works with any app: native, React Native, Expo, Flutter, or a website made with anything.
 
 ## Contents
 
@@ -42,6 +43,7 @@ It is one program of about 12 MB, with no app to install on the device and no te
 - [The best of both](#the-best-of-both)
 - [Reading the results](#reading-the-results)
 - [What it catches](#what-it-catches)
+- [What is not tested yet](#what-is-not-tested-yet)
 - [Commands at a glance](#commands-at-a-glance)
 - [When something does not work](#when-something-does-not-work)
 - [More documentation](#more-documentation)
@@ -66,16 +68,22 @@ A test that AI helped you write is saved as an ordinary file. From then on it ru
 
 You do this once, whether you use AI or not.
 
-**1. Install graphene** (needs [Rust](https://rustup.rs)):
+**1. Install graphene:**
 
 ```sh
-cargo install --git https://github.com/jackson-kanchanapally/graphene
+curl -fsSL https://raw.githubusercontent.com/jackson-kanchanapally/graphene/main/install.sh | sh          # macOS, Linux
+```
+```powershell
+irm https://raw.githubusercontent.com/jackson-kanchanapally/graphene/main/install.ps1 | iex               # Windows
 ```
 
-**2. Install the tools for your device:**
+It is one file, checked against its SHA-256 sum. With [Rust](https://rustup.rs) you can build it yourself instead: `cargo install --git https://github.com/jackson-kanchanapally/graphene`.
+
+**2. Install the tools for what you test:**
 
 | To test | On | You need |
 |---|---|---|
+| Web | macOS, Linux, Windows | Chrome, Edge, Brave or Chromium. Nothing else |
 | Android | macOS, Linux, Windows | [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`). If you have Android Studio, graphene finds the one it installed |
 | iOS | macOS | Xcode, plus [idb](https://fbidb.io): `brew tap facebook/fb && brew install idb-companion && pipx install fb-idb` |
 
@@ -86,7 +94,7 @@ cd your-app-repo
 graphene init
 ```
 
-This writes `.graphene/graphene.yaml` and tries to fill in your app's id. Open the file and check it:
+This writes `.graphene/graphene.yaml` and fills in what it finds: your app's id, or for a web app its address and the command that starts it. Open the file and check it:
 
 ```yaml
 app:
@@ -94,13 +102,18 @@ app:
     package: com.example.app       # Android application id
   ios:
     bundle_id: com.example.app     # iOS bundle id
+  web:
+    url: http://localhost:3000     # address of a web app, or a path such as index.html
+    start: npm run dev             # run when nothing answers there
 ```
 
-**4. Start a device and check everything.** Boot an emulator or simulator (or plug in a phone), install your app on it, then:
+Keep only the parts you need. More about web apps: [docs/web.md](docs/web.md).
+
+**4. Check everything.** For a phone app, boot an emulator or simulator (or plug in a phone) and install your app on it. A web app needs nothing. Then:
 
 ```sh
 graphene doctor      # what is installed, what is missing
-graphene devices     # the devices graphene can see
+graphene devices     # the devices and browsers graphene can see
 graphene smoke       # opens your app and checks its first screen
 ```
 
@@ -236,6 +249,7 @@ It avoids buttons such as log out, delete and pay. It also writes a map of your 
 
 ```sh
 graphene run all -d "iPhone 17"                 # on one device
+graphene run all -d chrome-phone                # a web app in a window the size of a phone's
 graphene run all --split                        # share the tests between all running devices
 graphene run --tags smoke                       # only the tests with this tag
 graphene run all --variants normal,dark,large-text   # once per device setting
@@ -245,7 +259,15 @@ graphene run all --pdf                          # also write a PDF report
 
 ### In CI
 
-graphene needs no AI in CI either. It writes `junit.xml` for your CI's test page, and its exit code says how the run went: `0` passed, `1` problems found, `2` the test could not run.
+graphene needs no AI in CI either. For a web app on GitHub, this is all:
+
+```yaml
+- uses: jackson-kanchanapally/graphene@main
+```
+
+It runs your saved tests, writes the results on the job's page and keeps the reports ([options](docs/integrations.md#github-action)). Your tests must be in git: `git add -f .graphene/graphene.yaml .graphene/flows`.
+
+Anywhere else, graphene writes `junit.xml` for your CI's test page, and its exit code says how the run went: `0` passed, `1` problems found, `2` the test could not run.
 
 ```yaml
 # GitHub Actions, on a runner with an emulator or simulator started
@@ -381,7 +403,30 @@ Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<
 | **Accessibility** | Unlabelled controls and small touch targets |
 | **Conditions** | Offline, slow 3G, injected server errors, dark mode, largest text, landscape |
 | **Security** | Secrets and card numbers in logs, plain HTTP, tokens in URLs |
+| **Web pages** | JavaScript errors, missing files, images that do not load, pages wider than the window |
 | **Regressions** | New issues, steps that now fail, slower screens, API responses that changed shape |
+
+## What is not tested yet
+
+`graphene run "Cart"` runs every test of a feature and then names what they leave out, so a gap is never silent. You can also ask at any time, without a device and without AI:
+
+```text
+$ graphene coverage "Cart"
+Cart: 4 flows, 2 passed, 1 failed, 1 without a test
+
+  ✓ Add a product       passed   [cart-add]
+  ✓ Change the amount   passed   [cart-amount]
+  ✗ Remove a product    FAILED   [cart-remove]
+  – Use a coupon        NO TEST
+
+On screen during these tests, and never used by any test:
+  after tap "Cart": "Save for later"
+
+Buttons in the app's code for this, never on screen in any test (a screen or state no test reaches):
+  src/cart/Cart.tsx: "Undo"
+```
+
+To say what the flows of a feature are, run `graphene coverage "Cart" --save` and correct the list it writes: [how it works](docs/flows.md#every-flow-of-a-feature).
 
 ## Commands at a glance
 
@@ -395,6 +440,7 @@ Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<
 | `graphene run <name>` | Runs saved tests by name, feature or tag, `all` of them, or files and folders. Without a name: lists them | Only for unclear plain-English files with a model set up, or with `--ai` |
 | `graphene explore` | Taps through the app by itself | No |
 | `graphene inspect` | Lists what is on the screen | No |
+| `graphene coverage` | Says what of a feature has no test yet | No |
 | `graphene results` | Shows the last run's issues | No |
 | `graphene verify GF-…` | Checks whether an issue is fixed | No |
 | `graphene compare` | Compares two runs | No |
@@ -408,7 +454,7 @@ Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<
 
 | You see | Try |
 |---|---|
-| `no devices found` | Start an emulator or simulator, or plug in a phone with USB debugging on. Then `graphene devices` |
+| `no devices found` | Start an emulator or simulator, or plug in a phone with USB debugging on. For a web app, set `app.web.url` or add `--app http://…`. Then `graphene devices` |
 | `could not launch …: is it installed …?` | Install the app on that device and check its id in `.graphene/graphene.yaml` |
 | An element was `not found` | The message lists what was on the screen. Use that text, or run `graphene inspect` |
 | `these scenario lines need AI interpretation` | Write those steps more clearly (`tap 'Save'`), or [set up AI](#using-graphene-with-ai) |
@@ -419,10 +465,11 @@ Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<
 
 `graphene doctor` is the first thing to run when you are not sure.
 
-**Limits to know about:** iOS testing needs a Mac. On physical iPhones graphene cannot record video or clear an app's data. Text that an app hides from accessibility, such as some PIN pads, can be read only on macOS.
+**Limits to know about:** iOS testing needs a Mac. Web testing uses Chrome and its relatives, not Firefox or Safari. On physical iPhones graphene cannot record video or clear an app's data. Text that an app hides from accessibility, such as some PIN pads, can be read only on macOS.
 
 ## More documentation
 
+- [Testing web apps](docs/web.md)
 - [All flow steps](docs/flows.md)
 - [Running Maestro tests](docs/compatible-flows.md)
 - [Every setting](docs/configuration.md)
@@ -432,7 +479,7 @@ Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<
 
 ## Contributing
 
-PRs are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: more plain-English phrasings, more UI checks, new report sections, or a new platform (implement the `Device` trait).
+PRs are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: more plain-English phrasings, more UI checks, more frameworks for `graphene init`, or a new platform (implement the `Device` trait).
 
 ## License
 

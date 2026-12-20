@@ -1,12 +1,14 @@
 //! Device abstraction. Each platform implements [`Device`]; everything above
 //! this layer (flows, explorer, MCP, checks) is platform independent.
 //!
-//! Adding a platform (e.g. HarmonyOS, a web driver) means implementing this
+//! Adding a platform (e.g. HarmonyOS) means implementing this
 //! trait and wiring it into [`connect`] / [`list_devices`].
 
 pub mod android;
+mod cdp;
 pub mod ios;
 pub mod ocr;
+pub mod web;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,7 @@ use crate::config::Config;
 pub enum Platform {
     Android,
     Ios,
+    Web,
 }
 
 impl std::fmt::Display for Platform {
@@ -25,6 +28,7 @@ impl std::fmt::Display for Platform {
         f.write_str(match self {
             Platform::Android => "android",
             Platform::Ios => "ios",
+            Platform::Web => "web",
         })
     }
 }
@@ -35,7 +39,8 @@ impl std::str::FromStr for Platform {
         match s.to_ascii_lowercase().as_str() {
             "android" => Ok(Platform::Android),
             "ios" | "iphone" => Ok(Platform::Ios),
-            other => bail!("unknown platform `{other}` (expected android|ios)"),
+            "web" | "browser" => Ok(Platform::Web),
+            other => bail!("unknown platform `{other}` (expected android|ios|web)"),
         }
     }
 }
@@ -205,6 +210,16 @@ impl Setting {
                 o if o.contains("large") || o.contains("small") || o == "medium" => o.into(),
                 o => bail!("unknown text size `{o}` (smallest, small, default, large, larger, largest)"),
             },
+            (Setting::TextSize, Platform::Web) => match v.as_str() {
+                "smallest" => "0.75".into(),
+                "small" => "0.9".into(),
+                "default" | "normal" | "medium" => "1".into(),
+                "large" => "1.25".into(),
+                "larger" => "1.5".into(),
+                "largest" | "max" => "2".into(),
+                o if o.parse::<f64>().is_ok_and(|z| (0.25..=5.0).contains(&z)) => o.into(),
+                o => bail!("unknown text size `{o}` (smallest, small, default, large, larger, largest)"),
+            },
             (Setting::TextSize, Platform::Android) => match v.as_str() {
                 "smallest" => "0.85".into(),
                 "small" => "0.9".into(),
@@ -231,6 +246,7 @@ pub enum Key {
     Enter,
     Delete,
     Tab,
+    Escape,
     Lock,
     Power,
     VolumeUp,
@@ -271,13 +287,20 @@ impl Key {
             "enter" | "return" => Key::Enter,
             "backspace" | "delete" => Key::Delete,
             "tab" => Key::Tab,
+            "escape" | "esc" => Key::Escape,
+            "arrow up" => Key::Remote(19),
+            "arrow down" => Key::Remote(20),
+            "arrow left" => Key::Remote(21),
+            "arrow right" => Key::Remote(22),
             "lock" => Key::Lock,
             "power" => Key::Power,
             "volume up" => Key::VolumeUp,
             "volume down" => Key::VolumeDown,
             _ => match REMOTE.iter().find(|(k, _)| *k == n) {
                 Some((_, code)) => Key::Remote(*code),
-                None => bail!("unknown key `{name}` (back, home, enter, backspace, tab, lock, power, volume up, volume down, remote …)"),
+                None => bail!(
+                    "unknown key `{name}` (back, home, enter, backspace, tab, escape, arrow up, lock, power, volume up, volume down, remote …)"
+                ),
             },
         })
     }
@@ -289,6 +312,7 @@ impl Key {
             Key::Enter => "Enter",
             Key::Delete => "Delete",
             Key::Tab => "Tab",
+            Key::Escape => "Escape",
             Key::Lock => "Lock",
             Key::Power => "Power",
             Key::VolumeUp => "Volume up",
@@ -324,7 +348,7 @@ pub struct DeviceInfo {
     pub platform: Platform,
     pub name: String,
     pub os_version: String,
-    /// emulator | simulator | physical
+    /// emulator | simulator | physical | browser
     pub kind: String,
 }
 
@@ -338,8 +362,18 @@ pub struct CrashReport {
     pub at_ms: Option<u64>,
 }
 
+/// Where an element is after [`Device::reveal`].
+#[derive(Debug, Clone)]
+pub struct Revealed {
+    /// The page was scrolled to show it.
+    pub moved: bool,
+    /// What lies over it, if anything does (a cookie banner, a dialog).
+    pub over: String,
+    pub bounds: Rect,
+}
+
 /// Everything graphene needs from a device. Coordinates are in the same unit
-/// space as [`Element::bounds`] (pixels on Android, points on iOS).
+/// space as [`Element::bounds`] (pixels on Android, points on iOS, CSS pixels on the web).
 pub trait Device: Send {
     fn info(&self) -> &DeviceInfo;
     fn platform(&self) -> Platform {
@@ -363,6 +397,15 @@ pub trait Device: Send {
     /// gliding on. `false` when this device can't.
     fn drag(&mut self, _from: (i32, i32), _to: (i32, i32)) -> Result<bool> {
         Ok(false)
+    }
+    /// Bring an element that was read last into view, where an app has more of the page than it shows (the web).
+    /// `None` where elements have to be scrolled to.
+    fn reveal(&mut self, _e: &Element) -> Result<Option<Revealed>> {
+        Ok(None)
+    }
+    /// Move the mouse over a point without pressing.
+    fn hover(&mut self, _x: i32, _y: i32) -> Result<()> {
+        bail!("there is no mouse to hover with on {}", self.platform())
     }
     fn input_text(&mut self, text: &str) -> Result<()>;
     fn clear_text(&mut self, chars: usize) -> Result<()>;
@@ -405,6 +448,14 @@ pub trait Device: Send {
     /// Cut the device off the network (or back on) without the capture proxy.
     fn set_offline(&mut self, _offline: bool) -> Result<()> {
         bail!("going offline needs API capture through graphene's proxy on {} (network.capture: proxy)", self.platform())
+    }
+    /// Make the device behave as under a network condition by itself. `false` where graphene's proxy has to do it.
+    fn simulate(&mut self, _c: &crate::network::Condition) -> Result<bool> {
+        Ok(false)
+    }
+    /// The app's network calls that ended since the last time, on platforms that report them.
+    fn calls(&mut self) -> Vec<crate::network::Exchange> {
+        vec![]
     }
     /// The top of the on-screen keyboard while one is shown, on platforms where its keys are not among the elements.
     fn keyboard_top(&mut self) -> Option<i32> {
@@ -464,7 +515,7 @@ pub trait Device: Send {
     fn install_ca(&mut self, pem_path: &str) -> Result<String>;
 }
 
-/// All attached devices / booted simulators.
+/// All attached devices, booted simulators and installed browsers.
 pub fn list_devices() -> Vec<DeviceInfo> {
     list(true)
 }
@@ -472,13 +523,19 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 fn list(ios_physical: bool) -> Vec<DeviceInfo> {
     let mut v = android::list().unwrap_or_default();
     v.extend(ios::list(ios_physical).unwrap_or_default());
+    v.extend(web::list());
     v
 }
 
 /// The devices that fit, best first, and whether one was named (a named device is never swapped for another).
 fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<(Vec<DeviceInfo>, bool)> {
-    let platform = platform.or(cfg.platform);
-    let wanted = device.map(str::to_string);
+    let only_web = cfg.app.web.is_some() && cfg.app.android.is_none() && cfg.app.ios.is_none();
+    let platform = platform.or(cfg.platform).or(only_web.then_some(Platform::Web));
+    // (`chrome#2`: one of several copies of a browser that share out the flows.)
+    let (wanted, copy) = match device.and_then(|d| d.split_once('#')) {
+        Some((d, n)) if n.parse::<u16>().is_ok() => (Some(d.to_string()), Some(n)),
+        _ => (device.map(str::to_string), None),
+    };
     let is = |d: &DeviceInfo, w: &str| d.id == w || d.name.eq_ignore_ascii_case(w);
     let matches = |devices: &[DeviceInfo]| -> Vec<DeviceInfo> {
         let mut v: Vec<DeviceInfo> = devices
@@ -487,7 +544,7 @@ fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) ->
             .filter(|d| wanted.as_ref().is_none_or(|w| is(d, w)))
             .filter(|d| {
                 // Without an explicit platform, prefer one the app is configured for.
-                platform.is_some() || cfg.app_id(d.platform).is_some() || cfg.app.android.is_none() && cfg.app.ios.is_none()
+                platform.is_some() || cfg.app_id(d.platform).is_some() || cfg.app.is_empty() && d.platform != Platform::Web
             })
             .cloned()
             .collect();
@@ -495,16 +552,24 @@ fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) ->
         if let Some(w) = cfg.device.as_deref().filter(|_| wanted.is_none()) {
             v.sort_by_key(|d| !is(d, w));
         }
+        if let Some(n) = copy {
+            v.iter_mut().for_each(|d| *d = web::copy(d, n));
+        }
         v
     };
     // Physical iPhones are only looked up (slow) when no emulator or simulator matches.
-    let mut devices = list(false);
+    let web = platform == Some(Platform::Web);
+    let mut devices = if web { web::list() } else { list(false) };
     let mut picks = matches(&devices);
-    if picks.is_empty() && platform != Some(Platform::Android) {
+    if web && devices.is_empty() {
+        bail!("no browser found. Install Chrome, Edge, Brave or Chromium, or set CHROME_PATH to the program of one.");
+    }
+    if picks.is_empty() && !matches!(platform, Some(Platform::Android | Platform::Web)) {
         devices = list(true);
         picks = matches(&devices);
     }
-    if devices.is_empty() {
+    // (A browser is of no use for testing an app on a phone.)
+    if devices.is_empty() || picks.is_empty() && wanted.is_none() && devices.iter().all(|d| d.platform == Platform::Web) {
         bail!(
             "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). Run `graphene doctor` for details."
         );
@@ -516,17 +581,18 @@ fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) ->
     Ok((picks, device.is_some()))
 }
 
-fn open(info: DeviceInfo) -> Result<Box<dyn Device>> {
+fn open(info: DeviceInfo, cfg: &Config) -> Result<Box<dyn Device>> {
     Ok(match info.platform {
         Platform::Android => Box::new(android::Android::new(info)?),
         Platform::Ios => Box::new(ios::Ios::new(info)?),
+        Platform::Web => Box::new(web::Web::new(info, cfg)?),
     })
 }
 
 /// Pick and connect to a device, without claiming it (for looking at a device, not testing on it).
 pub fn connect(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<Box<dyn Device>> {
     let (picks, _) = candidates(cfg, platform, device)?;
-    open(picks.into_iter().next().expect("candidates are never empty"))
+    open(picks.into_iter().next().expect("candidates are never empty"), cfg)
 }
 
 /// Pick a device no other graphene process is testing on, claim it for `run` and connect to it. A named device
@@ -540,8 +606,14 @@ pub fn connect_claimed(
     let (picks, named) = candidates(cfg, platform, device)?;
     let mut busy = vec![];
     for info in picks.into_iter().take(if named { 1 } else { usize::MAX }) {
-        match crate::claim::take(&info.id, &info.name, run) {
-            Ok(claim) => return Ok((open(info)?, claim)),
+        // (Every run has a browser of its own: many can use the same one at once.)
+        static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = match info.platform {
+            Platform::Web => format!("web-{}-{}", std::process::id(), RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+            _ => info.id.clone(),
+        };
+        match crate::claim::take(&id, &info.name, run) {
+            Ok(claim) => return Ok((open(info, cfg)?, claim)),
             Err(e) => busy.push(e.to_string()),
         }
     }

@@ -333,7 +333,7 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
     let mut p = String::new();
     let _ = writeln!(
         p,
-        "You are fixing a bug in a mobile app ({} app `{}`). It was found by automated testing (graphene) on {}.\n",
+        "You are fixing a bug in an app ({} app `{}`). It was found by automated testing (graphene) on {}.\n",
         ctx.platform, ctx.app_id, ctx.device
     );
     let _ = writeln!(p, "## Issue\n{} — {} / severity {}\n", f.title, f.category.as_str(), f.severity.as_str());
@@ -378,7 +378,7 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
             "The request the app sends is wrong (or the app mishandles the response). Fix the client so it sends a valid request and handles error responses gracefully with a user-friendly message."
         }
         Category::Accessibility => {
-            "Fix the accessibility problem (labels, touch target size, contrast) following platform guidelines (Android: contentDescription / 48dp targets; iOS: accessibilityLabel / 44pt targets)."
+            "Fix the accessibility problem (labels, touch target size, contrast) following platform guidelines (Android: contentDescription / 48dp targets; iOS: accessibilityLabel / 44pt targets; web: text, aria-label or alt / 24px targets)."
         }
         Category::Ui => {
             "Fix the layout/rendering problem so the screen renders correctly on this device size, without breaking other sizes."
@@ -395,20 +395,68 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
 /// Search source folders for identifiers (file names from stack traces,
 /// resource ids, visible strings). Bounded so it stays fast on big repos.
 pub fn locate_sources(dirs: &[std::path::PathBuf], needles: &[String]) -> Vec<String> {
-    const SKIP: &[&str] = &["build", ".git", "node_modules", "Pods", ".gradle", "DerivedData", "target", ".idea", "dist"];
-    const EXT: &[&str] = &["kt", "java", "swift", "m", "mm", "xml", "dart", "ts", "tsx", "js", "jsx", "strings", "json"];
     let needles: Vec<&String> = needles.iter().filter(|n| n.len() >= 3).collect();
-    if needles.is_empty() || dirs.is_empty() {
-        return vec![];
-    }
     let mut hits = vec![];
+    if needles.is_empty() {
+        return hits;
+    }
+    each_source(dirs, &mut |p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        // File-name match (from stack frames like LoginViewModel.kt).
+        if needles.iter().any(|n| n.as_str() == name) {
+            hits.push(p.display().to_string());
+        } else if let Ok(text) = std::fs::read_to_string(p) {
+            let at = text.lines().position(|line| needles.iter().any(|n| !n.contains('.') && line.contains(n.as_str())));
+            hits.extend(at.map(|ln| format!("{}:{}", p.display(), ln + 1)));
+        }
+        hits.len() < 12
+    });
+    hits
+}
+
+/// The app's own source files under `dirs`, until `f` says to stop. Bounded, and without what is built or fetched.
+pub fn each_source(dirs: &[std::path::PathBuf], f: &mut dyn FnMut(&Path) -> bool) {
+    const SKIP: &[&str] =
+        &["build", "node_modules", "Pods", "DerivedData", "target", "dist", "out", "vendor", "coverage", "__pycache__", "venv"];
+    const EXT: &[&str] = &[
+        "kt",
+        "java",
+        "swift",
+        "m",
+        "mm",
+        "xml",
+        "dart",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "strings",
+        "json",
+        "vue",
+        "svelte",
+        "html",
+        "erb",
+        "php",
+        "storyboard",
+        "xib",
+        "astro",
+        "mjs",
+        "heex",
+        "hbs",
+        "cshtml",
+        "razor",
+        "py",
+        "rb",
+    ];
     let mut budget = 25_000usize;
     let mut stack: Vec<std::path::PathBuf> = dirs.to_vec();
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            if budget == 0 || hits.len() >= 12 {
-                return hits;
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if budget == 0 {
+                return;
             }
             budget -= 1;
             let p = e.path();
@@ -420,27 +468,14 @@ pub fn locate_sources(dirs: &[std::path::PathBuf], needles: &[String]) -> Vec<St
                 continue;
             }
             let ext = p.extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            if !EXT.contains(&ext.as_str()) {
+            if !EXT.contains(&ext.as_str()) || e.metadata().map(|m| m.len() > 1_000_000).unwrap_or(true) {
                 continue;
             }
-            // File-name match (from stack frames like LoginViewModel.kt).
-            if needles.iter().any(|n| n.as_str() == name) {
-                hits.push(p.display().to_string());
-                continue;
-            }
-            if e.metadata().map(|m| m.len() > 1_000_000).unwrap_or(true) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            for (ln, line) in text.lines().enumerate() {
-                if needles.iter().any(|n| !n.contains('.') && line.contains(n.as_str())) {
-                    hits.push(format!("{}:{}", p.display(), ln + 1));
-                    break;
-                }
+            if !f(&p) {
+                return;
             }
         }
     }
-    hits
 }
 
 /// Needles for [`locate_sources`] from a stack trace: file names and line refs.

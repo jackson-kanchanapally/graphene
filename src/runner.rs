@@ -309,11 +309,15 @@ fn setup_flow(s: &Session, name: &str, flow_file: Option<&Path>) -> Result<Flow>
         candidates.push(s.cfg.resolve(name));
     } else {
         let slug = crate::util::slug(name);
-        let dirs: Vec<PathBuf> = flow_dir.iter().map(|d| d.join("setup")).chain([s.cfg.resolve(&s.cfg.flows.setup_dir)]).collect();
+        let dirs: Vec<PathBuf> =
+            flow_dir.iter().map(|d| d.join("setup")).chain([s.cfg.resolve(&s.cfg.flows.setup_dir)]).chain(flow_dir.clone()).collect();
         for d in dirs {
             for n in [name, slug.as_str()] {
                 for ext in ["yaml", "yml"] {
-                    candidates.push(d.join(format!("{n}.{ext}")));
+                    let p = d.join(format!("{n}.{ext}"));
+                    if !candidates.contains(&p) {
+                        candidates.push(p);
+                    }
                 }
             }
         }

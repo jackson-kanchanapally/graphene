@@ -390,6 +390,48 @@ pub fn find_beyond<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -
     found.iter().copied().find(|e| exact(e, sel)).or_else(|| found.first().copied())
 }
 
+/// An element matching `sel` anywhere on a web page: also further down or up, in a list or carousel that scrolls, or
+/// with something over it. One that only has to be scrolled to comes before one that is covered.
+pub fn find_anywhere<'a>(els: &'a [Element], sel: &Selector) -> Option<&'a Element> {
+    // (All of them are shown to `find_all`, for the sake of "below" and the like, moved to where all are in view.)
+    let covered = |e: &Element| e.bounds.x2 < crate::device::web::COVERED;
+    for aside in [false, true] {
+        let some: Vec<usize> = (0..els.len()).filter(|i| covered(&els[*i]) == aside).collect();
+        let back = if aside { 100_000 } else { 0 };
+        let far = some.iter().map(|i| &els[*i].bounds);
+        let (left, top) = far.fold((0, 0), |(l, t), b| (l.min(b.x1 + back), t.min(b.y1)));
+        let shifted: Vec<Element> = some
+            .iter()
+            .map(|i| {
+                let (mut e, dx) = (els[*i].clone(), back - left);
+                let b = e.bounds;
+                e.bounds = Rect { x1: b.x1 + dx, y1: b.y1 - top, x2: b.x2 + dx, y2: b.y2 - top };
+                e
+            })
+            .collect();
+        let hits = find_all(&shifted, sel, (i32::MAX, i32::MAX));
+        let place = |h: &Element| shifted.iter().position(|e| std::ptr::eq(e, h)).map(|i| &els[some[i]]);
+        let best = hits.iter().copied().find(|h| exact(h, sel)).or_else(|| hits.first().copied()).and_then(place);
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+/// The field that a caption on a web page is for, when nothing on the page says so: the nearest one below or right of it.
+pub fn field_of<'a>(els: &'a [Element], caption: &Element, screen: (i32, i32)) -> Option<&'a Element> {
+    let c = caption.bounds;
+    let near = |e: &&Element| {
+        let b = e.bounds;
+        let under = b.y1 >= c.y1 && b.y1 - c.y2 < 40 && b.x1 < c.x2 && c.x1 < b.x2;
+        let beside = b.x1 >= c.x2 - 2 && b.x1 - c.x2 < 200 && b.y1 < c.y2 && c.y1 < b.y2;
+        under || beside
+    };
+    let gap = |e: &&Element| (e.bounds.y1 - c.y1).abs() + (e.bounds.x1 - c.x1).abs();
+    els.iter().filter(|e| e.editable && visible(e, screen)).filter(near).min_by_key(gap)
+}
+
 /// Elements worth showing to a human / LLM: labelled or interactive, visible.
 pub fn interesting(els: &[Element], screen: (i32, i32)) -> Vec<&Element> {
     let mut seen = std::collections::HashSet::new();
@@ -450,15 +492,21 @@ pub fn signature(els: &[Element]) -> String {
             // Unlabelled-by-id buttons are identified by their text.
             e.text.chars().filter(|c| c.is_alphabetic()).collect::<String>().hash(&mut h);
         }
-        e.desc.hash(&mut h);
+        // ("Cart, 2 items" is the same button as before.)
+        e.desc.chars().filter(|c| !c.is_ascii_digit()).collect::<String>().hash(&mut h);
     }
     format!("{:016x}", h.finish())
 }
 
 /// Short name for a screen (first prominent text), used in reports.
 pub fn screen_name(els: &[Element]) -> String {
+    let short = |e: &&Element| !e.text.trim().is_empty() && e.text.len() < 40 && !e.editable && e.bounds.y1 >= 0 && e.bounds.x2 > 0;
+    // A web page has the site's name and menu at the top of every page: its heading says which one it is.
+    if let Some(h) = els.iter().filter(|e| e.class == "web.Heading").filter(short).max_by_key(|e| (e.bounds.h(), -e.bounds.y1)) {
+        return h.text.trim().to_string();
+    }
     els.iter()
-        .filter(|e| !e.text.trim().is_empty() && e.text.len() < 40 && !e.editable && e.bounds.y1 >= 0)
+        .filter(short)
         .min_by_key(|e| (e.bounds.y1 / 40, -(e.bounds.h())))
         .map(|e| e.text.trim().to_string())
         .unwrap_or_else(|| "Screen".into())

@@ -7,15 +7,22 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | Key | Default | Description |
 |---|---|---|
 | `project` | app name | Shown in reports |
-| `platform` | – | `android` / `ios` default when several devices are connected |
+| `platform` | – | `android` / `ios` / `web` default when several devices are connected |
 | `device` | – | Default serial / UDID / name. Preferred, not required: when another graphene run is using it, another device is taken (`-d` names one that must be used) |
 | `app.android.package` | – | Android application id |
 | `app.android.activity` | launcher | Activity to start |
 | `app.android.apk` | – | Installed with `--install` |
 | `app.ios.bundle_id` | – | iOS bundle id |
 | `app.ios.app_path` | – | `.app` installed with `--install` |
+| `app.web.url` | – | Address of a web app, or the path of an HTML file. See [web apps](web.md) |
+| `app.web.start` | – | Command that starts the app's server, run when nothing answers at a local `url` and ended after the tests |
+| `app.web.start_timeout_s` | 120 | How long the server may take to answer |
+| `app.web.headless` | true | false, or `--headed`: show the browser's window |
+| `app.web.viewport` | `1280x800` | Size of the page (`-d chrome-phone` has a phone's) |
+| `app.web.ignore_https_errors` | on this computer only | Accept certificates nobody signed |
+| `app.web.args` | `[]` | More arguments for the browser |
 | `app.version` | – | Shown in reports |
-| `source_dirs` | `[]` | Searched to point fix prompts at files |
+| `source_dirs` | `[]` | The app's code, searched to point fix prompts at files and for buttons no test reaches (`graphene coverage`). `graphene init` fills it in |
 | `output_dir` | `.graphene/runs` | Run folders |
 | `timeouts.element_ms` | 8000 | Wait for elements |
 | `timeouts.settle_ms` | 2000 | Max wait for the screen to stop changing |

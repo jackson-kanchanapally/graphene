@@ -11,7 +11,7 @@ const SKILL: &str = include_str!("../integrations/SKILL.md");
 const AGENTS_SECTION: &str = include_str!("../integrations/AGENTS.section.md");
 /// Plain text only: it goes into TOML and YAML unescaped.
 const COMMAND_DESCRIPTION: &str =
-    "Test the mobile app or make a PDF with graphene (test, pdf, explore, run, bug, findings, fix, compare, publish, devices, help)";
+    "Test the app or web app or make a PDF with graphene (test, pdf, explore, run, bug, findings, fix, compare, publish, devices, help)";
 const CONFIG_TEMPLATE: &str = include_str!("../graphene.example.yaml");
 const EXAMPLE_FLOW: &str = include_str!("../examples/flows/login.yaml");
 const EXAMPLE_SCENARIO: &str = include_str!("../examples/scenarios/checkout.md");
@@ -97,20 +97,117 @@ fn upsert_marked(path: &Path, section: &str, log: &mut Vec<String>) -> Result<()
     Ok(())
 }
 
-/// What `init` finds out about the project from its sources.
+/// What `init` finds out about the project from its sources. The id of an app that is there, but whose id could not be
+/// told from its project, is [`EXAMPLE_APP`].
 #[derive(Debug, Default, PartialEq)]
 struct Detected {
     android: Option<String>,
     ios: Option<String>,
+    web: Option<WebProject>,
     /// The folders with the apps' code, relative to the project folder.
     sources: Vec<String>,
 }
 
+/// A web app: where it is when it runs on this computer, and the command that starts it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct WebProject {
+    url: String,
+    start: Option<String>,
+}
+
+/// The port in a command (`--port 4000`, `-p 4000`, `PORT=4000`) or a config file (`port: 4000`).
+fn port_in(text: &str) -> Option<u16> {
+    let re = regex_lite::Regex::new(r"(?i)(?:--port[ =]|(?:^|\s)-p[ =]?|\bport\s*[:=]\s*)(\d{4,5})\b").unwrap();
+    re.captures(text).and_then(|c| c[1].parse().ok())
+}
+
+/// What serves the pages of a web project, and the port it uses unless told otherwise.
+const WEB_TOOLS: &[(&str, u16)] = &[
+    ("next", 3000),
+    ("nuxt", 3000),
+    ("@angular/cli", 4200),
+    ("@angular/core", 4200),
+    ("astro", 4321),
+    ("gatsby", 8000),
+    ("react-scripts", 3000),
+    ("@vue/cli-service", 8080),
+    ("ember-cli", 4200),
+    ("@remix-run/dev", 5173),
+    ("@sveltejs/kit", 5173),
+    ("vite", 5173),
+    ("parcel", 1234),
+    ("webpack-dev-server", 8080),
+];
+/// The same for documentation: the website of a project that is something else, as often as not.
+const SITE_TOOLS: &[(&str, u16)] = &[("@docusaurus/core", 3000), ("vitepress", 5173), ("@11ty/eleventy", 8080)];
+
+/// The web app in a folder, told from its files; with `site`, a documentation site. `rel` is the folder relative to
+/// the project's.
+fn web_project(dir: &Path, rel: &str, site: bool) -> Option<WebProject> {
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let has = |f: &str| dir.join(f).exists();
+    let found = |port: u16, start: String| {
+        let folder = if rel.contains(' ') { format!("\"{rel}\"") } else { rel.to_string() };
+        let start = if rel.is_empty() { start } else { format!("cd {folder} && {start}") };
+        Some(WebProject { url: format!("http://localhost:{port}"), start: Some(start) })
+    };
+    if let Ok(p) = serde_json::from_str::<Value>(&read("package.json")) {
+        let deps = ["dependencies", "devDependencies"].into_iter().filter_map(|k| p[k].as_object()).flat_map(|o| o.keys());
+        let deps: Vec<&str> = deps.map(String::as_str).collect();
+        // (An app for phones may have a page in a browser too; that is for its developers to say.)
+        let phone = deps.iter().any(|d| ["react-native", "expo", "@capacitor/core", "@ionic/react"].contains(d));
+        let one_of = |tools: &[(&str, u16)]| tools.iter().find(|(t, _)| deps.contains(t)).map(|(_, port)| *port);
+        let docs = one_of(SITE_TOOLS);
+        let tool = if site { docs } else { one_of(WEB_TOOLS).filter(|_| docs.is_none()) };
+        // A server of its own that has pages to show.
+        let own = || {
+            let pages = ["public", "views", "static", "index.html"].iter().any(|f| has(f));
+            let server = deps.iter().any(|d| ["express", "koa", "fastify", "hono", "@hapi/hapi"].contains(d));
+            (pages && server && !site).then_some(3000)
+        };
+        let script = ["dev", "start", "serve", "develop"].into_iter().find(|s| p["scripts"][s].is_string());
+        if let (false, Some(usual), Some(script)) = (phone, tool.or_else(own), script) {
+            let config = ["vite.config.ts", "vite.config.js", "vite.config.mjs", "astro.config.mjs", "nuxt.config.ts"].map(read).join("\n");
+            let port = port_in(p["scripts"][script].as_str().unwrap_or_default()).or_else(|| port_in(&config)).unwrap_or(usual);
+            let runner = [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun run"), ("bun.lockb", "bun run")];
+            let runner = runner.iter().find(|(f, _)| has(f)).map_or("npm run", |(_, r)| r);
+            return found(port, format!("{runner} {script}"));
+        }
+    }
+    if site {
+        if (has("hugo.toml") || has("config.toml")) && has("content") {
+            return found(1313, "hugo server".into());
+        }
+        if has("_config.yml") && has("Gemfile") {
+            return found(4000, "bundle exec jekyll serve".into());
+        }
+        return None;
+    }
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    if has("manage.py") {
+        return found(8000, format!("{python} manage.py runserver"));
+    }
+    if has("bin/rails") && has("config/routes.rb") {
+        return found(3000, "bin/rails server".into());
+    }
+    if has("artisan") {
+        return found(8000, "php artisan serve".into());
+    }
+    if read("mix.exs").contains(":phoenix") {
+        return found(4000, "mix phx.server".into());
+    }
+    if ["app.py", "wsgi.py"].iter().any(|f| read(f).contains("Flask(")) {
+        // (Not 5000, which macOS uses itself.)
+        return found(5001, "flask run --port 5001".into());
+    }
+    None
+}
+
 /// The app's bundle id in an Xcode project: that of the target with an app icon where there is one, not of a framework
-/// or a test. An id set through a variable (`$(APP_ID)`) is looked up in `values`.
+/// or a test. An id set through a variable (`$(APP_ID)`) is looked up in the target's settings and in `values`.
 fn bundle_id(project: &str, values: &HashMap<String, String>) -> Option<String> {
     let re = regex_lite::Regex::new(r#"PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";\n]+)"?\s*;"#).unwrap();
-    let var = regex_lite::Regex::new(r"\$[({](\w+)(?::\w+)?[)}]").unwrap();
+    let var = regex_lite::Regex::new(r"\$[({](\w+)(?::(\w+))?[)}]").unwrap();
     let mut found: Vec<(u8, String)> = vec![];
     for settings in project.split("buildSettings = {").skip(1) {
         let settings = settings.split("\n\t\t\t};").next().unwrap_or(settings);
@@ -119,8 +216,15 @@ fn bundle_id(project: &str, values: &HashMap<String, String>) -> Option<String> 
         // (A variable may be made of others.)
         for _ in 0..4 {
             let Some(v) = var.captures(&id) else { break };
-            let Some(value) = values.get(&v[1]) else { break };
-            id = id.replace(&v[0], value);
+            let own = regex_lite::Regex::new(&format!(r#"(?m)^\s*{}\s*=\s*"?([^";\n]+)"?\s*;"#, &v[1])).unwrap();
+            let Some(value) = own.captures(settings).map(|c| c[1].trim().to_string()).or_else(|| values.get(&v[1]).cloned()) else {
+                break;
+            };
+            // (What an id may not contain becomes a hyphen in it: "My App" is "My-App".)
+            let in_id = |c: char| if c.is_ascii_alphanumeric() || "$(){}:_.-".contains(c) { c } else { '-' };
+            let value =
+                if v.get(2).is_some_and(|m| m.as_str() == "rfc1034identifier") { value.chars().map(in_id).collect() } else { value };
+            id = id.replace(&v[0], &value);
         }
         let test = id.to_lowercase().contains("test") || settings.contains("TEST_HOST") || settings.contains("TEST_TARGET_NAME");
         if id.contains('$') || id.contains(char::is_whitespace) || test || settings.contains("DYLIB_INSTALL_NAME_BASE") {
@@ -133,20 +237,35 @@ fn bundle_id(project: &str, values: &HashMap<String, String>) -> Option<String> 
 
 /// Best-effort detection of the app ids and the code's folders from the project sources.
 fn detect(root: &Path) -> Detected {
-    const SKIP: &[&str] = &["node_modules", "build", "Pods", "target", "DerivedData"];
+    const SKIP: &[&str] = &["node_modules", "build", "Pods", "Carthage", "target", "DerivedData"];
+    let re_expo = regex_lite::Regex::new(r#"\b(bundleIdentifier|package)["']?\s*:\s*["']([\w.\-]+\.[\w.\-]+)["']"#).unwrap();
     let re_android = regex_lite::Regex::new(r#"applicationId\s*=?\s*["']([\w.]+)["']"#).unwrap();
     let re_value = regex_lite::Regex::new(r"(?m)^\s*(\w+)\s*=\s*([^\s/;]+)").unwrap();
-    let folder = |p: Option<&Path>| {
-        let rel = p?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
-        Some(if rel.is_empty() { ".".to_string() } else { rel })
+    // The folder with the code of the app whose native project is in `dir`. The code of a React Native or Flutter app
+    // is beside its native projects, and that of an Android app may be spread over the modules of its build.
+    let source = |dir: &Path| -> PathBuf {
+        let up = |files: &[&str]| dir.ancestors().take_while(|d| d.starts_with(root)).find(|d| files.iter().any(|f| d.join(f).is_file()));
+        up(&["package.json", "pubspec.yaml"]).or_else(|| up(&["settings.gradle", "settings.gradle.kts"])).unwrap_or(dir).to_path_buf()
     };
+    let mut sources: Vec<PathBuf> = vec![];
+    // Ids in the config of an Expo app, which may have no native projects.
+    let mut expo: HashMap<String, (String, PathBuf)> = HashMap::new();
     let mut out = Detected::default();
     let mut projects: Vec<(PathBuf, String)> = vec![];
     let mut values: HashMap<String, String> = HashMap::new();
     // Nearest folders first: the app is closer to the top than what it is built from.
     let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0)]);
     let mut budget = 8000;
+    let mut site: Option<(WebProject, PathBuf)> = None;
     while let Some((dir, depth)) = queue.pop_front() {
+        if out.web.is_none() && depth <= 3 {
+            let rel = dir.strip_prefix(root).unwrap_or(&dir).to_string_lossy().replace('\\', "/");
+            out.web = web_project(&dir, &rel, false);
+            if out.web.is_some() {
+                sources.push(dir.clone());
+            }
+            site = site.or_else(|| Some((web_project(&dir, &rel, true)?, dir.clone())));
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
@@ -164,12 +283,16 @@ fn detect(root: &Path) -> Detected {
                 }
             } else if out.android.is_none() && (name == "build.gradle" || name == "build.gradle.kts") {
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
-                if let Some(c) = re_android.captures(&text) {
-                    out.android = Some(c[1].to_string());
-                    out.sources.extend(folder(p.parent().map(|d| d.join("src")).filter(|d| d.is_dir()).as_deref()));
+                if text.contains("applicationId") {
+                    out.android = Some(re_android.captures(&text).map_or(EXAMPLE_APP.into(), |c| c[1].to_string()));
+                    sources.push(source(&dir));
                 }
             } else if name == "project.pbxproj" {
                 projects.push((p.clone(), std::fs::read_to_string(&p).unwrap_or_default()));
+            } else if ["app.json", "app.config.js", "app.config.ts"].contains(&name.as_str()) {
+                for c in re_expo.captures_iter(&std::fs::read_to_string(&p).unwrap_or_default()) {
+                    expo.entry(c[1].to_string()).or_insert_with(|| (c[2].to_string(), source(&dir)));
+                }
             } else if name.ends_with(".xcconfig") {
                 for c in re_value.captures_iter(&std::fs::read_to_string(&p).unwrap_or_default()) {
                     values.entry(c[1].to_string()).or_insert_with(|| c[2].to_string());
@@ -177,15 +300,44 @@ fn detect(root: &Path) -> Detected {
             }
         }
     }
-    for (p, text) in &projects {
-        if let Some(id) = bundle_id(text, &values) {
-            out.ios = Some(id);
-            // (<folder>/App.xcodeproj/project.pbxproj)
-            out.sources.extend(folder(p.parent().and_then(Path::parent)));
-            break;
+    // (<folder>/App.xcodeproj/project.pbxproj)
+    let mut ios = projects.iter().filter_map(|(p, text)| Some((bundle_id(text, &values), p.parent()?.parent()?)));
+    let first = ios.next();
+    if let Some((id, dir)) = first.iter().cloned().chain(ios).find(|(id, _)| id.is_some()) {
+        out.ios = id;
+        sources.push(source(dir));
+    }
+    for (id, key) in [(&mut out.android, "package"), (&mut out.ios, "bundleIdentifier")] {
+        if let Some((found, dir)) = expo.get(key).filter(|_| id.as_ref().is_none_or(|id| id == EXAMPLE_APP)) {
+            *id = Some(found.clone());
+            sources.push(dir.clone());
         }
     }
-    out.sources.dedup();
+    if let (None, Some((_, dir))) = (&out.ios, first) {
+        out.ios = Some(EXAMPLE_APP.into());
+        sources.push(source(dir));
+    }
+    if out == Detected::default() {
+        if let Some((found, dir)) = site {
+            out.web = Some(found);
+            sources.push(dir);
+        } else if let Some(page) =
+            ["index.html", "public/index.html", "src/index.html", "dist/index.html"].iter().find(|f| root.join(f).is_file())
+        {
+            // Pages without anything that serves them.
+            out.web = Some(WebProject { url: page.to_string(), start: None });
+            sources.push(root.to_path_buf());
+        }
+    }
+    // (A folder in another one is searched with it.)
+    let top = |d: &PathBuf| !sources.iter().any(|o| o != d && d.starts_with(o));
+    for dir in sources.iter().filter(|d| top(d)) {
+        let rel = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().replace('\\', "/");
+        let rel = if rel.is_empty() { ".".to_string() } else { rel };
+        if !out.sources.contains(&rel) {
+            out.sources.push(rel);
+        }
+    }
     out
 }
 
@@ -203,11 +355,20 @@ fn config_text(root: &Path, d: &Detected) -> String {
         let line = format!("    {key}: {EXAMPLE_APP}\n");
         match id {
             Some(id) => text = text.replace(&line, &format!("    {key}: {id}\n")),
-            None if d.android.is_some() || d.ios.is_some() => {
+            None if d.android.is_some() || d.ios.is_some() || d.web.is_some() => {
                 text = text.replace(&format!("{head}{line}"), &format!("  #{}    #{}", &head[1..], &line[3..]));
             }
             None => {}
         }
+    }
+    if let Some(w) = &d.web {
+        text = text.replace("  # web:\n  #   url: http://localhost:3000   ", &format!("  web:\n    url: {}   ", w.url));
+        let start = "  #   start: npm run dev   ";
+        text = match &w.start {
+            Some(s) => text.replace(start, &format!("    start: {s}   ")),
+            None => text.replace(start, "    # start: npm run dev   "),
+        };
+        text = text.replace("  #   viewport:", "    # viewport:");
     }
     let sources = d.sources.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
     text.replace("source_dirs: [android/app/src, ios]", &format!("source_dirs: [{sources}]"))
@@ -229,11 +390,15 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
     if existing_cfg.is_none() || force {
         let d = detect(root);
         write_new(&cfg_path, &config_text(root, &d), true, &mut log)?;
-        if d.android.is_some() || d.ios.is_some() {
-            let or = |id: Option<String>| id.unwrap_or_else(|| "-".into());
-            log.push(format!("  detected  android={} ios={}", or(d.android), or(d.ios)));
+        if d.android.is_some() || d.ios.is_some() || d.web.is_some() {
+            let or = |id: Option<String>| match id {
+                Some(id) if id == EXAMPLE_APP => format!("? (not found in the project: put it in {})", cfg_path.display()),
+                id => id.unwrap_or_else(|| "-".into()),
+            };
+            let web = d.web.map(|w| w.url + &w.start.map(|s| format!(" (started with `{s}`)")).unwrap_or_default());
+            log.push(format!("  detected  android={} ios={} web={}", or(d.android), or(d.ios), web.unwrap_or_else(|| "-".into())));
         } else {
-            log.push(format!("  note      no app id found in the project: put yours in {} in place of {EXAMPLE_APP}", cfg_path.display()));
+            log.push(format!("  note      no app found in the project: put yours in {} in place of {EXAMPLE_APP}, or the address of your web app under `web:`", cfg_path.display()));
         }
     } else {
         log.push(format!("  kept      {}", cfg_path.display()));
@@ -367,7 +532,7 @@ mod tests {
         write("Shop/Shop.xcodeproj/project.pbxproj", &project);
         write("Shop/Config/Shop.xcconfig", "// the shop\nBASE = com.acme\nSHOP_ID = $(BASE).shop\n");
         let d = detect(&root);
-        assert_eq!(d, Detected { android: None, ios: Some("com.acme.shop".into()), sources: vec!["Shop".into()] });
+        assert_eq!(d, Detected { android: None, ios: Some("com.acme.shop".into()), sources: vec!["Shop".into()], ..Default::default() });
 
         let text = config_text(&root, &d);
         let cfg: crate::config::Config = serde_yaml::from_str(&text).unwrap();
@@ -376,9 +541,93 @@ mod tests {
         assert_eq!(cfg.project_name(), root.file_name().unwrap().to_string_lossy());
         assert_eq!(cfg.source_dirs, ["Shop"]);
 
+        // React Native: the id is made of the product's name, and the code is beside the native projects.
+        let _ = std::fs::remove_dir_all(&root);
+        write("apps/mobile/package.json", "{}");
+        write("apps/mobile/app.json", r#"{"name": "Garden"}"#);
+        write("apps/mobile/android/settings.gradle", "");
+        write("apps/mobile/android/app/build.gradle", "applicationId \"com.garden\"");
+        let named = "PRODUCT_BUNDLE_IDENTIFIER = \"org.example.$(PRODUCT_NAME:rfc1034identifier)\";\nPRODUCT_NAME = \"My Garden\";";
+        write("apps/mobile/ios/Garden.xcodeproj/project.pbxproj", &target(named));
+        let mobile = vec!["apps/mobile".to_string()];
+        let d = detect(&root);
+        assert_eq!(
+            d,
+            Detected {
+                android: Some("com.garden".into()),
+                ios: Some("org.example.My-Garden".into()),
+                sources: mobile.clone(),
+                ..Default::default()
+            }
+        );
+
+        // Expo: no native projects.
+        std::fs::remove_dir_all(root.join("apps/mobile/ios")).unwrap();
+        std::fs::remove_dir_all(root.join("apps/mobile/android")).unwrap();
+        let expo = r#"{"expo": {"ios": {"bundleIdentifier": "com.garden.app"}, "android": {"package": "com.garden.droid"}}}"#;
+        write("apps/mobile/app.json", expo);
+        let d = detect(&root);
+        assert_eq!(
+            d,
+            Detected {
+                android: Some("com.garden.droid".into()),
+                ios: Some("com.garden.app".into()),
+                sources: mobile,
+                ..Default::default()
+            }
+        );
+
+        // An Android app in modules, with an id that the build works out: the platform stays, its id to be filled in.
+        let _ = std::fs::remove_dir_all(&root);
+        write("settings.gradle.kts", "include(\":app\", \":cart\")");
+        write("app/build.gradle.kts", "applicationId = libs.versions.appId.get()");
+        let d = detect(&root);
+        assert_eq!(d, Detected { android: Some(EXAMPLE_APP.into()), ios: None, sources: vec![".".into()], ..Default::default() });
+        let cfg: crate::config::Config = serde_yaml::from_str(&config_text(&root, &d)).unwrap();
+        assert_eq!(cfg.app_id(crate::device::Platform::Android).as_deref(), Some(EXAMPLE_APP));
+        assert_eq!(cfg.app_id(crate::device::Platform::Ios), None);
+
         // Nothing to go by: both stay, to be filled in.
         let cfg: crate::config::Config = serde_yaml::from_str(&config_text(&root, &Detected::default())).unwrap();
         assert_eq!(cfg.app_id(crate::device::Platform::Android).as_deref(), Some(EXAMPLE_APP));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_finds_web_apps() {
+        let root = std::env::temp_dir().join(format!("graphene-init-web-{}", std::process::id()));
+        let check = |files: &[(&str, &str)], url: &str, start: &str| {
+            let _ = std::fs::remove_dir_all(&root);
+            for (p, text) in files {
+                std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+                std::fs::write(root.join(p), text).unwrap();
+            }
+            let cfg: crate::config::Config = serde_yaml::from_str(&config_text(&root, &detect(&root))).unwrap();
+            let web = cfg.app.web.clone().unwrap_or_default();
+            assert_eq!((web.url.as_str(), web.start.as_deref().unwrap_or_default()), (url, start), "{files:?}");
+            cfg
+        };
+        let vite = r#"{"scripts": {"dev": "vite"}, "devDependencies": {"vite": "^7"}}"#;
+        let cfg = check(&[("package.json", vite)], "http://localhost:5173", "npm run dev");
+        assert!(cfg.app.android.is_none() && cfg.app.ios.is_none(), "only a web app");
+        check(
+            &[("package.json", vite), ("vite.config.ts", "server: { port: 3100 }"), ("yarn.lock", "")],
+            "http://localhost:3100",
+            "yarn dev",
+        );
+        let next = r#"{"scripts": {"start": "next start", "dev": "next dev -p 4000"}, "dependencies": {"next": "16"}}"#;
+        check(&[("apps/web/package.json", next), ("apps/web/pnpm-lock.yaml", "")], "http://localhost:4000", "cd apps/web && pnpm dev");
+        check(
+            &[("manage.py", "")],
+            "http://localhost:8000",
+            &format!("{} manage.py runserver", if cfg!(windows) { "python" } else { "python3" }),
+        );
+        check(&[("index.html", "<p>")], "index.html", "");
+        // A library has no pages, and an app's own website is not the app.
+        check(&[("package.json", r#"{"scripts": {"dev": "tsc -w"}}"#)], "", "");
+        let docs = r#"{"scripts": {"start": "docusaurus start"}, "dependencies": {"@docusaurus/core": "3"}}"#;
+        check(&[("website/package.json", docs)], "http://localhost:3000", "cd website && npm run start");
+        check(&[("website/package.json", docs), ("app/build.gradle", "applicationId 'com.acme.shop'")], "", "");
         let _ = std::fs::remove_dir_all(&root);
     }
 

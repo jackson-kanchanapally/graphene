@@ -116,10 +116,8 @@ fn load(text: &str, mut scope: Scope, source: Option<&Path>) -> Result<Flow> {
             }
         }
     }
-    if get(&head, "url").is_some() {
-        bail!("this flow tests a website (`url:`); graphene tests mobile apps");
-    }
-    if let Some(app) = get_str(&head, "appId") {
+    // (A web flow names its website with `url:`.)
+    if let Some(app) = get_str(&head, "appId").or_else(|| get_str(&head, "url")) {
         scope.app = expand(&app, &scope, None).context("appId")?;
     }
     let hook = |name: &str| -> Result<Vec<Action>> {
@@ -889,7 +887,7 @@ mod tests {
             ("- runScript: login.js", "runScript"),
             ("- travel: {}", "travel"),
             ("- tapOn: { css: \".x\" }", "css"),
-            ("- pressKey: escape", "escape"),
+            ("- pressKey: hyperspace", "hyperspace"),
             ("- evalScript: ${output.x = }", "evalScript"),
             ("- assertScreenshot: { path: a.png, thresholdPercentage: most }", "thresholdPercentage"),
             ("- travel: { points: [\"1,2\", \"here\"], speed: 5 }", "here"),
@@ -900,7 +898,7 @@ mod tests {
             let e = format!("{:#}", one(cmd).expect_err(cmd));
             assert!(e.contains(name) && e.contains("command 1"), "{e}");
         }
-        assert!(parse("url: https://example.com\n---\n- launchApp\n", None).is_err());
+        assert_eq!(parse("url: https://example.com\n---\n- launchApp\n", None).unwrap().app.as_deref(), Some("https://example.com"));
     }
 
     #[test]

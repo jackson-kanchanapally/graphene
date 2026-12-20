@@ -1,15 +1,22 @@
 [package]
 name = "graphene"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Lightweight AI-native mobile app tester for Android & iOS: flows, autonomous exploration, evidence, triage, PDF reports, MCP server."
+description = "Test web, Android and iOS apps from plain English or YAML, with or without AI: evidence, triage, coverage, PDF reports, MCP server."
 license = "MIT"
 readme = "README.md"
-keywords = ["testing", "android", "ios", "mcp", "automation"]
+keywords = ["testing", "web", "android", "ios", "automation"]
 categories = ["development-tools::testing", "command-line-utilities"]
 rust-version = "1.85"
-# repository = "https://github.com/<org>/graphene"   # set when the repo is published
+repository = "https://github.com/jackson-kanchanapally/graphene"
 exclude = ["test-findings/", ".graphene/", ".github/"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [[bin]]
 name = "graphene"

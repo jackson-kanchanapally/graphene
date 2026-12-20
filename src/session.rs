@@ -45,6 +45,9 @@ pub struct StepRecord {
     /// The buttons and fields on screen after the step (digits as `#`), to notice screens that changed between runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<String>,
+    /// The button or field the step used, as `controls` has it (two, where it holds the one that was named).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched: Vec<String>,
 }
 
 /// Timings and resource use, compared between runs.
@@ -287,6 +290,8 @@ pub struct Session {
     blind: Option<(usize, String)>,
     /// The element the current action found, and a selector that finds it again.
     last_target: Option<(Element, Selector)>,
+    /// What the step used, for telling what no test uses (coverage.rs).
+    touched: Vec<String>,
     /// The current action types: into a field.
     typing: bool,
     /// The current action may be healed (taps, long presses, typing into a field).
@@ -325,13 +330,18 @@ impl Session {
         let run_label = if opts.name.trim().is_empty() { opts.feature.clone().unwrap_or_else(|| "run".into()) } else { opts.name.clone() };
         // Claimed for as long as the session lives, so no other graphene process (another harness, the CLI) drives
         // this device at the same time.
-        let (mut device, claim) = device::connect_claimed(&cfg, opts.platform, opts.device.as_deref(), &run_label)?;
+        let web = opts.app.as_deref().is_some_and(device::web::is_address).then_some(Platform::Web);
+        let (mut device, claim) = device::connect_claimed(&cfg, opts.platform.or(web), opts.device.as_deref(), &run_label)?;
         let platform = device.platform();
         let app = opts.app.clone().or_else(|| cfg.app_id(platform)).with_context(|| {
             format!(
                 "no app configured for {platform}: set app.{}.{} in graphene.yaml or pass --app",
                 platform,
-                if platform == Platform::Android { "package" } else { "bundle_id" }
+                match platform {
+                    Platform::Android => "package",
+                    Platform::Ios => "bundle_id",
+                    Platform::Web => "url",
+                }
             )
         })?;
 
@@ -362,6 +372,7 @@ impl Session {
                         device.install(&cfg.resolve(&p).to_string_lossy())?;
                     }
                 }
+                Platform::Web => {}
             }
         }
 
@@ -445,6 +456,7 @@ impl Session {
             record_text: None,
             replaying: None,
             last_target: None,
+            touched: vec![],
             typing: false,
             healable: false,
             known: Default::default(),
@@ -495,7 +507,8 @@ impl Session {
     }
 
     pub fn screen_size(&mut self) -> Result<(i32, i32)> {
-        if let Some(s) = self.screen {
+        // (On a phone, a web page that is too wide is shrunk: more of it fits.)
+        if let Some(s) = self.screen.filter(|_| !self.is_web()) {
             return Ok(s);
         }
         let s = self.device.screen_size()?;
@@ -620,11 +633,17 @@ impl Session {
     /// ignored by the app, or only stops the list. The rest of the screen may keep moving (a banner).
     fn resolve(&mut self, sel: &Selector, timeout_ms: u64, touch: bool) -> Result<(Option<Element>, (i32, i32))> {
         let screen = self.screen_size()?;
+        let web = self.is_web();
+        // How often a web page was scrolled to the element, and what lies over it.
+        let (mut reveals, mut covered) = (0, String::new());
         if let Some(n) = sel.element {
             let el =
                 self.listing.get(n).cloned().with_context(|| format!("no element #{n} in the last screen listing (call screen first)"))?;
             let listing = self.listing.clone();
             self.last_target = Some((el.clone(), record::stable_selector(&el, &listing, screen)));
+            if touch {
+                self.note_touched(Some(&el), &listing, screen);
+            }
             return Ok((Some(el.clone()), el.touch_point()));
         }
         if let Some(p) = sel.resolve_point(screen) {
@@ -683,13 +702,37 @@ impl Session {
             if self.typing && found.is_some_and(|e| !e.editable && !ui::exact(e, sel)) {
                 found = ui::find_all(&els, sel, screen).into_iter().find(|e| e.editable).or(found);
             }
+            // (On a web page the caption of a field is an element too, and often not tied to the field.)
+            let mut by_caption = false;
+            if let Some(caption) = found.filter(|e| web && self.typing && !e.editable) {
+                let named = ui::find_all(&els, sel, screen).into_iter().find(|e| e.editable && ui::exact(e, sel));
+                let field = named.or_else(|| ui::field_of(&els, caption, screen));
+                by_caption = field.is_some();
+                found = field.or(found);
+            }
+            // A web page can be longer than the window: bring the element into view, as a person would scroll to it.
+            let sure = |e: &Element| by_caption || ui::exact(e, sel);
+            if web && reveals < 8 && found.is_none_or(|e| !sure(e)) {
+                let other = ui::find_anywhere(&els, sel).filter(|e| found.is_none() || ui::exact(e, sel));
+                // (In view, when what it is "below" or "left of" is not.)
+                found = other.filter(|e| ui::in_view(e, screen)).or(found);
+                let outside = other.filter(|e| !ui::in_view(e, screen)).cloned();
+                if let Some(r) = outside.and_then(|e| self.device.reveal(&e).ok().flatten()) {
+                    covered = r.over;
+                    if r.moved {
+                        reveals += 1;
+                        self.invalidate();
+                        continue;
+                    }
+                }
+            }
             // A check for part of a text ("$") says little while the screen is still loading what it is about.
             let loading = !touch && Instant::now() < loaded && els.iter().any(|e| e.is_loading() && ui::in_view(e, screen));
             if loading && found.is_some_and(|e| sel.contains.is_some() || !ui::exact(e, sel)) {
                 found = None;
             }
             // "Add" is gone and "Add to list", which was there beside it when the flow last passed, contains it: not that.
-            if let Some(b) = before.as_ref().filter(|_| found.is_some_and(|e| !ui::exact(e, sel))) {
+            if let Some(b) = before.as_ref().filter(|_| found.is_some_and(|e| !sure(e))) {
                 found = ui::find_all(&els, sel, screen).into_iter().find(|e| !b.was_another(e));
             }
             let steady = same.is_some_and(|(_, t)| t.elapsed() >= settled);
@@ -698,10 +741,19 @@ impl Session {
                 // take a partial match once the screen has settled, and an exact one at once
                 // (to touch it, once the screen is still).
                 let still = !touch || self.placed.get(&place(e)).is_some_and(|t| t.elapsed() >= settled);
-                if (still && (steady || ui::exact(e, sel))) || Instant::now() >= deadline {
+                // (A web form often enables its button a moment after the last field is filled in.)
+                let still = still && (e.enabled || !web || !touch);
+                // (A heading that only contains the name, "Pay anyone" for "PAY", does nothing when touched: what is meant may
+                // still be on its way from the server, however still the screen is.)
+                let heading = touch
+                    && !sure(e)
+                    && !(e.clickable || e.editable)
+                    && crate::known::element_at(&els, e.bounds.center(), screen).is_none()
+                    && started.elapsed() < HEADING;
+                if (still && !heading && (steady || sure(e))) || Instant::now() >= deadline {
                     self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
                     let e = e.clone();
-                    if self.healable && !ui::exact(&e, sel) {
+                    if self.healable && !sure(&e) {
                         self.log(&format!("       (\"{}\", which contains it)", util::short(&e.label(), 60)));
                     }
                     self.note_touched(Some(&e), &els, screen);
@@ -781,6 +833,9 @@ impl Session {
             let pending =
                 worth_waiting && reading.as_ref().is_some_and(|(of, _)| *of == sig) && started.elapsed() < deadline - started + OCR_LOAD;
             if Instant::now() >= deadline && !pending {
+                if !covered.is_empty() {
+                    bail!("{} is covered by \"{}\" and stayed so for {timeout_ms} ms", sel.describe(), util::short(&covered, 60));
+                }
                 bail!(
                     "{} not found within {} ms. Visible: {}{}",
                     sel.describe(),
@@ -883,6 +938,12 @@ impl Session {
 
     /// Remember what the current step touches, for the flow's next run.
     fn note_touched(&mut self, e: Option<&Element>, els: &[Element], screen: (i32, i32)) {
+        if let Some(e) = e {
+            // (A text in a row of a list is that row.)
+            let row = crate::known::element_at(els, e.bounds.center(), screen);
+            self.touched = row.iter().chain([e]).map(control_label).filter(|l| !l.is_empty()).collect();
+            self.touched.dedup();
+        }
         if let (true, Some(key)) = (self.healable, self.known_key.clone()) {
             self.known.note(key, crate::known::Touched::new(e, els, screen));
         }
@@ -994,6 +1055,7 @@ impl Session {
         let action = match action {
             Action::Tap(s) => Action::Tap(retarget(s)),
             Action::LongPress(s) => Action::LongPress(retarget(s)),
+            Action::Hover(s) => Action::Hover(retarget(s)),
             Action::Input { target: Some(s), text, clear, enter, secret } => {
                 Action::Input { target: Some(retarget(s)), text: text.clone(), clear: *clear, enter: *enter, secret: *secret }
             }
@@ -1046,6 +1108,10 @@ impl Session {
         let text = record::flow_file(&name, self.meta.feature.as_deref().or(self.feature.as_deref()), &header, &steps);
         let _ = std::fs::write(self.dir.join("recorded-flow.yaml"), &text);
         self.meta.replay = Some(self.dir.join("recorded-flow.yaml").display().to_string());
+        // (The tests that were run are saved already: a recording of them all would be one more test.)
+        if self.meta.mode == "flows" {
+            return;
+        }
         if path.exists() {
             self.meta.notes.push(format!(
                 "This session was recorded as {} (not saved to {}, which already exists).",
@@ -1139,6 +1205,9 @@ impl Session {
         if el.as_ref().is_none_or(|e| e.class == "Key") {
             return Ok((el, at));
         }
+        if self.is_web() {
+            return self.resolve_on_page(sel, timeout_ms, el, at);
+        }
         let screen = self.screen_size()?;
         let els = self.hierarchy()?;
         if keyboard_top(&els).is_none() && el.as_ref().is_some_and(|e| ui::under_footer(e, &els, screen)) {
@@ -1154,6 +1223,40 @@ impl Session {
             bail!("{} is still under the keyboard after hiding it", sel.describe());
         }
         Ok((el, at))
+    }
+
+    fn is_web(&self) -> bool {
+        self.device.platform() == Platform::Web
+    }
+
+    /// On a web page the browser itself scrolls an element into view, and says what lies over it: a cookie banner, a
+    /// dialog that is closing. That gets the time to go away.
+    fn resolve_on_page(
+        &mut self,
+        sel: &Selector,
+        timeout_ms: u64,
+        mut el: Option<Element>,
+        mut at: (i32, i32),
+    ) -> Result<(Option<Element>, (i32, i32))> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut scrolls = 0;
+        loop {
+            let Some(e) = &el else { return Ok((el, at)) };
+            let Some(r) = self.device.reveal(e)? else { return Ok((el, at)) };
+            if r.over.is_empty() && (!r.moved || scrolls >= 5) {
+                return Ok((el, at));
+            }
+            if !r.over.is_empty() && Instant::now() >= deadline {
+                bail!("{} is covered by \"{}\": a tap would press that instead", sel.describe(), util::short(&r.over, 60));
+            }
+            if !r.over.is_empty() {
+                std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
+            }
+            scrolls += 1;
+            self.invalidate();
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            (el, at) = self.resolve(sel, left.max(1000), true)?;
+        }
     }
 
     /// The top of the on-screen keyboard, when it covers the height `y`.
@@ -1356,6 +1459,11 @@ impl Session {
                 self.device.long_press(x, y, 1000)?;
                 Ok(el.map(|e| e.bounds))
             }
+            Action::Hover(sel) => {
+                let (el, (x, y)) = self.resolve_uncovered(sel, el_timeout)?;
+                self.device.hover(x, y)?;
+                Ok(el.map(|e| e.bounds))
+            }
             Action::Keypad { keys, submit } => {
                 if keys.is_empty() {
                     bail!(
@@ -1430,12 +1538,38 @@ impl Session {
             Action::Swipe(d) => self.swipe_dir(*d).map(|_| None),
             Action::SwipePoints { from, to, ms } => {
                 let s = self.screen_size()?;
-                let f = from.resolve_point(s).context("bad `from` point")?;
-                let t = to.resolve_point(s).context("bad `to` point")?;
-                self.device.swipe(f, t, *ms).map(|_| None)
+                if let (Some(f), Some(t)) = (from.resolve_point(s), to.resolve_point(s)) {
+                    return self.device.swipe(f, t, *ms).map(|_| None);
+                }
+                // (Scrolling to one may move the other.)
+                self.resolve(to, el_timeout, false)?;
+                let (el, f) = self.resolve_uncovered(from, el_timeout)?;
+                let (_, t) = match to.resolve_point(s) {
+                    Some(p) => (None, p),
+                    None => {
+                        let els = self.hierarchy()?;
+                        let e = ui::find(&els, to, s)
+                            .with_context(|| format!("{} is not in view together with {}", to.describe(), from.describe()))?;
+                        (Some(e.clone()), to.touch_point(e))
+                    }
+                };
+                self.device.swipe(f, t, *ms)?;
+                Ok(el.map(|e| e.bounds))
             }
             Action::ScrollTo { target, dir, max } => {
                 let screen = self.screen_size()?;
+                // A web page says where everything on it is. (What it only loads while it is scrolled, it does not.)
+                if self.is_web() {
+                    for _ in 0..5 {
+                        let els = self.hierarchy()?;
+                        let Some(e) = ui::find(&els, target, screen).or_else(|| ui::find_anywhere(&els, target)).cloned() else { break };
+                        let Some(r) = self.device.reveal(&e)? else { break };
+                        self.invalidate();
+                        if !r.moved {
+                            return Ok(Some(r.bounds));
+                        }
+                    }
+                }
                 let vertical = matches!(dir, Dir::Up | Dir::Down);
                 let (top, bottom) = (screen.1 * 12 / 100, screen.1 * 9 / 10);
                 let (mut unchanged, mut swipes, mut nudges) = (0, 0, 0);
@@ -1533,7 +1667,9 @@ impl Session {
                 loop {
                     self.invalidate();
                     let els = self.hierarchy()?;
-                    match ui::find(&els, target, screen) {
+                    // (Further down a web page is still on it.)
+                    let below = self.is_web().then(|| ui::find_anywhere(&els, target)).flatten();
+                    match ui::find(&els, target, screen).or(below.filter(|e| e.bounds.x2 > device::web::COVERED)) {
                         // (A screen of which nothing can be read, as while the app is busy, does not show that it is gone.)
                         None if Instant::now() < deadline && ui::interesting(&els, screen).is_empty() => {}
                         None => return Ok(None),
@@ -1758,6 +1894,7 @@ impl Session {
         let calls_before = self.net.all().len();
         self.before_tap = None;
         self.last_target = None;
+        self.touched.clear();
         self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
         self.hint.clear();
         self.typing = matches!(action, Action::Input { .. });
@@ -1825,6 +1962,7 @@ impl Session {
             findings: vec![],
             started_ms,
             controls,
+            touched: if failed || !action.mutates() || matches!(action, Action::ScrollTo { .. }) { vec![] } else { self.touched.clone() },
         });
 
         marks.push(("evidence", Instant::now()));
@@ -1933,6 +2071,7 @@ impl Session {
             findings: vec![],
             started_ms: util::now_ms(),
             controls: vec![],
+            touched: vec![],
         });
     }
 
@@ -2150,8 +2289,12 @@ impl Session {
         let (mut ids, mut now) = (vec![], false);
         for c in self.device.collect_crashes(&app).unwrap_or_default() {
             let at = c.at_ms.and_then(|t| self.step_at(t)).unwrap_or(step);
-            now |= at == step;
-            let (cat, sev, title) = if c.kind == "anr" {
+            now |= at == step && c.kind != "script";
+            // (A web page goes on after an error in one of its scripts.)
+            let script = c.kind == "script";
+            let (cat, sev, title) = if script {
+                (Category::Functional, Severity::High, format!("JavaScript error: {}", util::short(&c.summary, 90)))
+            } else if c.kind == "anr" {
                 (Category::Anr, Severity::High, format!("ANR: {}", util::short(&c.summary, 90)))
             } else {
                 (Category::Crash, Severity::Critical, crash_title(&c.summary, &c.details, &app))
@@ -2161,11 +2304,19 @@ impl Session {
                 sev,
                 cat,
                 Owner::Client,
-                format!("The app {} during this step.\n\n{}", if c.kind == "anr" { "stopped responding" } else { "crashed" }, c.summary),
+                match c.kind.as_str() {
+                    "anr" => format!("The app stopped responding during this step.\n\n{}", c.summary),
+                    "script" => format!(
+                        "A script on the page failed during this step and nothing caught the error. What it was about to do did not \
+                         happen.\n\n{}",
+                        c.summary
+                    ),
+                    _ => format!("The app crashed during this step.\n\n{}", c.summary),
+                },
             );
             f.stack_trace = Some(c.details.clone());
             f.key = format!("crash|{}", c.summary);
-            let closed = self.findings.items.iter_mut().find(|x| x.step == Some(at) && x.title == CLOSED);
+            let closed = self.findings.items.iter_mut().filter(|_| !script).find(|x| x.step == Some(at) && x.title == CLOSED);
             if let Some(x) = closed {
                 (x.title, x.description, x.stack_trace) = (f.title, f.description, f.stack_trace);
                 let id = x.id.clone();
@@ -2285,13 +2436,24 @@ impl Session {
             Err(_) => return vec![],
         };
         let density = self.device.density();
+        // (What is further down a web page, or under a dialog, is checked when it is in view.)
+        let in_view: Vec<Element>;
+        let els = if self.is_web() {
+            in_view = els.iter().filter(|e| ui::in_view(e, screen)).cloned().collect();
+            &in_view[..]
+        } else {
+            els
+        };
         let mut issues = self.checker.analyze(els, screen, density, self.device.platform(), &self.app);
         // Two screens can be listed at once while one gives way to the other: report a layout problem only when it is
         // still there a moment later.
         let layout_issue = |i: &crate::checks::UiIssue| ["overlap", "offscreen"].iter().any(|k| i.key.contains(k));
         if issues.iter().any(|i| layout_issue(i) && !self.findings.seen(&i.key)) {
             std::thread::sleep(Duration::from_millis(400));
-            if let Ok(now) = self.read_tree() {
+            if let Ok(mut now) = self.read_tree() {
+                if self.is_web() {
+                    now.retain(|e| ui::in_view(e, screen));
+                }
                 let still = self.checker.analyze(&now, screen, density, self.device.platform(), &self.app);
                 issues.retain(|i| !layout_issue(i) || still.iter().any(|s| s.key == i.key));
             }
@@ -2903,7 +3065,7 @@ impl Session {
 
     /// Simulate network conditions: through the capture proxy, or (offline only) the device itself.
     pub fn set_network(&mut self, c: network::Condition) -> Result<()> {
-        if !self.net.set_condition(&c) {
+        if !self.device.simulate(&c)? && !self.net.set_condition(&c) {
             match c {
                 network::Condition::Offline => self.device.set_offline(true)?,
                 network::Condition::Normal => {
@@ -2924,14 +3086,13 @@ impl Session {
     /// Labels of the buttons and fields on screen, digits as `#`, for comparing screens between runs.
     fn controls(&mut self, els: &[Element]) -> Vec<String> {
         let Ok(screen) = self.screen_size() else { return vec![] };
+        // (The keys of the keyboard are not the app's.)
+        let keys = keyboard_top(els).unwrap_or(i32::MAX);
         let mut out: Vec<String> = ui::interesting(els, screen)
             .into_iter()
+            .filter(|e| e.bounds.y1 < keys)
             .filter(|e| (e.clickable || e.editable) && !e.password)
-            .map(|e| {
-                let l: String = e.label().split_whitespace().collect::<Vec<_>>().join(" ");
-                let l: String = l.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
-                crate::util::short(&l, 40)
-            })
+            .map(control_label)
             .filter(|l| !l.is_empty())
             .collect();
         out.sort();
@@ -2998,6 +3159,9 @@ impl Session {
         meta_json["feature"] = serde_json::Value::String(self.meta.feature.clone().unwrap_or_else(|| "-".into()));
         meta_json["device"] =
             serde_json::Value::String(format!("{} ({}, {})", self.meta.device, self.meta.os_version, self.meta.device_id));
+        if !self.meta.part {
+            crate::coverage::write(&self.cfg, &self.dir, &data);
+        }
         if self.cfg.report.markdown {
             findings::write_files(&self.dir, &meta_json, &self.findings)?;
             let _ = crate::analysis::write(&self.dir, &data);
@@ -3057,6 +3221,15 @@ fn crash_title(summary: &str, details: &str, app: &str) -> String {
         Some(f) if !exc.is_empty() && exc.len() < 80 => format!("Crash: {exc} in {f}"),
         _ => format!("Crash: {}", util::short(summary, 90)),
     }
+}
+
+/// What a button or field is called, digits as `#`. (A field by its name, not by what was typed into it.)
+fn control_label(e: &Element) -> String {
+    let named = || [e.desc.trim(), e.short_id()].into_iter().find(|s| !s.is_empty()).map(str::to_string);
+    let l = if e.editable || e.password { named().unwrap_or_else(|| e.short_class().to_string()) } else { e.label() };
+    let l: String = l.split_whitespace().collect::<Vec<_>>().join(" ");
+    let l: String = l.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+    crate::util::short(&l, 40)
 }
 
 /// Is this one of three or more controls side by side (tabs, segments, a keypad)? Tapping the selected one again
@@ -3144,6 +3317,9 @@ fn rows_in_common(before: &[Element], after: &[Element], area: (i32, i32)) -> bo
     };
     !rows(before).is_disjoint(&rows(after))
 }
+
+/// How long a text that cannot be pressed, and only contains the name of what to press, is passed over.
+const HEADING: Duration = Duration::from_secs(5);
 
 /// The top of the on-screen keyboard, when one is shown.
 fn keyboard_top(els: &[Element]) -> Option<i32> {

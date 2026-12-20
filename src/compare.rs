@@ -496,6 +496,7 @@ mod tests {
             findings: vec![],
             started_ms: 0,
             controls: controls.iter().map(|s| s.to_string()).collect(),
+            touched: vec![],
         }
     }
 

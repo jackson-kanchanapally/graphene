@@ -19,14 +19,14 @@ body:
     id: platform
     attributes:
       label: Platform
-      options: [Android emulator, Android device, iOS simulator, iOS device, Not device-specific]
+      options: [Web, Android emulator, Android device, iOS simulator, iOS device, Not device-specific]
     validations:
       required: true
   - type: dropdown
     id: mode
     attributes:
       label: Mode
-      options: [run (YAML flow), test (scenario), test --ai, explore, smoke, mcp (AI harness), report / PDF, proxy, init / doctor]
+      options: [run (YAML flow), coverage, test (scenario), test --ai, explore, smoke, mcp (AI harness), report / PDF, proxy, init / doctor]
   - type: textarea
     id: env
     attributes:

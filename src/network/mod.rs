@@ -20,6 +20,9 @@ use crate::config::{CaptureMode, NetworkConfig};
 use crate::device::{Device, Platform};
 use crate::findings::{BackendEvidence, Category, Owner, Severity};
 
+/// The source of an exchange that fetched a file of a web page: a picture, a script.
+pub const PAGE_FILE: &str = "browser, page file";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Exchange {
     pub id: u64,
@@ -172,6 +175,13 @@ fn by_status(ex: &Exchange, cfg: &NetworkConfig, d: &diagnose::Diagnosis) -> Opt
             Owner::Backend,
             format!("Credentials rejected ({}): {ep}", ex.status),
             "The app sent credentials but the server rejected them. Verify the token is valid; if it is expired the client should refresh it.",
+        ),
+        404 | 410 if ex.source == PAGE_FILE => v(
+            Category::Functional,
+            Severity::Medium,
+            Owner::Client,
+            format!("Missing file ({}): {ep}", ex.status),
+            "The page refers to a picture, script, style or font that is not there: check the path and that the file is deployed.",
         ),
         404 if path_bug => v(
             Category::Api,
@@ -387,6 +397,8 @@ enum Source {
     Logcat {
         tags: Vec<String>,
     },
+    /// The browser's own reports (web).
+    Browser,
     #[cfg(feature = "proxy")]
     Proxy(proxy::ProxyHandle),
 }
@@ -506,10 +518,18 @@ impl NetworkCapture {
                 Platform::Android => CaptureMode::Logcat,
                 Platform::Ios if cfg.ios_system_proxy || macproxy::ca_marker(&device.info().id).is_file() => CaptureMode::Proxy,
                 Platform::Ios => CaptureMode::Off,
+                Platform::Web => CaptureMode::Off,
             },
             m => m,
         };
         let mut nc = NetworkCapture::off();
+        if platform == Platform::Web {
+            if cfg.capture != CaptureMode::Off {
+                nc.source = Source::Browser;
+                nc.mode = "browser".into();
+            }
+            return Ok(nc);
+        }
         match mode {
             CaptureMode::Off | CaptureMode::Auto => {
                 nc.notes.push("Network capture is off (set `network.capture: proxy` to capture API calls).".into());
@@ -588,6 +608,10 @@ impl NetworkCapture {
                     *st = parsed;
                 }
             }
+        }
+        if matches!(self.source, Source::Browser) {
+            let calls = device.calls();
+            self.store.lock().unwrap().extend(calls);
         }
         let st = self.store.lock().unwrap();
         let new = st[self.seen.min(st.len())..].to_vec();
