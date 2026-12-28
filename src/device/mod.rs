@@ -84,6 +84,38 @@ impl Rect {
     }
 }
 
+/// What [`Device::styles`] tells.
+#[derive(Debug, Clone, Default)]
+pub struct Styles {
+    /// CSS colour of the page's background.
+    pub page: Option<String>,
+    /// For each element asked about; `None` where nothing is there.
+    pub at: Vec<Option<Style>>,
+}
+
+/// How something is drawn, as CSS has it.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Style {
+    #[serde(default)]
+    pub color: String,
+    /// Its own background or, when that is transparent, the nearest one behind it.
+    #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub weight: Option<u32>,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub align: String,
+    /// The element's corner radius, and the colour of its border when it has one.
+    #[serde(default)]
+    pub radius: Option<f32>,
+    #[serde(default)]
+    pub border: Option<String>,
+}
+
 /// One node of the accessibility / view hierarchy, flattened.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Element {
@@ -403,6 +435,11 @@ pub trait Device: Send {
     fn reveal(&mut self, _e: &Element) -> Result<Option<Revealed>> {
         Ok(None)
     }
+    /// The computed look (colours, font) of what is at each point, and the page's background. `None` where the
+    /// device can't tell (phones: colours then come from a screenshot, fonts not at all).
+    fn styles(&mut self, _at: &[Rect]) -> Result<Option<Styles>> {
+        Ok(None)
+    }
     /// Move the mouse over a point without pressing.
     fn hover(&mut self, _x: i32, _y: i32) -> Result<()> {
         bail!("there is no mouse to hover with on {}", self.platform())
@@ -509,8 +546,9 @@ pub trait Device: Send {
     fn clear_logs(&mut self) -> Result<()> {
         Ok(())
     }
-    /// Route device HTTP traffic through `127.0.0.1:port` (None = restore).
-    fn set_proxy(&mut self, port: Option<u16>) -> Result<()>;
+    /// Route device HTTP traffic through `127.0.0.1:port` (None = restore). `service` is the Mac's network service to
+    /// set it on when the one carrying the default route can't be found (`network.macos_network_service`).
+    fn set_proxy(&mut self, port: Option<u16>, service: &str) -> Result<()>;
     /// Install a CA certificate (PEM) so the MITM proxy is trusted.
     fn install_ca(&mut self, pem_path: &str) -> Result<String>;
 }

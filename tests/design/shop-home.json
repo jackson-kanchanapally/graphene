@@ -1,0 +1,390 @@
+{
+ "name": "Shop",
+ "nodes": {
+  "10:1": {
+   "document": {
+    "id": "10:1",
+    "type": "FRAME",
+    "name": "Shop home",
+    "absoluteBoundingBox": {
+     "x": 0,
+     "y": 0,
+     "width": 390,
+     "height": 844
+    },
+    "fills": [
+     {
+      "type": "SOLID",
+      "color": {
+       "r": 1.0,
+       "g": 1.0,
+       "b": 1.0,
+       "a": 1
+      }
+     }
+    ],
+    "children": [
+     {
+      "id": "10:2",
+      "type": "FRAME",
+      "name": "Status bar",
+      "absoluteBoundingBox": {
+       "x": 0,
+       "y": 0,
+       "width": 390,
+       "height": 8
+      },
+      "children": [
+       {
+        "id": "10:3",
+        "type": "TEXT",
+        "name": "9:41",
+        "characters": "9:41",
+        "absoluteBoundingBox": {
+         "x": 20,
+         "y": 0,
+         "width": 30,
+         "height": 8
+        },
+        "fills": [
+         {
+          "type": "SOLID",
+          "color": {
+           "r": 0.13333333333333333,
+           "g": 0.13333333333333333,
+           "b": 0.13333333333333333,
+           "a": 1
+          }
+         }
+        ],
+        "style": {
+         "fontFamily": "system-ui",
+         "fontSize": 8,
+         "fontWeight": 400,
+         "textAlignHorizontal": "LEFT"
+        }
+       }
+      ]
+     },
+     {
+      "id": "10:4",
+      "type": "TEXT",
+      "name": "Corner Shop",
+      "characters": "Corner Shop",
+      "absoluteBoundingBox": {
+       "x": 16,
+       "y": 23,
+       "width": 97,
+       "height": 18
+      },
+      "fills": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.13333333333333333,
+         "g": 0.13333333333333333,
+         "b": 0.13333333333333333,
+         "a": 1
+        }
+       }
+      ],
+      "style": {
+       "fontFamily": "system-ui",
+       "fontSize": 16,
+       "fontWeight": 400,
+       "textAlignHorizontal": "LEFT"
+      }
+     },
+     {
+      "id": "10:5",
+      "type": "FRAME",
+      "name": "Cart button",
+      "absoluteBoundingBox": {
+       "x": 285,
+       "y": 8,
+       "width": 89,
+       "height": 48
+      },
+      "fills": [],
+      "strokes": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.4627450980392157,
+         "g": 0.4627450980392157,
+         "b": 0.4627450980392157,
+         "a": 1
+        }
+       }
+      ],
+      "children": [
+       {
+        "id": "10:6",
+        "type": "TEXT",
+        "name": "Cart (0)",
+        "characters": "Cart (0)",
+        "absoluteBoundingBox": {
+         "x": 302,
+         "y": 23,
+         "width": 55,
+         "height": 18
+        },
+        "fills": [
+         {
+          "type": "SOLID",
+          "color": {
+           "r": 0,
+           "g": 0,
+           "b": 0,
+           "a": 1
+          }
+         }
+        ],
+        "style": {
+         "fontFamily": "system-ui",
+         "fontSize": 16,
+         "fontWeight": 400,
+         "textAlignHorizontal": "CENTER"
+        }
+       }
+      ]
+     },
+     {
+      "id": "10:7",
+      "type": "TEXT",
+      "name": "Our range",
+      "characters": "Our range",
+      "absoluteBoundingBox": {
+       "x": 16,
+       "y": 107,
+       "width": 197,
+       "height": 38
+      },
+      "fills": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.13333333333333333,
+         "g": 0.13333333333333333,
+         "b": 0.13333333333333333,
+         "a": 1
+        }
+       }
+      ],
+      "style": {
+       "fontFamily": "system-ui",
+       "fontSize": 32,
+       "fontWeight": 700,
+       "textAlignHorizontal": "LEFT"
+      }
+     },
+     {
+      "id": "10:8",
+      "type": "TEXT",
+      "name": "Search",
+      "characters": "Search",
+      "absoluteBoundingBox": {
+       "x": 16,
+       "y": 175,
+       "width": 51,
+       "height": 18
+      },
+      "fills": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.13333333333333333,
+         "g": 0.13333333333333333,
+         "b": 0.13333333333333333,
+         "a": 1
+        }
+       }
+      ],
+      "style": {
+       "fontFamily": "system-ui",
+       "fontSize": 16,
+       "fontWeight": 400,
+       "textAlignHorizontal": "LEFT"
+      }
+     },
+     {
+      "id": "10:9",
+      "type": "FRAME",
+      "name": "Search field",
+      "absoluteBoundingBox": {
+       "x": 16,
+       "y": 196,
+       "width": 358,
+       "height": 48
+      },
+      "fills": [],
+      "strokes": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.4627450980392157,
+         "g": 0.4627450980392157,
+         "b": 0.4627450980392157,
+         "a": 1
+        }
+       }
+      ],
+      "children": [
+       {
+        "id": "10:10",
+        "type": "TEXT",
+        "name": "Search",
+        "characters": "Search",
+        "absoluteBoundingBox": {
+         "x": 30,
+         "y": 211,
+         "width": 60,
+         "height": 18
+        },
+        "fills": [
+         {
+          "type": "SOLID",
+          "color": {
+           "r": 0.4588235294117647,
+           "g": 0.4588235294117647,
+           "b": 0.4588235294117647,
+           "a": 1
+          }
+         }
+        ],
+        "style": {
+         "fontFamily": "system-ui",
+         "fontSize": 16,
+         "fontWeight": 400,
+         "textAlignHorizontal": "LEFT"
+        }
+       }
+      ]
+     },
+     {
+      "id": "10:11",
+      "type": "TEXT",
+      "name": "Desk lamp",
+      "characters": "Desk lamp",
+      "absoluteBoundingBox": {
+       "x": 16,
+       "y": 271,
+       "width": 81,
+       "height": 18
+      },
+      "fills": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.08235294117647059,
+         "g": 0.396078431372549,
+         "b": 0.7529411764705882,
+         "a": 1
+        }
+       }
+      ],
+      "style": {
+       "fontFamily": "system-ui",
+       "fontSize": 16,
+       "fontWeight": 700,
+       "textAlignHorizontal": "LEFT"
+      }
+     },
+     {
+      "id": "10:12",
+      "type": "TEXT",
+      "name": "$49.00",
+      "characters": "$49.00",
+      "absoluteBoundingBox": {
+       "x": 193,
+       "y": 271,
+       "width": 52,
+       "height": 18
+      },
+      "fills": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.13333333333333333,
+         "g": 0.13333333333333333,
+         "b": 0.13333333333333333,
+         "a": 1
+        }
+       }
+      ],
+      "style": {
+       "fontFamily": "system-ui",
+       "fontSize": 16,
+       "fontWeight": 400,
+       "textAlignHorizontal": "LEFT"
+      }
+     },
+     {
+      "id": "10:13",
+      "type": "FRAME",
+      "name": "Add button",
+      "absoluteBoundingBox": {
+       "x": 261,
+       "y": 260,
+       "width": 113,
+       "height": 40
+      },
+      "fills": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.9372549019607843,
+         "g": 0.9372549019607843,
+         "b": 0.9372549019607843,
+         "a": 1
+        }
+       }
+      ],
+      "strokes": [
+       {
+        "type": "SOLID",
+        "color": {
+         "r": 0.4627450980392157,
+         "g": 0.4627450980392157,
+         "b": 0.4627450980392157,
+         "a": 1
+        }
+       }
+      ],
+      "children": [
+       {
+        "id": "10:14",
+        "type": "TEXT",
+        "name": "Add to cart",
+        "characters": "Add to cart",
+        "absoluteBoundingBox": {
+         "x": 275,
+         "y": 271,
+         "width": 85,
+         "height": 18
+        },
+        "fills": [
+         {
+          "type": "SOLID",
+          "color": {
+           "r": 0,
+           "g": 0,
+           "b": 0,
+           "a": 1
+          }
+         }
+        ],
+        "style": {
+         "fontFamily": "system-ui",
+         "fontSize": 16,
+         "fontWeight": 400,
+         "textAlignHorizontal": "CENTER"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ }
+}

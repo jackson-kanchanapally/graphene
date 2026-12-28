@@ -42,6 +42,26 @@ pub fn git_exclude(root: &Path, files: &[&str], by: &str) -> Result<Option<PathB
 }
 
 /// Milliseconds since the Unix epoch.
+/// A new, empty folder in the temporary folder that only this user can open (0700 on Unix), named so that no one
+/// can make it first: an existing one is never reused. On Linux the temporary folder is shared by every user.
+pub fn private_dir(prefix: &str) -> Result<PathBuf> {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut last = None;
+    for _ in 0..8 {
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}-{nanos:08x}", std::process::id()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        match b.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("no folder"))).context("making a temporary folder")
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -120,6 +140,26 @@ pub fn graphene_home() -> std::path::PathBuf {
         return std::path::PathBuf::from(h);
     }
     home_dir().unwrap_or_else(std::env::temp_dir).join(".graphene")
+}
+
+/// Keep graphene's own output from the programs it starts, on Windows: there they get a copy of it even when their output
+/// goes elsewhere, and one that stays (adb's server) would keep whoever reads graphene's output waiting forever.
+/// (A program that is meant to write to it still can: the standard library makes it a copy of its own.)
+pub fn keep_output() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+            fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        const INHERIT: u32 = 1;
+        // Input, output and errors: -10, -11 and -12.
+        for which in [-10i32, -11, -12] {
+            // SAFETY: it only clears a flag; without such a handle both calls do nothing but say so.
+            unsafe { SetHandleInformation(GetStdHandle(which as u32), INHERIT, 0) };
+        }
+    }
 }
 
 /// Run a command and return its output, failing on non-zero exit.
@@ -259,6 +299,18 @@ pub fn expand_vars(s: &str, vars: &std::collections::HashMap<String, String>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_folder_is_new_and_only_ours() {
+        let (a, b) = (private_dir("graphene-t").unwrap(), private_dir("graphene-t").unwrap());
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = (std::fs::remove_dir(&a), std::fs::remove_dir(&b));
+    }
 
     #[test]
     fn secret_variable_names() {

@@ -96,14 +96,18 @@ impl HierarchyServer {
         };
         // Only one UiAutomation connection can exist: stop a server left by another graphene run.
         let present = adb_cmd()
-            .args(["shell", &format!("pkill -f '[d]ev.graphene.HierarchyServer'; ls {remote}")])
+            // (Kept writable by adb's user alone, as the jar runs as that user.)
+            .args(["shell", &format!("pkill -f '[d]ev.graphene.HierarchyServer'; chmod 644 {remote} && ls {remote}")])
             .output()
             .is_ok_and(|o| o.status.success());
         if !present {
-            let local = std::env::temp_dir().join(format!("graphene-hierarchy-{}.jar", std::process::id()));
-            std::fs::write(&local, HIERARCHY_JAR).ok()?;
-            let pushed = adb_cmd().arg("push").arg(&local).arg(&remote).output().is_ok_and(|o| o.status.success());
-            let _ = std::fs::remove_file(&local);
+            // In a folder of its own that no one else can open, so the jar that runs on the device is this one.
+            let dir = crate::util::private_dir("graphene-hierarchy").ok()?;
+            let local = dir.join("graphene-hierarchy.jar");
+            let pushed = std::fs::write(&local, HIERARCHY_JAR).is_ok()
+                && adb_cmd().arg("push").arg(&local).arg(&remote).output().is_ok_and(|o| o.status.success())
+                && adb_cmd().args(["shell", &format!("chmod 644 {remote}")]).output().is_ok_and(|o| o.status.success());
+            let _ = std::fs::remove_dir_all(&dir);
             if !pushed {
                 return None;
             }
@@ -256,6 +260,7 @@ impl Android {
     }
 
     fn note_pid(&mut self, app: &str) -> Option<String> {
+        let app = package(app).ok()?;
         let pid = self.shell(&format!("pidof {app} || true")).ok()?.split_whitespace().next()?.to_string();
         self.pids.insert(pid.clone());
         Some(pid)
@@ -316,9 +321,7 @@ impl Android {
     /// The app's own data folders (`files`, `shared_prefs`, `databases`…), when its build allows `run-as` (debug
     /// builds). Caches and the native-library link are left out.
     fn data_dirs(&self, app: &str) -> Result<Option<Vec<String>>> {
-        if !app.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
-            return Ok(None);
-        }
+        let app = package(app)?;
         let probe = self.shell(&format!("run-as {app} ls -a /data/data/{app} 2>&1; echo graphene-rc=$?"))?;
         if !probe.contains("graphene-rc=0") {
             return Ok(None);
@@ -329,6 +332,8 @@ impl Android {
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !l.starts_with("graphene-rc="))
                 .filter(|l| !matches!(*l, "." | ".." | "lib" | "cache" | "code_cache"))
+                // The app names these folders itself; a name that is not plain could break out of the shell line.
+                .filter(|l| plain_word(l))
                 .map(str::to_string)
                 .collect(),
         ))
@@ -378,6 +383,29 @@ fn parse_meminfo_kb(out: &str) -> Option<f64> {
 }
 
 /// The app's visible window from `dumpsys window windows`: does it carry FLAG_SECURE?
+/// An Android package name (`com.example.shop`): dot-separated parts of letters, digits and `_`, each starting with a
+/// letter. Package names go into adb shell lines, so nothing else is let through.
+pub fn is_package(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id.split('.').all(|part| {
+            part.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+fn package(app: &str) -> Result<&str> {
+    if is_package(app) {
+        Ok(app)
+    } else {
+        bail!("`{app}` is not an Android package name (such as com.example.shop: letters, digits, `_` and dots)")
+    }
+}
+
+/// A word from a device listing that is safe to put in a shell line unquoted.
+fn plain_word(w: &str) -> bool {
+    !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 fn window_is_secure(out: &str, app: &str) -> Option<bool> {
     let mut found = None;
     for block in out.split("  Window #").skip(1) {
@@ -632,6 +660,7 @@ impl Device for Android {
     }
 
     fn launch(&mut self, app: &str, clear_state: bool) -> Result<()> {
+        let app = package(app)?;
         if clear_state {
             self.clear_data(app)?;
         }
@@ -734,11 +763,14 @@ impl Device for Android {
     }
 
     fn stop(&mut self, app: &str) -> Result<()> {
+        let app = package(app)?;
         let focus = self.shell(&format!("am force-stop {app}; dumpsys window | grep mCurrentFocus || true"))?;
         // A permission question the app had open outlives it, and would cover the next launch.
         if let Some(dialog) = focus.split_whitespace().find(|w| w.contains("GrantPermissionsActivity")) {
-            let package = dialog.split('/').next().unwrap_or_default();
-            self.shell(&format!("am force-stop {package}"))?;
+            let other = dialog.split('/').next().unwrap_or_default();
+            if is_package(other) {
+                self.shell(&format!("am force-stop {other}"))?;
+            }
         }
         // Another app that hangs (often Android's own System UI, on a busy computer) is not this test's business, but
         // its question would cover every screen from here on.
@@ -752,6 +784,7 @@ impl Device for Android {
     }
 
     fn clear_data(&mut self, app: &str) -> Result<()> {
+        let app = package(app)?;
         let out = self.shell(&format!("pm clear {app}"))?;
         if !out.contains("Success") {
             bail!("could not clear the data of {app}: {}", out.trim());
@@ -760,6 +793,7 @@ impl Device for Android {
     }
 
     fn set_permission(&mut self, app: &str, name: &str, to: &str) -> Result<()> {
+        let app = package(app)?;
         let verb = match to {
             "allow" => "grant",
             "deny" | "unset" => "revoke",
@@ -784,6 +818,7 @@ impl Device for Android {
         let dump = self.shell(&format!("dumpsys package {app}"))?;
         let cmds: Vec<String> = runtime_permissions(&dump)
             .into_iter()
+            .filter(|p| plain_word(p))
             .filter(|p| words.is_empty() || words.iter().any(|w| p.contains(w)))
             // (One that cannot be changed says so on its own, and the rest go on.)
             .map(|p| format!("pm {verb} {app} {p} 2>/dev/null"))
@@ -838,10 +873,24 @@ impl Device for Android {
         if !tar.is_empty() {
             let cmd = format!("run-as {app} tar -xf - -C /data/data/{app}");
             if self.raw_in(&["exec-in", &cmd], &tar).is_err() {
-                // adb older than exec-in: go through a world-readable file.
-                let tmp = format!("/data/local/tmp/graphene-{app}.tar");
-                self.raw(&["push", &from.join("data.tar").to_string_lossy(), &tmp])?;
-                self.shell(&format!("chmod 644 {tmp}; run-as {app} tar -xf {tmp} -C /data/data/{app}; rm -f {tmp}"))?;
+                // adb older than exec-in: through a file in a folder only adb's own user can open, with a name no
+                // other app can guess, read by adb's user and handed to the app on stdin. Removed however it went.
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                let dir = format!("/data/local/tmp/graphene-{}-{nanos:x}", std::process::id());
+                let tmp = format!("{dir}/data.tar");
+                self.shell(&format!("mkdir -m 700 {dir}"))?;
+                let pushed = self.raw(&["push", &from.join("data.tar").to_string_lossy(), &tmp]);
+                let out = match pushed {
+                    Ok(_) => self
+                        .shell(&format!("run-as {app} tar -xf - -C /data/data/{app} < {tmp}; rc=$?; rm -rf {dir}; echo graphene-rc=$rc")),
+                    Err(e) => {
+                        let _ = self.shell(&format!("rm -rf {dir}"));
+                        return Err(e);
+                    }
+                }?;
+                if !out.contains("graphene-rc=0") {
+                    bail!("restoring the app data failed: {}", out.replace("graphene-rc=", "exit ").trim());
+                }
             }
         }
         Ok(true)
@@ -864,6 +913,7 @@ impl Device for Android {
     }
 
     fn memory_mb(&mut self, app: &str) -> Result<Option<f64>> {
+        let app = package(app)?;
         self.note_pid(app);
         let out = self.shell(&format!("dumpsys meminfo {app}"))?;
         Ok(parse_meminfo_kb(&out).map(|kb| kb / 1024.0))
@@ -951,6 +1001,7 @@ impl Device for Android {
     }
 
     fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>> {
+        let app = package(app)?;
         // All that is asked after each step, in one call: each costs a round trip to the device.
         const NEXT: &str = "==graphene==";
         let all = self.shell(&format!(
@@ -989,7 +1040,7 @@ impl Device for Android {
         self.raw(&["logcat", "-c"]).map(|_| ())
     }
 
-    fn set_proxy(&mut self, port: Option<u16>) -> Result<()> {
+    fn set_proxy(&mut self, port: Option<u16>, _service: &str) -> Result<()> {
         match port {
             Some(p) => {
                 // `adb reverse` makes host 127.0.0.1:p reachable on emulators *and* USB devices.
@@ -1026,6 +1077,19 @@ mod tests {
   <node index="0" text="Login" resource-id="com.x:id/login" class="android.widget.Button" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,200][980,320]" />
   <node index="1" text="" resource-id="com.x:id/email" class="android.widget.EditText" package="com.x" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[100,400][980,520]" />
 </node></hierarchy>"#;
+
+    #[test]
+    fn only_package_names_go_into_shell_lines() {
+        for ok in ["com.example.shop", "com.x", "org.my_app.v2", "Shop"] {
+            assert!(is_package(ok), "{ok}");
+        }
+        for bad in ["", "com.x;reboot", "com.x $(id)", "com..x", ".com.x", "com.x.", "com.2x", "com.x/.Main", "com.x'", "com-x"] {
+            assert!(!is_package(bad), "{bad}");
+            assert!(package(bad).is_err());
+        }
+        assert!(plain_word("shared_prefs") && plain_word("app_webview-1"));
+        assert!(!plain_word("x;rm") && !plain_word("a b") && !plain_word("$(id)") && !plain_word(""));
+    }
 
     #[test]
     fn tells_whose_app_hangs() {

@@ -224,6 +224,7 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
         | Action::Arguments(_)
         | Action::ScreenshotOf(..)
         | Action::SameScreenshot { .. }
+        | Action::MatchDesign(_)
         | Action::Record(_)
         | Action::ToggleNetwork
         | Action::Travel { .. }
@@ -381,11 +382,35 @@ pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32), another: impl F
 
 use ui::fold_ws as norm;
 
-/// 1 for equal strings, 0 for nothing in common: edit distance relative to the longer one, or shared words.
-fn similarity(a: &str, b: &str) -> f32 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
+/// What on the screen a step probably meant, for "did you mean": the labels most like the text it looked for and
+/// did not find ("Add to bag" → "Add to cart"). Looser than [`heal`], which acts on its answer: this one only names
+/// candidates for a person to check, so a word in the place of another still counts as alike.
+pub fn closest(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Vec<String> {
+    let Some(want) = sel.any.as_ref().or(sel.text.as_ref()).or(sel.desc.as_ref()).or(sel.contains.as_ref()) else {
+        return vec![];
+    };
+    let want = norm(want);
+    if want.chars().count() < 3 {
+        return vec![];
     }
+    let mut scored: Vec<(f32, String)> = vec![];
+    for e in ui::interesting(els, screen) {
+        let label = e.label();
+        let n = norm(&label);
+        if n.is_empty() || n == want || scored.iter().any(|(_, l)| norm(l) == n) {
+            continue;
+        }
+        let score = edit_ratio(&want, &n).max(shared_words(&want, &n));
+        if score >= 0.6 {
+            scored.push((score, label));
+        }
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().take(3).map(|(_, l)| l).collect()
+}
+
+/// 1 minus the edit distance relative to the longer string.
+fn edit_ratio(a: &str, b: &str) -> f32 {
     let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut prev: Vec<usize> = (0..=bc.len()).collect();
     for (i, ca) in ac.iter().enumerate() {
@@ -395,10 +420,24 @@ fn similarity(a: &str, b: &str) -> f32 {
         }
         prev = cur;
     }
-    let edit = 1.0 - prev[bc.len()] as f32 / ac.len().max(bc.len()) as f32;
+    1.0 - prev[bc.len()] as f32 / ac.len().max(bc.len()).max(1) as f32
+}
+
+/// The share of words two strings have in common.
+fn shared_words(a: &str, b: &str) -> f32 {
     let wa: std::collections::HashSet<&str> = a.split(' ').collect();
     let wb: std::collections::HashSet<&str> = b.split(' ').collect();
-    let words = wa.intersection(&wb).count() as f32 / wa.union(&wb).count() as f32;
+    wa.intersection(&wb).count() as f32 / wa.union(&wb).count().max(1) as f32
+}
+
+/// 1 for equal strings, 0 for nothing in common: edit distance relative to the longer one, or shared words.
+fn similarity(a: &str, b: &str) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (edit, words) = (edit_ratio(a, b), shared_words(a, b));
+    let wa: std::collections::HashSet<&str> = a.split(' ').collect();
+    let wb: std::collections::HashSet<&str> = b.split(' ').collect();
     // One word in the place of another is another button, however much the rest is alike: "Check in" and
     // "Check out", "Enable alerts" and "Disable alerts".
     let only = |a: &str, other: &std::collections::HashSet<&str>| a.split(' ').filter(|w| !other.contains(w)).collect::<String>();
@@ -511,6 +550,16 @@ mod tests {
     }
 
     const SCREEN: (i32, i32) = (400, 800);
+
+    #[test]
+    fn a_step_that_finds_nothing_names_what_it_may_have_meant() {
+        let els =
+            vec![el("Add to cart", "", 10, 10), el("Add to cart", "", 10, 60), el("Coffee mug", "", 10, 110), el("Search", "", 10, 160)];
+        assert_eq!(closest(&els, &Selector::any("Add to bag"), SCREEN), vec!["Add to cart"], "named once");
+        assert_eq!(closest(&els, &Selector::any("serch"), SCREEN), vec!["Search"]);
+        assert!(closest(&els, &Selector::any("Settings"), SCREEN).is_empty(), "nothing alike: nothing to suggest");
+        assert!(closest(&els, &Selector { id: Some("buy".into()), ..Default::default() }, SCREEN).is_empty());
+    }
 
     #[test]
     fn recorded_steps_replay_as_the_same_actions() {

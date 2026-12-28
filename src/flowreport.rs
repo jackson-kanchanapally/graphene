@@ -361,6 +361,7 @@ mod tests {
             fix_prompt_file: None,
             backend: None,
             related: vec![],
+            points: vec![],
             regression: false,
             verification: None,
             source: "graphene".into(),

@@ -54,7 +54,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `checks.slow_screen_ms` | 5000 | A `wait_for` or `assert_visible` whose element takes longer than this to appear is reported as a slow screen, and so is a spinner that keeps turning that long (0 turns both off). A launch slower than 5 s is always reported |
 | `checks.memory_growth_mb` | 150 | Memory growth over a run above this is reported |
 | `flows.dir` | `.graphene/flows` | Where recorded flows are saved |
-| `flows.record` | true | Save AI-driven and plain-English sessions as replayable flows |
+| `flows.record` | true | Save AI-driven and plain-English sessions whose steps all passed as replayable flows |
 | `flows.heal` | true | Heal replayed steps whose element changed, and update the flow file |
 | `flows.setup_dir` | `.graphene/setup` | Where setup flows named by `setup:` are found (also a `setup/` folder next to the flow) |
 | `flows.retry` | true | In a split run (`run --split`), run a failed flow once more, on another device when one is free; if it passes, report it as flaky instead of failed |
@@ -67,7 +67,8 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `ai.provider` | `anthropic` | `anthropic` / `openai` (any OpenAI-compatible endpoint) |
 | `ai.model` | `claude-opus-5-5` | |
 | `ai.base_url` | – | Custom endpoint (e.g. `http://localhost:11434/v1`) |
-| `ai.api_key_env` | – | Env var with the key (default `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`; Anthropic also accepts `ant auth login`) |
+| `ai.api_key_env` | – | Env var with the key (default `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`; see `ai.ant_login`) |
+| `ai.ant_login` | false | Use the token of `ant auth login`. Off by default, so a different `ant` on PATH (Apache Ant) is never run |
 | `ai.effort` | model default | Anthropic effort level |
 | `ai.max_steps` | 40 | |
 | `ai.screenshots` | true | Send screenshots to the model |
@@ -88,7 +89,7 @@ Used by `graphene publish` and `--publish` (see [integrations](integrations.md#t
 | `jira_email` | `JIRA_EMAIL` | Account of the API token in `JIRA_TOKEN` |
 | `slack_webhook_var` | `SLACK_WEBHOOK_URL` | Variable holding the Slack incoming-webhook URL |
 
-Tokens and webhook URLs are never read from `graphene.yaml`: they come from the environment or, on macOS, the Keychain item with service `graphene` and the variable's name as account (`security add-generic-password -U -s graphene -a JIRA_TOKEN -w`).
+Tokens and webhook URLs are never read from `graphene.yaml`: they come from the environment or, on macOS, the Keychain item with service `graphene` and the variable's name as account (`security add-generic-password -U -s graphene -a JIRA_TOKEN -w`). The Figma token of [`match_design`](design.md), needed only for links to Figma (not for its plugin or exported files), is `FIGMA_TOKEN`, found the same way.
 
 ## `report`
 

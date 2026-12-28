@@ -1,0 +1,14 @@
+{
+  "name": "graphene",
+  "id": "graphene-design-to-tests",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma", "dev"],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": ["none"],
+    "devAllowedDomains": ["http://localhost:7357"],
+    "reasoning": "Sends the selected frames to graphene on this computer, which compares the app's screens with them."
+  }
+}

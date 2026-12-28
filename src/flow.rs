@@ -149,6 +149,8 @@ pub enum Action {
         crop: Option<Selector>,
         least: f64,
     },
+    /// The screen looks as its design (a Figma frame) has it: texts, alignment, gaps, sizes, colours.
+    MatchDesign(Box<crate::design::Step>),
     /// Start filming the screen into a file of this name, or stop.
     Record(Option<String>),
     /// Offline when online, and the other way round.
@@ -294,6 +296,15 @@ impl Action {
                 let of = crop.as_ref().map_or_else(|| "the screen".into(), |s| s.describe());
                 format!("Verify {of} looks like {}", path.file_name().unwrap_or_default().to_string_lossy())
             }
+            Action::MatchDesign(d) if d.figma.is_empty() => "Verify the screen matches its design (from Figma)".into(),
+            Action::MatchDesign(d) if crate::design::is_file(&d.figma) => {
+                let name = Path::new(d.figma.trim()).file_name().unwrap_or_default().to_string_lossy().to_string();
+                format!("Verify the screen matches the design ({name})")
+            }
+            Action::MatchDesign(d) => {
+                let node = crate::design::Link::parse(&d.figma).map(|l| l.node).unwrap_or_default();
+                format!("Verify the screen matches the design (Figma {node})")
+            }
             Action::Record(Some(n)) => format!("Start recording \"{n}\""),
             Action::Record(None) => "Stop recording".into(),
             Action::ToggleNetwork => "Switch the network on or off".into(),
@@ -332,6 +343,7 @@ impl Action {
                 | Action::Invalid(..)
                 | Action::ScreenshotOf(..)
                 | Action::SameScreenshot { .. }
+                | Action::MatchDesign(_)
                 | Action::Record(_)
                 | Action::Arguments(_)
         )
@@ -425,6 +437,10 @@ pub struct Flow {
     pub app: Option<String>,
     /// Read from a Maestro file, which graphene runs but does not change.
     pub imported: bool,
+    /// Server calls this test makes fail on purpose (a negative test: an expired coupon, a declined card), by a part
+    /// of their address or of what the server said: `expected_failures: ["/coupons/apply", "Coupon expired"]`.
+    /// Their failures are named in the run as expected, and are no findings.
+    pub expected_failures: Vec<String>,
 }
 
 /// A text field that may also be written as a list (one item per line).
@@ -642,6 +658,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
             crop: get(&val, "crop").map(Selector::from_yaml).transpose()?,
             least: get(&val, "least").and_then(Value::as_f64).unwrap_or(95.0),
         },
+        "match_design" | "compare_design" => Action::MatchDesign(Box::new(crate::design::Step::from_yaml(&val)?)),
         "wait" | "sleep" | "pause" => Action::Wait(parse_ms(&val).unwrap_or(1000)),
         "wait_for" | "wait_until_visible" => Action::WaitFor { target: target_of(&val)?, timeout },
         "assert_visible" | "assert" | "see" | "expect_visible" | "verify" => Action::AssertVisible { target: target_of(&val)?, timeout },
@@ -759,6 +776,10 @@ fn parse_steps(list: &[Value], at: &Place) -> Result<Vec<Action>> {
                 parse_step(&expand(s, &at.vars)).with_context(|| format!("step {}", i + 1))?
             }
         };
+        // A Figma token given to the flow (`env`, `-e`) is the design step's, which reads it when it runs.
+        if let (Action::MatchDesign(d), Some(t)) = (&mut action, at.vars.get(crate::design::TOKEN_VAR)) {
+            d.token = Some(crate::design::Token(t.clone()));
+        }
         // Typing a variable named like a secret (`${APP_PASSWORD}`, `${OTP}`) is masked automatically.
         if let Action::Input { secret, .. } = &mut action {
             *secret |= serde_yaml::to_string(s).is_ok_and(|raw| crate::util::mentions_secret_var(&raw));
@@ -885,6 +906,13 @@ fn parse_at(text: &str, source: Option<&Path>, mut at: Place) -> Result<Flow> {
         source: source.map(Path::to_path_buf),
         setup: get_str(&meta, "setup").filter(|x| !x.trim().is_empty()),
         finally: finally.unwrap_or_default(),
+        expected_failures: match get(&meta, "expected_failures") {
+            Some(Value::Sequence(l)) => {
+                l.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect()
+            }
+            Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+            _ => vec![],
+        },
         ..Default::default()
     })
 }
@@ -1165,6 +1193,17 @@ pub fn matching(dir: &Path, what: &str) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_names_the_failures_it_makes_on_purpose() {
+        let f =
+            parse_flow("name: Old coupon\nexpected_failures: [\"/coupons/apply\", \" \", \"Coupon expired\"]\nsteps:\n  - launch\n", None)
+                .unwrap();
+        assert_eq!(f.expected_failures, ["/coupons/apply", "Coupon expired"]);
+        let one = parse_flow("name: One\nexpected_failures: /orders\nsteps:\n  - launch\n", None).unwrap();
+        assert_eq!(one.expected_failures, ["/orders"]);
+        assert!(parse_flow("name: None\nsteps:\n  - launch\n", None).unwrap().expected_failures.is_empty());
+    }
 
     #[test]
     fn tests_are_asked_for_by_name() {

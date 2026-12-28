@@ -2,6 +2,20 @@
 
 A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. `graphene run login` runs the saved flow `login.yaml`, `graphene run all` every one, and `graphene run` lists them. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Maestro flow files run too: see [Running Maestro flows](compatible-flows.md).
 
+## Failures a test makes on purpose
+
+A negative test makes the server refuse something: a coupon that has expired, a declined card. Name those calls by
+a part of their address, or of what the server said, and their failures are named in the run as expected instead of
+being reported as issues:
+
+```yaml
+name: An expired coupon is refused
+expected_failures: ["/coupons/apply"]   # or the server's words: ["Coupon expired"]
+steps: [...]
+```
+
+Only failures are left out: a slow answer is still reported, and so is a failure of any other call.
+
 ## Test-case fields
 
 Each flow is one row of the **Test Cases** sheet in `graphene-results.xlsx`. These optional keys fill its columns:
@@ -50,7 +64,7 @@ Anywhere a step targets an element:
 | install | `- install: app/build/app.apk` |
 | tap | `- tap: "Sign in"` |
 | long_press | `- long_press: { id: message }` |
-| input / type | `- type: "hello"` (focused field) · `- input: { into: "Email", text: "a@b.c", clear: true, enter: false }` · `secret: true` masks the text |
+| input / type | `- type: "hello"` (the focused field, else the only field on the screen) · `- input: { into: "Email", text: "a@b.c", clear: true, enter: false }` · `secret: true` masks the text |
 | keypad | `- keypad: "${APP_PIN}"` taps each key on an on-screen keypad (PIN pads, calculators). `- keypad: { keys: "${APP_PIN}", submit: true }` then taps the pad's submit key, the labelled key right of "0" (DONE, CHECK, PAY…) |
 | swipe | `- swipe: up` (finger direction) · `- swipe: { from: "50%,80%", to: "50%,20%", duration: 300 }` |
 | scroll | `- scroll: down` (content direction) |
@@ -64,6 +78,7 @@ Anywhere a step targets an element:
 | expect_api | `- expect_api: { url_contains: /login, method: POST, status: 200 }` |
 | check_ui | `- check_ui` (runs every UI check now, even on a screen already checked) |
 | screenshot | `- screenshot: "cart with 2 items"` |
+| match_design | `- match_design` (the closest of the screens sent from Figma with graphene's plugin, `graphene figma`), `- match_design: designs/home.svg` (one frame exported as SVG), or a link to a frame · `{ figma: …, dark: …, ignore: ["Jane Doe"], strict: true }`. Names every place the screen differs from its Figma design: texts, places, sizes, colours, and fonts on the web. Free, no token: [Comparing screens with their design](design.md) |
 | compare_screenshot | `- compare_screenshot: shots/home.png` · `{ path: shots/total.png, crop: { id: total }, least: 98 }` (percent that must look the same, 95 unless said). `graphene run … --update-screenshots` takes the pictures |
 | start_recording / stop_recording | `- start_recording: checkout` films until `- stop_recording` or the end of the flow |
 | open_link | `- open_link: "myapp://orders/42"` · web: `- open_link: /orders/42` or a whole address |
@@ -142,7 +157,7 @@ On failure the remaining steps are skipped (marked `skipped`), unless `continue_
 
 ## Recorded flows
 
-When an AI drives graphene over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes: `.graphene/flows/<feature>.yaml` (or the run name). The next run is `graphene run .graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
+When an AI drives graphene over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes with every step passed: `.graphene/flows/<feature>.yaml` (or the run name). A session with a failed step is kept only in its run folder, as `recorded-flow.yaml`. The next run is `graphene run .graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
 
 - Each tapped element is saved by a selector that finds it again: its id and text together when it has both, otherwise its text or description. One without a label is saved by the text beside it (`{ class: Button, left_of: { contains: "Remember me" } }`), and only where there is none by its position. Text with digits (amounts, counts, dates) is left out when there is an id.
 - Text typed from a variable is saved as the variable (`${APP_PIN}`), never its value. A secret typed without a variable is saved as `${APP_SECRET}`, and a keypad entry as `${APP_PIN}`. The file's header says which to set.

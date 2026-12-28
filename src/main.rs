@@ -11,10 +11,13 @@ mod compare;
 mod compat;
 mod config;
 mod coverage;
+mod design;
+mod design_svg;
 mod device;
 mod evidence;
 mod explore;
 mod expr;
+mod figma;
 mod findings;
 mod flow;
 mod flowreport;
@@ -328,13 +331,23 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Get designs from Figma, free: set up graphene's Figma plugin, then keep the frames it sends for `match_design`
+    Figma {
+        /// (For tests: the plugin itself sends to 7357.)
+        #[arg(long, default_value_t = figma::PORT, hide = true)]
+        port: u16,
+        /// Stop after the first design
+        #[arg(long, hide = true)]
+        once: bool,
+    },
     /// Run the MCP server on stdio (used by AI harnesses)
     Mcp,
 }
 
 fn main() {
+    util::keep_output();
     // ring keeps the binary small and needs no C toolchain (aws-lc-rs would).
-    #[cfg(any(feature = "ai", feature = "proxy", feature = "js"))]
+    #[cfg(any(feature = "ai", feature = "proxy", feature = "js", feature = "design"))]
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
@@ -459,7 +472,7 @@ fn print_summary(
             .iter()
             .map(|f| json!({
                 "id": f.id, "severity": f.severity, "category": f.category, "owner": f.owner, "title": f.title,
-                "step": f.step, "has_fix_prompt": f.fix_prompt.is_some(), "details": format!("graphene results {} --run {}", f.id, dir.display()),
+                "step": f.step, "points": f.points, "has_fix_prompt": f.fix_prompt.is_some(), "details": format!("graphene results {} --run {}", f.id, dir.display()),
                 "backend_logs": f.backend.as_ref().map(|b| json!({"request": b.request_file, "response": b.response_file, "curl": b.curl_file})),
                 "evidence": f.evidence,
             }))
@@ -495,28 +508,18 @@ fn print_summary(
         "error" => "⚠️",
         _ => "❌",
     };
+    let tests = test_names(data);
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let ran = if tests.is_empty() { String::new() } else { format!("{}, ", count(tests.len(), "test")) };
     eprintln!(
-        "{icon} {} — {} steps, {} findings ({:.1}s)",
+        "{icon} {} — {ran}{}, {} ({:.1}s)",
         data.meta.status.to_uppercase(),
-        data.steps.len(),
-        data.findings.len(),
+        count(data.steps.len(), "step"),
+        count(data.findings.len(), "finding"),
         data.meta.duration_ms as f64 / 1000.0
     );
-    let mut fs: Vec<&findings::Finding> = data.findings.iter().collect();
-    fs.sort_by_key(|f| (f.severity, f.id.clone()));
-    for f in fs {
-        let extra = match (&f.backend, &f.fix_prompt_file) {
-            (Some(b), _) if f.owner == findings::Owner::Backend => format!("  → logs: {}", b.request_file),
-            (_, Some(p)) => format!("  → fix prompt: {p}"),
-            _ if f.fix_prompt.is_some() => format!("  → fix prompt: graphene results {}", f.id),
-            _ => String::new(),
-        };
-        let owner = if f.owner == findings::Owner::Backend { "BACKEND".to_string() } else { f.owner.as_str().to_string() };
-        let new = if f.regression { " 🆕 regression" } else { "" };
-        eprintln!("  {} {:<8} {:<8} {}{}{}", f.id, f.severity.as_str(), owner, f.title, new, extra);
-    }
     for n in flow_notes(data) {
-        eprintln!("\n{n}");
+        eprintln!("{n}");
     }
     if !data.meta.stuck.is_empty() {
         eprintln!("\n{} flow step(s) could not find their element; the run went on without them:", data.meta.stuck.len());
@@ -528,19 +531,48 @@ fn print_summary(
         eprintln!("\n{n}");
     }
     if let Some(g) = coverage::after_run(dir) {
-        eprintln!("\n{g}");
+        eprintln!("\n{}", ui::plain_step(&g));
+    }
+    // (The findings last, where the eye ends: by test, each in plain words.)
+    let list = findings::by_test(&data.findings, &tests);
+    if !list.is_empty() {
+        eprintln!("\n{}", list.trim_end());
     }
     eprintln!();
-    if let Some(b) = book {
-        eprintln!("results:  {}", b.display());
+    next_steps(&data.findings, book, dir, pdf);
+}
+
+/// The tests a run ran, by name, in order.
+pub(crate) fn test_names(data: &RunData) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for r in &data.meta.flow_runs {
+        if !names.contains(&r.name) {
+            names.push(r.name.clone());
+        }
     }
-    eprintln!("run:      {}", dir.display());
-    eprintln!("details:  graphene results [GF-xxx]");
+    names
+}
+
+/// Where to look next: one finding in full, the workbook, the run's folder.
+pub(crate) fn next_steps(
+    findings: &[findings::Finding],
+    book: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    pdf: Option<&std::path::Path>,
+) {
+    let worst = findings.iter().min_by_key(|f| (f.severity, f.id.clone()));
+    if let Some(f) = worst {
+        eprintln!("One finding in full, with its fix prompt:  graphene results {}", f.id);
+    }
+    if let Some(b) = book {
+        eprintln!("Every result (Excel):  {}", b.display());
+    }
+    eprintln!("Run folder:            {}", dir.display());
     if dir.join(analysis::FILE).is_file() {
-        eprintln!("analysis: {}", dir.join(analysis::FILE).display());
+        eprintln!("Analysis:              {}", dir.join(analysis::FILE).display());
     }
     if let Some(p) = pdf {
-        eprintln!("pdf:      {}", p.display());
+        eprintln!("PDF:                   {}", p.display());
     }
 }
 
@@ -998,6 +1030,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Figma { port, once } => figma::serve(&cfg, port, once),
         Cmd::Mcp => {
             mcp::serve(cfg)?;
             Ok(0)
@@ -1111,7 +1144,11 @@ fn doctor(cfg: &Config) -> Result<i32> {
         ok(ai),
         cfg.ai.provider,
         cfg.ai.model,
-        if ai { "" } else { " — optional: `ant auth login` or set ANTHROPIC_API_KEY; not needed when driven from an AI harness" }
+        if ai {
+            ""
+        } else {
+            " — optional: set ANTHROPIC_API_KEY (or `ant auth login` with ai.ant_login: true); not needed when driven from an AI harness"
+        }
     );
     let out = cfg.output_root();
     let writable = std::fs::create_dir_all(&out).is_ok();

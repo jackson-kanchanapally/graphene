@@ -53,6 +53,45 @@ pub struct Selector {
     pub any: Option<String>,
 }
 
+/// A step's description as people read it, without the selectors' syntax: `Tap text="Home"` → `Tap "Home"`,
+/// `class=Switch [1]` → `the 2nd Switch`, `contains="Pay"` → `the one with "Pay"`. For the terminal only:
+/// what is kept of a step (run.json, the workbook) keeps its description.
+pub fn plain_step(desc: &str) -> String {
+    let nth = |n: usize| {
+        let k = n + 1;
+        let end = match (k % 10, k % 100) {
+            (1, x) if x != 11 => "st",
+            (2, x) if x != 12 => "nd",
+            (3, x) if x != 13 => "rd",
+            _ => "th",
+        };
+        format!("{k}{end}")
+    };
+    let mut s = desc.to_string();
+    for (re, with) in
+        [(r#"\b(?:text|desc)="([^"]*)""#, "\"$1\"".to_string()), (r#"\bcontains="([^"]*)""#, "the one with \"$1\"".to_string())]
+    {
+        s = regex_lite::Regex::new(re).map_or(s.clone(), |r| r.replace_all(&s, with.as_str()).into_owned());
+    }
+    // (A kind with its place among those found: "the 2nd Switch".)
+    if let Ok(re) = regex_lite::Regex::new(r"\bclass=(\S+)(?: \[(\d+)\])?") {
+        s = re
+            .replace_all(&s, |c: &regex_lite::Captures| match c.get(2).and_then(|n| n.as_str().parse::<usize>().ok()) {
+                Some(n) => format!("the {} {}", nth(n), &c[1]),
+                None => format!("a {}", &c[1]),
+            })
+            .into_owned();
+    }
+    if let Ok(re) = regex_lite::Regex::new(r" \[(\d+)\]") {
+        s = re
+            .replace_all(&s, |c: &regex_lite::Captures| {
+                format!(" ({} found)", c[1].parse::<usize>().map_or_else(|_| c[1].to_string(), nth))
+            })
+            .into_owned();
+    }
+    s
+}
+
 impl Selector {
     pub fn any(s: &str) -> Self {
         Selector { any: Some(s.to_string()), ..Default::default() }
@@ -516,6 +555,24 @@ pub fn screen_name(els: &[Element]) -> String {
 mod tests {
     use super::*;
     use crate::device::Rect;
+
+    #[test]
+    fn a_step_reads_without_the_selectors_syntax() {
+        let cases = [
+            ("Tap class=Switch [1]", "Tap the 2nd Switch"),
+            ("Tap class=Button", "Tap a Button"),
+            ("Scroll to text=\"Home\"", "Scroll to \"Home\""),
+            ("Verify text=\"Order placed\" is visible", "Verify \"Order placed\" is visible"),
+            ("Tap contains=\"Cart\"", "Tap the one with \"Cart\""),
+            ("Tap desc=\"Close\" [0]", "Tap \"Close\" (1st found)"),
+            ("Tap text=\"Item\" [11]", "Tap \"Item\" (12th found)"),
+            ("Tap \"Add\"", "Tap \"Add\""),
+            ("Wait 3000 ms", "Wait 3000 ms"),
+        ];
+        for (step, plain) in cases {
+            assert_eq!(plain_step(step), plain, "{step}");
+        }
+    }
 
     fn el(text: &str, id: &str, clickable: bool) -> Element {
         Element {

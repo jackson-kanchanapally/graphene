@@ -23,7 +23,7 @@ name = "graphene"
 path = "src/main.rs"
 
 [features]
-default = ["proxy", "ai", "js"]
+default = ["proxy", "ai", "js", "design"]
 # Built-in HTTP(S) MITM proxy used to capture API request/response logs.
 proxy = ["dep:rustls", "dep:rcgen", "dep:webpki-roots"]
 # Built-in AI agent for free-form plain-English scenarios (optional: AI
@@ -31,6 +31,8 @@ proxy = ["dep:rustls", "dep:rcgen", "dep:webpki-roots"]
 ai = ["dep:ureq", "dep:rustls"]
 # JavaScript in Maestro flows (`runScript`, `evalScript`, `${…}` beyond plain names).
 js = ["dep:boa_engine", "dep:ureq", "dep:rustls"]
+# Reading designs from Figma for `match_design`.
+design = ["dep:ureq", "dep:rustls"]
 
 [dependencies]
 anyhow = "1"
@@ -57,4 +59,5 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
-panic = "abort"
+# (No `panic = "abort"`: a call of the MCP server that panics fails alone, and what was changed on the Mac, its
+# proxy settings, is put back when the session is dropped.)

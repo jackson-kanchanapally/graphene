@@ -49,6 +49,8 @@ pub enum Category {
     Api,
     Performance,
     Security,
+    /// The screen differs from its design.
+    Design,
 }
 
 impl Category {
@@ -62,6 +64,7 @@ impl Category {
             Category::Api => "api",
             Category::Performance => "performance",
             Category::Security => "security",
+            Category::Design => "design",
         }
     }
     pub fn parse(s: &str) -> Category {
@@ -73,6 +76,7 @@ impl Category {
             "api" | "network" | "backend" => Category::Api,
             "performance" | "perf" | "slow" => Category::Performance,
             "security" | "privacy" | "leak" => Category::Security,
+            "design" | "figma" => Category::Design,
             _ => Category::Functional,
         }
     }
@@ -90,6 +94,15 @@ pub enum Owner {
 }
 
 impl Owner {
+    /// Who can fix it, in a word for people: the app, the server, or unclear (the app or the test).
+    pub fn who(&self) -> &'static str {
+        match self {
+            Owner::Client => "app",
+            Owner::Backend => "server",
+            Owner::Unknown => "unclear",
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Owner::Client => "client",
@@ -158,6 +171,9 @@ pub struct Finding {
     /// Other findings this one is probably caused by.
     #[serde(default)]
     pub related: Vec<String>,
+    /// What it is made of, one line each, for the end of a run: the places a screen differs from its design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<String>,
     /// Not seen in the previous run of the same test: something in this build broke it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub regression: bool,
@@ -249,11 +265,21 @@ impl Finding {
             fix_prompt_file: None,
             backend: None,
             related: vec![],
+            points: vec![],
             regression: false,
             verification: None,
             source: default_source(),
             key: String::new(),
         }
+    }
+
+    /// A failed step whose element never came on the screen (or that named no field to type into), with no failed API
+    /// call to blame: the test may be what is wrong.
+    pub fn missing_element(&self) -> bool {
+        self.category == Category::Functional
+            && self.owner == Owner::Unknown
+            && self.title.starts_with("Step failed")
+            && crate::session::test_may_be_wrong(&self.description)
     }
 }
 
@@ -370,6 +396,19 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
             let _ = writeln!(p, "- {h}");
         }
     }
+    if f.missing_element() {
+        let _ = writeln!(
+            p,
+            "\n## Task\nThe test looked for an element that was not on the screen, or typed without naming a field. Decide first whether the test or the app is wrong; \
+             do not change the app's code until you know.\n\
+             - If the screen shows something that does what the step means under another text (see \"Did you mean\" and the \
+             visible elements above), the test is wrong: correct that step of the test and leave the app alone.\n\
+             - If the app's code or its requirements say the element should be on this screen, the app is wrong: find why it \
+             is missing and fix it with a minimal change.\n\
+             - If you cannot tell, ask instead of guessing.\nSay which of the two it was, and why."
+        );
+        return p;
+    }
     let task = match f.category {
         Category::Crash | Category::Anr => {
             "Find the root cause of the crash in the client code and fix it. Guard against the failing state rather than swallowing the exception."
@@ -379,6 +418,9 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
         }
         Category::Accessibility => {
             "Fix the accessibility problem (labels, touch target size, contrast) following platform guidelines (Android: contentDescription / 48dp targets; iOS: accessibilityLabel / 44pt targets; web: text, aria-label or alt / 24px targets)."
+        }
+        Category::Design => {
+            "Make the screen match its design: each difference above names the design's value and the app's. Change the app's text, layout, sizes, colours or fonts to the design's values, in the shared style or component where the value comes from rather than on this screen alone. If a difference is the design's mistake, or intended, say so instead of changing the app."
         }
         Category::Ui => {
             "Fix the layout/rendering problem so the screen renders correctly on this device size, without breaking other sizes."
@@ -641,6 +683,69 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
     s
 }
 
+/// The most points of one finding listed at the end of a run; `graphene results <id>` has them all.
+const POINTS_SHOWN: usize = 10;
+
+/// The findings at the end of a run, in plain words: by test, in the order the tests ran, the worst first in each,
+/// with who can fix it and what it is made of (the places a screen differs from its design). `tests` are the names of
+/// the tests that ran, in order. Empty when there are none.
+pub fn by_test(findings: &[Finding], tests: &[String]) -> String {
+    if findings.is_empty() {
+        return String::new();
+    }
+    // (The tests in the order they ran, then any other a finding names, then the findings of no test.)
+    let mut order: Vec<Option<&str>> = vec![];
+    for t in tests {
+        if !order.contains(&Some(t.as_str())) {
+            order.push(Some(t.as_str()));
+        }
+    }
+    let mut by_step: Vec<&Finding> = findings.iter().collect();
+    by_step.sort_by_key(|f| f.step.unwrap_or(usize::MAX));
+    for f in by_step {
+        if !order.contains(&f.flow.as_deref()) {
+            order.push(f.flow.as_deref());
+        }
+    }
+    if let Some(k) = order.iter().position(Option::is_none) {
+        let none = order.remove(k);
+        order.push(none);
+    }
+    let id_width = findings.iter().map(|f| f.id.chars().count()).max().unwrap_or(0);
+    // (Columns: id, severity ("critical"), who can fix it ("unclear"), what it is.)
+    let indent = " ".repeat(2 + id_width + 2 + 8 + 2 + 7 + 2);
+    let mut out = String::from("Findings\n");
+    for test in order {
+        let mut fs: Vec<&Finding> = findings.iter().filter(|f| f.flow.as_deref() == test).collect();
+        if fs.is_empty() {
+            continue;
+        }
+        fs.sort_by_key(|f| (f.severity, f.id.clone()));
+        let _ = writeln!(out, "\n{}", test.unwrap_or("Not in one test"));
+        for f in fs {
+            let who = f.owner.who();
+            let new = if f.regression { "  (new since the last run)" } else { "" };
+            let _ = writeln!(out, "  {:<id_width$}  {:<8}  {:<7}  {}{new}", f.id, f.severity.as_str(), who, f.title);
+            for p in f.points.iter().take(POINTS_SHOWN) {
+                let _ = writeln!(out, "{indent}- {p}");
+            }
+            if f.points.len() > POINTS_SHOWN {
+                let _ = writeln!(out, "{indent}… and {} more: graphene results {}", f.points.len() - POINTS_SHOWN, f.id);
+            }
+            match (&f.backend, &f.fix_prompt_file) {
+                (Some(b), _) if f.owner == Owner::Backend => {
+                    let _ = writeln!(out, "{indent}server logs: {}", b.request_file);
+                }
+                (_, Some(p)) => {
+                    let _ = writeln!(out, "{indent}fix prompt: {p}");
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -657,6 +762,23 @@ mod tests {
         assert!(FindingStore::from_items(st.items.clone()).seen("small-target||Back"));
         st.remove(|_| true);
         assert!(!st.seen("small-target||Back"));
+    }
+
+    #[test]
+    fn a_missing_element_asks_whether_the_test_is_wrong_before_any_fix_of_the_app() {
+        use super::*;
+        let ctx = PromptContext { platform: "web", device: "Chrome", app_id: "http://localhost:3000", source_hits: vec![] };
+        let err = "Step \"Tap \"Add to bag\"\" failed: \"Add to bag\" not found within 8000 ms. Did you mean \"Add to cart\"?";
+        let missing = Finding::new("Step failed: Tap \"Add to bag\"", Severity::High, Category::Functional, Owner::Unknown, err);
+        assert!(missing.missing_element());
+        let p = fix_prompt(&missing, &ctx);
+        assert!(p.contains("Decide first whether the test or the app is wrong"), "{p}");
+        assert!(!p.contains("fix it so the described flow behaves"), "{p}");
+        // A step that failed beside a failed API call keeps its owner and its usual task.
+        let blamed = Finding { owner: Owner::Backend, ..missing.clone() };
+        assert!(!blamed.missing_element());
+        let other = Finding::new("Step failed: Tap \"Pay\"", Severity::High, Category::Functional, Owner::Client, "it crashed");
+        assert!(fix_prompt(&other, &ctx).contains("Find the root cause in the client code"));
     }
 
     #[test]
@@ -705,5 +827,57 @@ mod tests {
     fn needles_from_trace() {
         let t = "java.lang.NullPointerException\n\tat com.x.login.LoginViewModel.submit(LoginViewModel.kt:42)\n\tat android.os.Handler.dispatch(Handler.java:1)";
         assert_eq!(stack_needles(t, "com.x"), vec!["LoginViewModel.kt"]);
+    }
+
+    #[test]
+    fn the_end_of_a_run_lists_findings_by_test_in_plain_words() {
+        let mk = |id: &str, flow: Option<&str>, step: usize, severity: Severity, owner: Owner, title: &str| Finding {
+            id: id.into(),
+            flow: flow.map(Into::into),
+            step: Some(step),
+            ..Finding::new(title, severity, Category::Ui, owner, "x")
+        };
+        let mut design =
+            mk("GF-3", Some("Cart"), 9, Severity::Low, Owner::Client, "Differs in 12 places from the design \"Frame 7\" in Checkout");
+        design.points = (1..=12).map(|k| format!("Text: app \"A{k}\", design \"B{k}\"")).collect();
+        let mut api = mk("GF-2", Some("Cart"), 8, Severity::Medium, Owner::Backend, "API failure: POST /orders");
+        api.backend = Some(BackendEvidence {
+            method: "POST".into(),
+            url: "/orders".into(),
+            status: 500,
+            duration_ms: 10,
+            request_file: "api/GF-2/request.http".into(),
+            response_file: String::new(),
+            curl_file: String::new(),
+            request_excerpt: String::new(),
+            response_excerpt: String::new(),
+        });
+        let mut new = mk("GF-1", Some("Sign in"), 2, Severity::Critical, Owner::Unknown, "Step failed: Tap \"Go\"");
+        new.regression = true;
+        let slow = mk("GF-10", None, 1, Severity::Low, Owner::Client, "Slow app launch");
+        // ("Cart" ran after "Sign in"; the findings come in any order.)
+        let text = by_test(&[design, api, slow, new], &["Sign in".into(), "Cart".into(), "Sign in".into()]);
+        let lines: Vec<&str> = text.lines().collect();
+        let point = |k: usize| format!("{}- Text: app \"A{k}\", design \"B{k}\"", " ".repeat(2 + 5 + 2 + 8 + 2 + 7 + 2));
+        let mut want = vec![
+            "Findings".to_string(),
+            String::new(),
+            "Sign in".into(),
+            "  GF-1   critical  unclear  Step failed: Tap \"Go\"  (new since the last run)".into(),
+            String::new(),
+            "Cart".into(),
+            "  GF-2   medium    server   API failure: POST /orders".into(),
+            format!("{}server logs: api/GF-2/request.http", " ".repeat(28)),
+            "  GF-3   low       app      Differs in 12 places from the design \"Frame 7\" in Checkout".into(),
+        ];
+        want.extend((1..=10).map(point));
+        want.extend([
+            format!("{}… and 2 more: graphene results GF-3", " ".repeat(28)),
+            String::new(),
+            "Not in one test".into(),
+            "  GF-10  low       app      Slow app launch".into(),
+        ]);
+        assert_eq!(lines, want);
+        assert_eq!(by_test(&[], &["Cart".into()]), "", "nothing to list: nothing printed");
     }
 }

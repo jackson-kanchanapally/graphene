@@ -1,0 +1,31 @@
+<svg width="390" height="844" viewBox="0 0 390 844" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Shop home" clip-path="url(#clip0_10_1)">
+<rect width="390" height="844" fill="#FFFFFF"/>
+  <g id="Status bar">
+    <text id="9:41" fill="#222222" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="8" font-weight="400" letter-spacing="0em"><tspan x="20" y="7.760">9:41</tspan></text>
+  </g>
+  <text id="Corner Shop" fill="#222222" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="16" font-weight="400" letter-spacing="0em"><tspan x="16" y="38.520">Corner Shop</tspan></text>
+  <g id="Cart button">
+    <rect x="285.5" y="8.5" width="88" height="47" stroke="#767676"/>
+    <text id="Cart (0)" fill="#000000" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="16" font-weight="400" letter-spacing="0em"><tspan x="302" y="38.520">Cart (0)</tspan></text>
+  </g>
+  <text id="Our range" fill="#222222" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="32" font-weight="700" letter-spacing="0em"><tspan x="16" y="138.040">Our range</tspan></text>
+  <text id="Search" fill="#222222" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="16" font-weight="400" letter-spacing="0em"><tspan x="16" y="190.520">Search</tspan></text>
+  <g id="Search field">
+    <rect x="16.5" y="196.5" width="357" height="47" stroke="#767676"/>
+    <text id="Search" fill="#757575" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="16" font-weight="400" letter-spacing="0em"><tspan x="30" y="226.520">Search</tspan></text>
+  </g>
+  <text id="Desk lamp" fill="#1565C0" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="16" font-weight="700" letter-spacing="0em"><tspan x="16" y="286.520">Desk lamp</tspan></text>
+  <text id="$49.00" fill="#222222" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="16" font-weight="400" letter-spacing="0em"><tspan x="193" y="286.520">$49.00</tspan></text>
+  <g id="Add button">
+    <rect x="261" y="260" width="113" height="40" fill="#EFEFEF"/>
+    <rect x="261.5" y="260.5" width="112" height="39" stroke="#767676"/>
+    <text id="Add to cart" fill="#000000" xml:space="preserve" style="white-space: pre" font-family="system-ui" font-size="16" font-weight="400" letter-spacing="0em"><tspan x="275" y="286.520">Add to cart</tspan></text>
+  </g>
+</g>
+<defs>
+<clipPath id="clip0_10_1">
+<rect width="390" height="844" fill="white"/>
+</clipPath>
+</defs>
+</svg>

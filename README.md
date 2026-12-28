@@ -167,7 +167,7 @@ Feature: Checkout
 5. Verify "Added" is shown
 ```
 
-Plain-English tests are also saved as YAML flows in `.graphene/flows/`, ready to run again.
+A plain-English test that passes is also saved as a YAML flow in `.graphene/flows/`, ready to run again.
 
 ### 2. Write a YAML flow
 
@@ -405,6 +405,7 @@ Each run's screenshots, API logs and `junit.xml` are in `.graphene/runs/<date>-<
 | **Conditions** | Offline, slow 3G, injected server errors, dark mode, largest text, landscape |
 | **Security** | Secrets and card numbers in logs, plain HTTP, tokens in URLs |
 | **Web pages** | JavaScript errors, missing files, images that do not load, pages wider than the window |
+| **Design** | Where a screen differs from its Figma design: texts, alignment, margins, sizes, gaps, colours, and fonts on the web. graphene's free Figma plugin sends every screen at once, and each step finds its own frame ([`match_design`](docs/design.md)) |
 | **Regressions** | New issues, steps that now fail, slower screens, API responses that changed shape |
 
 ## What is not tested yet
@@ -469,6 +470,7 @@ This is our own measurement, and your app and computer will give other numbers. 
 | `graphene explore` | Taps through the app by itself | No |
 | `graphene inspect` | Lists what is on the screen | No |
 | `graphene coverage` | Says what of a feature has no test yet | No |
+| `graphene figma` | Sets up graphene's Figma plugin and keeps the screens it sends, for `match_design` (free) | No |
 | `graphene rules` | Shows what is right by your rules, adds one (`--add "…"`), and asks you to approve or correct the open ones | No |
 | `graphene results` | Shows the last run's issues | No |
 | `graphene verify GF-…` | Checks whether an issue is fixed | No |
@@ -500,6 +502,7 @@ This is our own measurement, and your app and computer will give other numbers. 
 
 - [Testing web apps](docs/web.md)
 - [All flow steps](docs/flows.md)
+- [Comparing screens with their Figma design](docs/design.md)
 - [Running Maestro tests](docs/compatible-flows.md)
 - [Every setting](docs/configuration.md)
 - [AI agents, CI and team tools](docs/integrations.md)

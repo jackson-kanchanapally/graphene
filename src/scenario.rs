@@ -31,6 +31,15 @@ impl Compiled {
     pub fn unresolved(&self) -> Vec<&str> {
         self.clauses.iter().filter(|c| c.action.is_none()).map(|c| c.text.as_str()).collect()
     }
+    /// Why a sentence's Figma link can't be compared with ("… is not a link to a Figma frame"): AI could not
+    /// mend a link either, so this is said instead of asking for it.
+    pub fn bad_figma_link(&self) -> Option<String> {
+        self.unresolved().into_iter().find_map(|c| {
+            let at = c.to_lowercase().find("https://")?;
+            let url = c[at..].split_whitespace().next()?.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+            url.contains("figma.com/").then(|| crate::design::Link::parse(url).err().map(|e| format!("\"{c}\": {e:#}")))?
+        })
+    }
     pub fn actions(&self) -> Vec<Action> {
         self.clauses.iter().filter_map(|c| c.action.clone()).collect()
     }
@@ -99,10 +108,40 @@ const VERBS: &[&str] = &[
     "choose",
     "pick",
     "visit",
+    "search",
+    "make",
+    "hit",
+    "toggle",
+    "navigate",
+    "write",
+    "put",
+    "populate",
+    "kill",
+    "quit",
+    "pause",
+    "sleep",
+    "screenshot",
 ];
 
-/// Regex split that never cuts inside quoted strings.
-fn split_outside_quotes(line: &str, re: &Regex) -> Vec<String> {
+/// Words that begin a step and are also common in a screen's text ("Start date", "Set up", "Back"): no reason to
+/// split a sentence after a comma, but one that follows a comma is likely a step [`split`] left joined to another.
+const AMBIGUOUS_VERBS: &[&str] = &["start", "run", "stop", "set", "back", "move", "input", "long", "i", "should"];
+
+/// A clause that still holds a step after a comma or semicolon outside quotes: "open the app, start the
+/// timer". Compiling it as one step would do one of the two and drop the other without a word (or pick a quoted text
+/// out of the middle of it and tap that), so it is left for a person or an AI to say more plainly.
+fn holds_another_step(clause: &str) -> bool {
+    static SEP: OnceLock<Regex> = OnceLock::new();
+    let sep = SEP.get_or_init(|| Regex::new(r"[,;]\s*").unwrap());
+    let quoted = quoted_bytes(clause);
+    sep.find_iter(clause).filter(|m| !quoted[m.start()]).any(|m| {
+        let next = clause[m.end()..].split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        VERBS.contains(&next.as_str()) || AMBIGUOUS_VERBS.contains(&next.as_str())
+    })
+}
+
+/// For each byte of `line`: is it inside a quoted string? (An apostrophe in a word, "don't", opens none.)
+fn quoted_bytes(line: &str) -> Vec<bool> {
     let mut quoted = vec![false; line.len() + 1];
     let mut q: Option<char> = None;
     for (i, c) in line.char_indices() {
@@ -113,6 +152,12 @@ fn split_outside_quotes(line: &str, re: &Regex) -> Vec<String> {
         }
         quoted[i..i + c.len_utf8()].fill(q.is_some());
     }
+    quoted
+}
+
+/// Regex split that never cuts inside quoted strings.
+fn split_outside_quotes(line: &str, re: &Regex) -> Vec<String> {
+    let quoted = quoted_bytes(line);
     let mut parts = vec![];
     let mut last = 0;
     for m in re.find_iter(line) {
@@ -181,6 +226,16 @@ fn rules() -> &'static Vec<Rule> {
             r(r"(?:go\s+back|navigate\s+back|press\s+(?:the\s+)?back(?:\s+button)?|back)", |_| Some(Action::Press(Key::Back))),
             r(r"(?:go\s+(?:to\s+(?:the\s+)?)?home(?:\s+screen)?|press\s+home)", |_| Some(Action::Press(Key::Home))),
             r(r"(?:press|hit|tap)\s+(?:the\s+)?(?:enter|return|submit|done)(?:\s+key)?", |_| Some(Action::Press(Key::Enter))),
+            // "check the screen matches the design https://www.figma.com/design/…"
+            r(r"(?:verify|check|confirm|ensure|assert|make sure|compare)\b.*?(https://(?:www\.)?figma\.com/\S+|\S+\.svg[.,;:!?)']*)", |c| {
+                // (Not the full stop or comma the sentence puts after the link.)
+                let url = unquote(&c[1]).trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']).to_string();
+                Some(Action::MatchDesign(Box::new(crate::design::Step::from_yaml(&serde_yaml::Value::String(url)).ok()?)))
+            }),
+            // "check the screen matches the design": the closest of the frames sent from Figma with the graphene plugin
+            r(r"(?:verify|check|confirm|ensure|assert|make sure|compare)\s+(?:that\s+)?(?:the\s+|this\s+)?(?:screen|page|ui|layout)\s+(?:matches|match|looks like|is like|follows|with|to|against)\s+(?:the\s+|its\s+)?(?:figma(?:\s+design)?|(?:figma\s+)?designs?(?:\s+(?:in|from|on)\s+figma)?)", |_| {
+                Some(Action::MatchDesign(Box::new(crate::design::Step::from_yaml(&serde_yaml::Value::Null).ok()?)))
+            }),
             r(r"(?:take\s+(?:a\s+)?)?screenshot(?:\s+(?:of|named|called)\s+(.+))?", |c| Some(Action::Screenshot(c.get(1).map(|m| unquote(m.as_str()))))),
             r(r"(?:open|visit|go to)\s+(?:the\s+)?(?:deep\s*link|link|url|page|address)\s+(\S*[/:.]\S*)", |c| Some(Action::OpenLink(unquote(&c[1])))),
             r(r"(?:open|visit|go to|navigate to)\s+(https?://\S+|/\S*)", |c| Some(Action::OpenLink(unquote(&c[1])))),
@@ -241,11 +296,21 @@ pub fn compile_clause(text: &str) -> Option<Action> {
             }
         }
     }
+    if holds_another_step(t) {
+        return None;
+    }
+    // A sentence with a Figma link or a design file is a comparison with that design, or nothing: never a tap on its
+    // words.
+    let lower = t.to_lowercase();
+    let figma = lower.contains("figma.com/") || lower.contains(".svg");
     for rule in rules() {
         if let Some(c) = rule.re.captures(t) {
             if let Some(a) = (rule.build)(&c) {
                 if let Action::Wait(0) = a {
                     continue;
+                }
+                if figma && !matches!(a, Action::MatchDesign(_)) {
+                    return None;
                 }
                 return Some(a);
             }
@@ -384,6 +449,57 @@ mod tests {
         assert!(matches!(one("verify no errors are shown"), Action::CheckUi));
         assert!(matches!(one("check that the API /login returns 200"), Action::ExpectApi { status: Some(200), .. }));
         assert!(matches!(one("tap: Login"), Action::Tap(_)));
+    }
+
+    #[test]
+    fn a_figma_link_compares_the_screen_with_its_design() {
+        let url = "https://www.figma.com/design/AbC123/My-App?node-id=12-345";
+        for said in [
+            format!("check the screen matches the design {url}"),
+            format!("compare the page with {url}."),
+            format!("verify it looks like ({url})"),
+        ] {
+            match compile_clause(&said) {
+                Some(Action::MatchDesign(d)) => assert_eq!(d.figma, url),
+                other => panic!("{said}: {other:?}"),
+            }
+        }
+        match compile_clause("check the screen matches the design designs/home.svg.") {
+            Some(Action::MatchDesign(d)) => assert_eq!(d.figma, "designs/home.svg"),
+            other => panic!("{other:?}"),
+        }
+        // No link: the frames sent from Figma with the graphene plugin.
+        for s in ["check the screen matches the design", "verify that the page matches its Figma design", "compare the screen with figma"] {
+            match compile_clause(s) {
+                Some(Action::MatchDesign(d)) => assert_eq!(d.figma, "", "{s}"),
+                other => panic!("{s}: {other:?}"),
+            }
+        }
+        // A link that is not to a frame (copied wrong, or with "…" in it) is not a tap on the sentence's words.
+        assert!(compile_clause("check the screen matches the design https://www.figma.com/design/…?node-id=1-2").is_none());
+        assert!(compile_clause("check https://www.figma.com/design/AbC123/My-App").is_none());
+        let c = compile("open the app, check the screen matches the design https://www.figma.com/design/…?node-id=1-2.");
+        assert!(c.bad_figma_link().is_some_and(|e| e.contains("is not a link to a Figma frame")), "{:?}", c.bad_figma_link());
+    }
+
+    #[test]
+    fn a_step_after_a_comma_is_never_swallowed_by_the_one_before() {
+        // "search" was not known to start a step: "open the app, search for 'mug'" stayed one clause, and the tap rule
+        // tapped the quoted "mug" out of its middle. The search was never made, and the test passed.
+        assert_eq!(
+            split("open the app, search for 'mug' and verify 'Coffee mug' is shown"),
+            vec!["open the app", "search for 'mug'", "verify 'Coffee mug' is shown"]
+        );
+        assert!(matches!(one("search for 'mug'"), Action::Input { target: None, enter: true, .. }));
+        // ("make sure" would have checked "Welcome" and skipped the tap.)
+        assert_eq!(split("tap 'Login', make sure 'Welcome' is shown"), vec!["tap 'Login'", "make sure 'Welcome' is shown"]);
+        // A word that starts a step and is also common on screens is not split at, but not compiled as one step either.
+        assert_eq!(split("open the app, start the timer"), vec!["open the app, start the timer"]);
+        assert!(compile_clause("open the app, start the timer").is_none());
+        assert!(compile_clause("tap 'Save', set Email to 'a@b.c'").is_none());
+        // A comma that only lists texts, or is quoted, is no second step.
+        assert!(matches!(one("Verify Apples, Pears is shown"), Action::AssertVisible { .. }));
+        assert!(matches!(one("tap 'Save, then set up'"), Action::Tap(_)));
     }
 
     #[test]

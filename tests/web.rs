@@ -3,9 +3,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 fn graphene(dir: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_graphene")).args(args).current_dir(dir).output().expect("graphene runs");
+    graphene_with(dir, args, &[])
+}
+
+fn graphene_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphene"));
+    cmd.args(args).current_dir(dir).envs(env.iter().copied());
+    // (Until its output ends, which a program that graphene leaves behind must not prevent.)
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(cmd.output()));
+    let out = result.recv_timeout(Duration::from_secs(240)).unwrap_or_else(|_| panic!("graphene {args:?} did not end"));
+    let out = out.expect("graphene runs");
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     (out.status.code().unwrap_or(-1), text)
 }
@@ -85,4 +96,438 @@ fn a_rule_finds_what_the_code_gets_wrong() {
     std::fs::write(dir.join("index.html"), page.replace("products[i][1] * n, 0)", "products[i][1] * n, 1)")).unwrap();
     let (code, text) = graphene(&dir, &["run", "cart", "--require-confirmed"]);
     assert!(code == 1 && text.contains("Step failed: Verify \"Total $101.00\" is visible"), "{text}");
+}
+
+/// A plain-English test does every step it says, a typo in it is not called a bug of the app, and only a test that
+/// passed is kept as a flow.
+#[test]
+fn a_plain_english_test_does_what_it_says_and_is_kept_once_it_passes() {
+    let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join("shop-english"));
+    let Some(dir) = shop("english") else { return };
+    let flows = || std::fs::read_dir(dir.join("flows")).unwrap().count();
+    let before = flows();
+
+    let (code, text) = graphene(&dir, &["test", "open the app, tap 'Add to bag'"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("Did you mean \"Add to cart\"?") && text.contains(" high, unclear: "), "{text}");
+    let (code, text) = graphene(&dir, &["test", "open the app, tap 'Cart (0)' and verify 'Order history' is shown"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("Not saved to flows: a step failed"), "{text}");
+    assert_eq!(flows(), before, "a failed test is not kept");
+
+    // "search" once did not start a step: "mug" was tapped out of "open the app, search for 'mug'", nothing was searched.
+    let (code, text) = graphene(&dir, &["test", "open the app, search for 'mug' and verify 'Desk lamp' is not shown"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Type \"mug\"") && text.contains("Saved this session as a replayable flow"), "{text}");
+    assert_eq!(flows(), before + 1);
+}
+
+/// Figma on this computer: it answers every frame with the design in tests/design, for the token "test-token", and
+/// counts the frames it was asked for. Frame 10:2 is the same design in dark. To the token "spent" it says to wait, as
+/// to a View seat's.
+fn fake_figma() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", server.local_addr().unwrap());
+    let design = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/design/shop-home.json")).unwrap();
+    let mut dark: serde_json::Value = serde_json::from_slice(&design).unwrap();
+    let mut frame = dark["nodes"]["10:1"].take();
+    frame["document"]["id"] = "10:2".into();
+    frame["document"]["fills"][0]["color"] = serde_json::json!({"r": 0.07, "g": 0.07, "b": 0.07, "a": 1});
+    dark["nodes"] = serde_json::json!({ "10:2": frame });
+    let dark = serde_json::to_vec(&dark).unwrap();
+    let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked_for = frames.clone();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    std::thread::spawn(move || {
+        for mut c in server.incoming().flatten() {
+            let mut asked = Vec::new();
+            let mut buf = [0; 4096];
+            while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => asked.extend_from_slice(&buf[..n]),
+                }
+            }
+            let asked = String::from_utf8_lossy(&asked).to_lowercase();
+            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut extra = "";
+            let (status, body) = if asked.contains("x-figma-token: spent\r\n") {
+                extra = "Retry-After: 396594\r\nX-Figma-Rate-Limit-Type: low\r\n";
+                ("429 Too Many Requests", br#"{"status":429,"err":"Rate limit exceeded"}"#.to_vec())
+            } else if !asked.contains("x-figma-token: test-token\r\n") {
+                ("403 Forbidden", br#"{"status":403,"err":"Invalid token"}"#.to_vec())
+            } else if asked.starts_with("get /v1/files/testfile/meta") {
+                ("200 OK", br#"{"file":{"name":"Shop","version":"7"}}"#.to_vec())
+            } else if asked.starts_with("get /v1/files/") {
+                asked_for.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ("200 OK", if asked.contains("ids=10:2") { dark.clone() } else { design.clone() })
+            } else {
+                ("200 OK", br#"{"images":{}}"#.to_vec())
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = c.write_all(head.as_bytes()).and_then(|()| c.write_all(&body));
+        }
+    });
+    (at, frames, calls)
+}
+
+/// A screen is compared with its Figma frame: every place it differs is named, and nothing else.
+#[test]
+fn a_screen_that_differs_from_its_design_is_reported_place_by_place() {
+    let Some(dir) = shop("design") else { return };
+    let _ = std::fs::remove_dir_all(dir.join(".graphene/designs"));
+    std::fs::write(
+        dir.join("flows/home-design.yaml"),
+        r#"name: Home looks as designed
+steps:
+  - launch
+  - match_design:
+      figma: "https://www.figma.com/design/TESTFILE/Shop?node-id=10-1"
+      ignore: ["/^\\$\\d/", "Wool blanket", "Coffee mug", "Notebook", "Plant pot"]
+"#,
+    )
+    .unwrap();
+    let (api, frames, calls) = fake_figma();
+    let run = |token: &str| {
+        graphene_with(&dir, &["run", "home-design", "-d", "chrome-phone"], &[("GRAPHENE_FIGMA_API", &api), ("FIGMA_TOKEN", token)])
+    };
+
+    let (code, text) = run("wrong");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("the design could not be read: Figma refused the token (403)") && text.contains(" high, unclear: "), "{text}");
+
+    let (code, text) = run("test-token");
+    assert_eq!(code, 0, "{text}");
+    let found = design_points(&text);
+    assert_eq!(
+        found,
+        [
+            "Text: app \"Our products\", design \"Our range\"",
+            "Font weight of \"Corner Shop\": app 700, design 400",
+            "Text colour of \"Desk lamp\": app #222222, design #1565C0",
+            "Height of \"Add to cart\": app 48 pt, design 40 pt",
+        ],
+        "{text}"
+    );
+    assert!(text.contains("PASSED_WITH_ISSUES") && text.contains("Differs in 4 places from the design \"Shop home\""), "{text}");
+
+    // Figma is not asked again for a while: a wrong token now changes nothing.
+    let (code, again) = run("wrong");
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(design_points(&again).len(), 4, "{again}");
+
+    // Later, the frame is read again only when the file changed: its version says it did not.
+    let kept = dir.join(".graphene/designs/TESTFILE_10-1.json");
+    let stale = || {
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().append(true).open(&kept).unwrap().set_modified(hour_ago).unwrap();
+    };
+    stale();
+    let read = frames.load(std::sync::atomic::Ordering::SeqCst);
+    let (code, text) = run("test-token");
+    assert_eq!((code, frames.load(std::sync::atomic::Ordering::SeqCst)), (0, read), "{text}");
+
+    // When Figma allows no more reads, the design kept is used, and the run says for how long.
+    stale();
+    let (code, text) = run("spent");
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(design_points(&text).len(), 4, "{text}");
+    let runs = std::fs::read_dir(dir.join(".graphene/runs")).unwrap().flatten().map(|e| e.path());
+    let saved = std::fs::read_to_string(runs.max().unwrap().join("run.json")).unwrap();
+    assert!(saved.contains("no more reads with this token for 5 days") && saved.contains("View or Collab seat"), "{saved}");
+
+    // Until then Figma is not asked at all, and the run still says why.
+    stale();
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    let (code, text) = run("spent");
+    assert_eq!((code, calls.load(std::sync::atomic::Ordering::SeqCst)), (0, before), "{text}");
+    assert!(text.contains("no more reads with this token for 5 days"), "{text}");
+    // Another token is not made to wait.
+    stale();
+    let (code, text) = run("test-token");
+    assert!(code == 0 && calls.load(std::sync::atomic::Ordering::SeqCst) > before && !text.contains("no more reads"), "{text}");
+}
+
+/// In dark mode the dark frame is compared; with `strict` the step fails, with one issue; a token the flow is given is
+/// used before the one of the environment.
+#[test]
+fn in_dark_mode_the_dark_design_is_compared_and_strict_fails_the_step() {
+    let Some(dir) = shop("design-dark") else { return };
+    let _ = std::fs::remove_dir_all(dir.join(".graphene/designs"));
+    std::fs::write(
+        dir.join("flows/home-dark.yaml"),
+        r#"name: Home in dark
+env: { FIGMA_TOKEN: test-token }
+steps:
+  - launch
+  - device: dark
+  - match_design:
+      figma: "https://www.figma.com/design/TESTFILE/Shop?node-id=10-1"
+      dark: "https://www.figma.com/design/TESTFILE/Shop?node-id=10-2"
+      ignore: ["/^\\$\\d/", "Wool blanket", "Coffee mug", "Notebook", "Plant pot"]
+      strict: true
+"#,
+    )
+    .unwrap();
+    let (api, _, _) = fake_figma();
+    let (code, text) =
+        graphene_with(&dir, &["run", "home-dark", "-d", "chrome-phone"], &[("GRAPHENE_FIGMA_API", &api), ("FIGMA_TOKEN", "wrong")]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("(dark mode: compared with frame 10:2)"), "{text}");
+    assert!(
+        design_points(&text)
+            .iter()
+            .any(|p| *p == "Background: app #FEFEFE, design #121212" || *p == "Background: app #FFFFFF, design #121212"),
+        "{text}"
+    );
+    assert_eq!(design_points(&text).len(), 5, "{text}");
+    assert!(text.contains("Differs in 5 places from the design \"Shop home\""), "{text}");
+    assert!(!text.contains("Step failed: Verify the screen matches"), "one issue, not two: {text}");
+}
+
+/// Colours, corners and borders are read where the page draws them: inside a shadow root, and in a frame of the same
+/// page. (A transparent background, `rgba(0, 0, 0, 0.0)`, is no colour.)
+#[test]
+fn styles_are_read_through_shadow_roots_and_frames() {
+    let Some(dir) = shop("design-styles") else { return };
+    let _ = std::fs::remove_dir_all(dir.join(".graphene/designs"));
+    std::fs::write(
+        dir.join("index.html"),
+        r#"<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>
+body { margin: 0; font: 16px Arial, sans-serif; background: #fff }
+.cover { position: fixed; top: 0; left: 0; right: 0; height: 40px; background: rgba(0, 0, 0, 0.0) }
+</style></head><body>
+<h1 style="margin: 60px 16px 0; font-size: 24px; color: #222">Styles</h1>
+<fancy-button></fancy-button>
+<iframe srcdoc="<p style='margin: 8px 16px; color: rgb(21, 101, 192); font: 16px Arial'>In a frame</p>" style="border: 0; width: 100%; height: 60px"></iframe>
+<button style="display: block; appearance: none; margin: 0 16px; width: 200px; height: 40px; border: 0;
+  border-bottom: 2px solid #c80000; border-radius: 0 12px 12px 0; background: #fff; color: #000; font: 16px Arial">Underlined</button>
+<div class="cover"></div>
+<script>
+customElements.define('fancy-button', class extends HTMLElement { connectedCallback() {
+  this.attachShadow({ mode: 'open' }).innerHTML = `<button style="appearance: none; margin: 16px; width: 200px; height: 48px;
+    border-radius: 8px; border: 2px solid #c80000; background: #ffeb3b; color: #000; font: 16px Arial">Shadow button</button>`;
+} });
+</script></body></html>"#,
+    )
+    .unwrap();
+    // The design: the same, but with round corners of 24, a black border and a red text in the frame.
+    let text = |id: &str, s: &str, x: f64, y: f64, w: f64, h: f64, rgb: [f64; 3], size: f64, weight: f64| {
+        serde_json::json!({"id": id, "type": "TEXT", "name": s, "characters": s,
+            "absoluteBoundingBox": {"x": x, "y": y, "width": w, "height": h},
+            "fills": [{"type": "SOLID", "color": {"r": rgb[0], "g": rgb[1], "b": rgb[2], "a": 1}}],
+            "style": {"fontFamily": "Arial", "fontSize": size, "fontWeight": weight, "textAlignHorizontal": "LEFT"}})
+    };
+    let design = serde_json::json!({"nodes": {"20:1": {"document": {
+    "id": "20:1", "type": "FRAME", "name": "Styles", "absoluteBoundingBox": {"x": 0, "y": 0, "width": 390, "height": 844},
+    "fills": [{"type": "SOLID", "color": {"r": 1, "g": 1, "b": 1, "a": 1}}],
+    "children": [
+        text("20:2", "Styles", 16.0, 65.5, 80.0, 28.0, [0.133, 0.133, 0.133], 24.0, 700.0),
+        {"id": "20:3", "type": "INSTANCE", "name": "Button", "absoluteBoundingBox": {"x": 16, "y": 110, "width": 200, "height": 48},
+         "fills": [{"type": "SOLID", "color": {"r": 1, "g": 0.92, "b": 0.23, "a": 1}}],
+         "strokes": [{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}], "strokeWeight": 2, "cornerRadius": 24,
+         "children": [text("20:4", "Shadow button", 60.0, 124.0, 110.0, 20.0, [0.0, 0.0, 0.0], 16.0, 400.0)]},
+        text("20:5", "In a frame", 24.0, 182.0, 80.0, 20.0, [0.8, 0.0, 0.0], 16.0, 400.0),
+        {"id": "20:6", "type": "FRAME", "name": "Underlined", "absoluteBoundingBox": {"x": 16, "y": 238, "width": 200, "height": 40},
+         "fills": [{"type": "SOLID", "color": {"r": 1, "g": 1, "b": 1, "a": 1}}],
+         "strokes": [{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}],
+         "individualStrokeWeights": {"top": 0, "right": 0, "bottom": 2, "left": 0}, "rectangleCornerRadii": [0, 12, 12, 0],
+         "children": [text("20:7", "Underlined", 72.0, 248.0, 80.0, 20.0, [0.0, 0.0, 0.0], 16.0, 400.0)]}
+    ]}}}});
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let body = serde_json::to_vec(&design).unwrap();
+        for mut c in server.incoming().flatten() {
+            let mut buf = [0; 4096];
+            let _ = c.read(&mut buf);
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = c.write_all(head.as_bytes()).and_then(|()| c.write_all(&body));
+        }
+    });
+    std::fs::write(
+        dir.join("flows/styles.yaml"),
+        "name: Styles\nsteps:\n  - launch\n  - match_design: \"https://www.figma.com/design/TESTFILE/S?node-id=20-1\"\n",
+    )
+    .unwrap();
+    let (code, text) = graphene_with(&dir, &["run", "styles", "-d", "chrome-phone"], &[("GRAPHENE_FIGMA_API", &api), ("FIGMA_TOKEN", "t")]);
+    assert_eq!(code, 0, "{text}");
+    let found = design_points(&text);
+    assert_eq!(
+        found,
+        [
+            "Border of \"Shadow button\": app #C80000, design #000000",
+            "Corner radius of \"Shadow button\": app 8 pt, design 24 pt",
+            "Text colour of \"In a frame\": app #1565C0, design #CC0000",
+            "Border of \"Underlined\": app #C80000, design #000000",
+        ],
+        "{text}"
+    );
+}
+
+/// Free on every Figma plan, without a token: the frame exported as SVG, kept with the tests, is compared as the frame
+/// read from Figma is.
+#[test]
+fn a_frame_exported_as_svg_is_compared_without_figma() {
+    let Some(dir) = shop("design-svg") else { return };
+    std::fs::create_dir_all(dir.join("designs")).unwrap();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/design/shop-home.svg"), dir.join("designs/shop-home.svg")).unwrap();
+    std::fs::write(
+        dir.join("flows/home-svg.yaml"),
+        r#"name: Home looks as exported
+steps:
+  - launch
+  - match_design:
+      figma: designs/shop-home.svg
+      ignore: ["/^\\$\\d/", "Wool blanket", "Coffee mug", "Notebook", "Plant pot"]
+"#,
+    )
+    .unwrap();
+    // (No Figma to ask: a request would fail.)
+    let (code, text) = graphene_with(
+        &dir,
+        &["run", "home-svg", "-d", "chrome-phone"],
+        &[("GRAPHENE_FIGMA_API", "http://127.0.0.1:9"), ("FIGMA_TOKEN", "none")],
+    );
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Verify the screen matches the design (shop-home.svg)"), "{text}");
+    let found = design_points(&text);
+    assert_eq!(
+        found,
+        [
+            "Text: app \"Our products\", design \"Our range\"",
+            "Font weight of \"Corner Shop\": app 700, design 400",
+            "Text colour of \"Desk lamp\": app #222222, design #1565C0",
+            "Height of \"Add to cart\": app 48 pt, design 40 pt",
+        ],
+        "{text}"
+    );
+    // And in plain English.
+    let (code, text) = graphene_with(
+        &dir,
+        &["test", "open the app, check the screen matches the design designs/shop-home.svg"],
+        &[("GRAPHENE_FIGMA_API", "http://127.0.0.1:9")],
+    );
+    assert!(code == 0 && text.contains("Text: app \"Our products\", design \"Our range\""), "{text}");
+}
+
+/// The places the run's design findings list at its end (`- Text: app "Our products", design "Our range"`), in order.
+fn design_points(text: &str) -> Vec<&str> {
+    text.lines().skip_while(|l| l.trim() != "Findings").filter_map(|l| l.trim().strip_prefix("- ")).collect()
+}
+
+/// Send to `graphene figma` as Figma's plugin does: its answer.
+fn send_design(port: u16, origin: &str, name: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        s,
+        "POST /design?name={name} HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn designs_sent_from_the_figma_plugin_are_compared_with_the_closest_frame() {
+    let Some(dir) = shop("design-plugin") else { return };
+    let home = dir.join("home");
+    let _ = std::fs::remove_dir_all(dir.join(".graphene/figma"));
+    // What the plugin sends for a section: the home screen, and another screen that shares a text with it.
+    let shop_home: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/design/shop-home.json")).unwrap())
+            .unwrap();
+    let mut screen = shop_home["nodes"]["10:1"]["document"].clone();
+    let other = serde_json::json!({"id": "20:1", "type": "FRAME", "name": "Cart",
+        "absoluteBoundingBox": {"x": 500, "y": 0, "width": 390, "height": 844},
+        "children": [{"id": "20:2", "type": "TEXT", "name": "t", "characters": "Corner Shop",
+                      "absoluteBoundingBox": {"x": 516, "y": 60, "width": 120, "height": 24}},
+                     {"id": "20:3", "type": "TEXT", "name": "t", "characters": "Your cart is empty",
+                      "absoluteBoundingBox": {"x": 516, "y": 200, "width": 200, "height": 24}}]});
+    screen["visible"] = true.into();
+    let section = serde_json::json!({"name": "Shop", "source": "graphene figma plugin",
+        "nodes": {"0:1": {"document": {"id": "0:1", "type": "SECTION", "name": "Shop", "children": [other, screen]}}}})
+    .to_string();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let figma = Command::new(env!("CARGO_BIN_EXE_graphene"))
+        .args(["figma", "--port", &port.to_string(), "--once"])
+        .current_dir(&dir)
+        .env("GRAPHENE_HOME", &home)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut figma = Stopped(Some(figma));
+    let started = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(20), "graphene figma did not listen");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // (A web page elsewhere may not send designs; nor anything that is not one.)
+    assert!(send_design(port, "https://example.com", "x", &section).starts_with("HTTP/1.1 403"));
+    assert!(send_design(port, "null", "x", "{\"not\": 1}").starts_with("HTTP/1.1 422"));
+    let said = send_design(port, "null", "Shop%20%2F%20App", &section);
+    assert!(
+        said.starts_with("HTTP/1.1 200") && said.contains("Saved 2 frames of \"Shop / App\" to .graphene/figma/shop-app.json"),
+        "{said}"
+    );
+    let out = figma.0.take().unwrap().wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Import plugin from"));
+    assert!(home.join("figma-plugin/manifest.json").exists() && home.join("figma-plugin/code.js").exists());
+    assert!(dir.join(".graphene/figma/shop-app.json").exists() && !dir.join(".graphene/figma/x.json").exists());
+
+    // A step with no link: the frame of those that this screen is.
+    std::fs::write(
+        dir.join("flows/home-sent.yaml"),
+        r#"name: Home looks as sent from Figma
+steps:
+  - launch
+  - match_design:
+      ignore: ["/^\\$\\d/", "Wool blanket", "Coffee mug", "Notebook", "Plant pot"]
+"#,
+    )
+    .unwrap();
+    let (code, text) = graphene_with(&dir, &["run", "home-sent", "-d", "chrome-phone"], &[("GRAPHENE_FIGMA_API", "http://127.0.0.1:9")]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("≠ differs in 4 places from the design \"Shop home\" in Shop (the closest of 2 frames)"), "{text}");
+    let found = design_points(&text);
+    assert_eq!(found.len(), 4, "{text}");
+    assert!(found[0].contains("Text: app \"Our products\", design \"Our range\""), "{text}");
+    // And in plain English.
+    let (code, text) = graphene_with(
+        &dir,
+        &["test", "open the app, check the screen matches the design"],
+        &[("GRAPHENE_FIGMA_API", "http://127.0.0.1:9")],
+    );
+    assert!(
+        code == 0 && text.contains("Text: app \"Our products\", design \"Our range\"") && text.contains("closest of 2 frames"),
+        "{text}"
+    );
+    // Nothing sent: graphene says how to send it.
+    std::fs::remove_dir_all(dir.join(".graphene/figma")).unwrap();
+    let (code, text) = graphene_with(&dir, &["run", "home-sent", "-d", "chrome-phone"], &[]);
+    assert!(code != 0 && text.contains("no design has been sent from Figma yet") && text.contains("graphene figma"), "{text}");
+    assert!(!text.contains("Launch app") && text.contains("0 steps, 0 findings"), "nothing is run, and no issue made: {text}");
+}
+
+/// `graphene figma`, stopped if the test fails before it ends by itself.
+struct Stopped(Option<std::process::Child>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }

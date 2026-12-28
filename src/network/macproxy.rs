@@ -46,11 +46,6 @@ fn restore_file() -> PathBuf {
     home().join("proxy-restore.json")
 }
 
-/// The network service to use when the one carrying the default route cannot be found.
-pub fn fallback_service() -> String {
-    std::env::var("GRAPHENE_MACOS_NETWORK_SERVICE").unwrap_or_else(|_| "Wi-Fi".into())
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 struct Capturing {
     pid: u32,

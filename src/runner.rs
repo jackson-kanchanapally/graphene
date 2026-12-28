@@ -87,9 +87,34 @@ fn run_block(s: &mut Session, b: &Block) -> StepOutcome {
             return fine(s, b.describe());
         }
     }
+    // (A sub-flow that passes is one line: its steps are shown only when one fails.)
+    let first = s.steps.len() + 1;
+    let folding = label.is_some() && b.steps.len() > 1 && s.fold();
     if let (Some(l), true) = (label, b.steps.len() > 1) {
         s.log(&format!("     {l}"));
     }
+    let out = run_block_steps(s, b, label);
+    if folding {
+        let last = s.steps.len();
+        let name = label.unwrap_or_default();
+        let name = name.strip_prefix("Run ").unwrap_or(name);
+        let steps = if last > first { format!("{first}-{last}") } else { format!("{first}") };
+        s.unfold(out.ok.then(|| format!("  {steps:>3}. {name}  ✓")));
+    }
+    out
+}
+
+/// A block's steps, as many times and with as many retries as it says.
+fn run_block_steps(s: &mut Session, b: &Block, label: Option<&str>) -> StepOutcome {
+    let all = |s: &mut Session, conds: &[crate::flow::Cond]| -> Result<bool> {
+        for c in conds {
+            if !s.holds(c)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let broken = |s: &mut Session, e: anyhow::Error| s.perform(&Action::Invalid(b.describe(), format!("{e:#}")));
     let was = s.lenient;
     let mut out = fine(s, b.describe());
     for _ in 0..b.times.unwrap_or(if b.whilst.is_empty() { 1 } else { MOST_ROUNDS }) {
@@ -134,6 +159,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
         }
     }
     s.set_flow(Some(f.name.clone()), f.feature.clone());
+    s.expected_failures = f.expected_failures.clone();
     if let Some(app) = &f.app {
         s.use_app(app);
     }
@@ -277,7 +303,7 @@ fn prepare(s: &mut Session, name: &str, flow_file: Option<&Path>) -> std::result
         }
         Ok(false) => {
             s.meta.notes.push(format!(
-                "This device can't save app data (Android needs a debug build; physical iPhones can't), so flows using setup \"{name}\" repeat its steps."
+                "This device can't save app data (Android needs a debug build; physical iPhones can't, nor an app that comes with iOS), so flows using setup \"{name}\" repeat its steps."
             ));
             SetupState::NotSaved
         }
@@ -348,17 +374,21 @@ pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: 
     if compiled.clauses.is_empty() {
         bail!("scenario is empty");
     }
+    if let Some(e) = compiled.bad_figma_link() {
+        bail!("{e}\n\nIn Figma, select the screen's frame and use Copy link to selection, then paste the whole link.");
+    }
     if compiled.complete() && !force_ai {
         let mut steps = compiled.actions();
         if !matches!(steps.first(), Some(Action::Launch { .. })) {
             steps.insert(0, Action::Launch { clear_state: false });
         }
+        designs_sent(s, &steps)?;
         let f = Flow { name: name.into(), feature, steps, ..Default::default() };
         return Ok(run_flow(s, &f));
     }
     if !crate::agent::configured(&s.cfg.ai) {
         bail!(
-            "these scenario lines need AI interpretation:\n  - {}\n\nOptions:\n  • run graphene from your AI harness (Claude Code, Codex, OpenCode…) via MCP — the harness drives the steps, no API key needed\n  • enable the built-in agent: `ant auth login` (or set ANTHROPIC_API_KEY), or configure `ai.provider`/`ai.base_url` in graphene.yaml\n  • rephrase using explicit steps, e.g. tap \"Sign in\", enter \"x\" into Email, verify \"Welcome\" is shown\n\nParsed plan:\n{}",
+            "these scenario lines need AI interpretation:\n  - {}\n\nOptions:\n  • run graphene from your AI harness (Claude Code, Codex, OpenCode…) via MCP — the harness drives the steps, no API key needed\n  • enable the built-in agent: set ANTHROPIC_API_KEY (or run `ant auth login` and set ai.ant_login: true), or configure `ai.provider`/`ai.base_url` in graphene.yaml\n  • rephrase using explicit steps, e.g. tap \"Sign in\", enter \"x\" into Email, verify \"Welcome\" is shown\n\nParsed plan:\n{}",
             compiled.unresolved().join("\n  - "),
             compiled.plan()
         );
@@ -424,6 +454,7 @@ fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) ->
         return Ok((run_scenario(s, &name, feature.or_else(|| s.feature.clone()), &body, force_ai)?, case));
     }
     let mut f = flow::parse_flow(&text, Some(path))?;
+    designs_sent(s, &f.steps)?;
     s.meta.sources.insert(f.name.clone(), source);
     if f.feature.is_none() {
         f.feature = s.feature.clone();
@@ -434,6 +465,22 @@ fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) ->
         case.precondition = f.setup.as_ref().map(|x| format!("Starts from the setup \"{x}\""));
     }
     Ok((run_flow_from(s, &f, start), case))
+}
+
+/// A step that compares with the designs sent from Figma, when none were: said before the app is touched, as what to
+/// do first, not as a failed step of the app.
+fn designs_sent(s: &Session, steps: &[Action]) -> Result<()> {
+    let wanted = steps.iter().any(|a| matches!(a, Action::MatchDesign(d) if d.figma.is_empty()));
+    if wanted && crate::design::sent(&s.cfg.resolve(crate::design::SENT)).is_empty() {
+        bail!(
+            "this test compares a screen with its Figma design, and no design has been sent from Figma yet.\n\n\
+             1. In this folder run: graphene figma   (the first time, it says how to add graphene's plugin to Figma)\n\
+             2. In Figma, select the screens (or the section around them) and run Plugins → Development → graphene\n\
+             3. Run this test again.\n\n\
+             Or give the step a link to the frame, or a frame exported as SVG."
+        );
+    }
+    Ok(())
 }
 
 /// Quick health check: launch, settle, screenshot, checks, crash/API triage.

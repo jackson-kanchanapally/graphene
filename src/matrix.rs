@@ -252,17 +252,14 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             eprintln!("\n{n}");
         }
         if let Some(g) = crate::coverage::after_run(&dir) {
-            eprintln!("\n{g}");
+            eprintln!("\n{}", crate::ui::plain_step(&g));
+        }
+        let list = crate::findings::by_test(&data.findings, &crate::test_names(&data));
+        if !list.is_empty() {
+            eprintln!("\n{}", list.trim_end());
         }
         eprintln!();
-        if let Some(b) = crate::workbook::path(cfg) {
-            eprintln!("results:  {}", b.display());
-        }
-        eprintln!("combined: {}", dir.display());
-        eprintln!("details:  graphene results [GF-xxx]");
-        if let Some(p) = &pdf_path {
-            eprintln!("pdf:      {}", p.display());
-        }
+        crate::next_steps(&data.findings, crate::workbook::path(cfg).as_deref(), &dir, pdf_path.as_deref());
     }
     Ok(code)
 }

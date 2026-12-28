@@ -467,7 +467,7 @@ struct Standby {
 
 impl Standby {
     #[cfg(feature = "proxy")]
-    fn start(port: u16, simulators_only: Arc<std::sync::atomic::AtomicBool>) -> Standby {
+    fn start(port: u16, service: String, simulators_only: Arc<std::sync::atomic::AtomicBool>) -> Standby {
         use std::sync::atomic::Ordering;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let quit = stop.clone();
@@ -476,7 +476,7 @@ impl Standby {
             while !quit.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 if held.is_none() && macproxy::owner().is_none() {
-                    if let Ok(sp) = macproxy::SystemProxy::enable(port, &macproxy::fallback_service()) {
+                    if let Ok(sp) = macproxy::SystemProxy::enable(port, &service) {
                         // Now the Mac's apps and other simulators reach this proxy too: keep to our own.
                         simulators_only.store(true, Ordering::SeqCst);
                         held = Some(sp);
@@ -556,7 +556,7 @@ impl NetworkCapture {
                     if platform == Platform::Ios && !sim {
                         nc.notes.push("Proxy running but a physical iPhone's traffic is not routed through it: set the iPhone's Wi-Fi proxy to this Mac (port {}) and trust the CA (`graphene ca`).".replace("{}", &port.to_string()));
                     } else if platform != Platform::Ios {
-                        if let Err(e) = device.set_proxy(Some(port)) {
+                        if let Err(e) = device.set_proxy(Some(port), &cfg.macos_network_service) {
                             nc.notes.push(format!("Could not set device proxy: {e:#}"));
                         }
                     } else {
@@ -565,7 +565,7 @@ impl NetworkCapture {
                         *handle.simulator.lock().unwrap() = Some(udid.clone());
                         nc.registration = macproxy::register(&udid, port).ok();
                         let took = match macproxy::owner() {
-                            None => device.set_proxy(Some(port)),
+                            None => device.set_proxy(Some(port), &cfg.macos_network_service),
                             Some(pid) => Err(anyhow::anyhow!("another graphene run (process {pid}) has the Mac's proxy")),
                         };
                         match (took, macproxy::owner()) {
@@ -577,7 +577,7 @@ impl NetworkCapture {
                                 nc.notes.push(format!(
                                     "Another graphene run (process {pid}) has the Mac's proxy: it passes this simulator's API calls on to this run."
                                 ));
-                                nc.standby = Some(Standby::start(port, handle.simulators_only.clone()));
+                                nc.standby = Some(Standby::start(port, cfg.macos_network_service.clone(), handle.simulators_only.clone()));
                             }
                             (Err(e), _) => nc.notes.push(format!("Could not set device proxy: {e:#}")),
                         }
@@ -658,7 +658,7 @@ impl NetworkCapture {
         self.registration = None;
         #[cfg(feature = "proxy")]
         if let Source::Proxy(h) = &mut self.source {
-            let _ = device.set_proxy(None);
+            let _ = device.set_proxy(None, "");
             h.stop();
         }
         let _ = device;

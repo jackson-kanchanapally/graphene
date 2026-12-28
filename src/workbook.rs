@@ -317,8 +317,8 @@ fn plain_action(action: &str) -> String {
 
 /// What went wrong in a failed step, in a sentence: `"Payment Failed" was shown.`
 fn plain_failure(action: &str, error: &str) -> String {
-    let (error, visible) = error.split_once(". Visible:").unwrap_or((error, ""));
-    let error = error.trim();
+    let (error, visible) = error.split_once(" Visible:").unwrap_or((error, ""));
+    let error = error.trim().trim_end_matches('.');
     let secs = |ms: &str| ms.trim().parse::<u64>().map(|ms| format!("{} s", ms.div_ceil(1000))).unwrap_or_else(|_| format!("{ms} ms"));
     if let Some((what, _)) = error.split_once(" is still visible") {
         let what = plain_action(what);
@@ -333,13 +333,17 @@ fn plain_failure(action: &str, error: &str) -> String {
             None => format!("{what} was shown."),
         };
     }
-    if let Some((what, rest)) = error.split_once(" not found within ") {
-        let wait = secs(rest.trim_end_matches(" ms").trim_end_matches('.'));
+    if let Some((what, rest)) = error.split_once(crate::session::NOT_FOUND_WITHIN) {
+        let (rest, near) = match rest.split_once(&format!(". {}", crate::session::DID_YOU_MEAN)) {
+            Some((r, n)) => (r, format!(" {}{n}", crate::session::DID_YOU_MEAN)),
+            None => (rest, String::new()),
+        };
+        let wait = secs(rest.trim_end_matches('.').trim_end_matches(" ms"));
         let what = plain_action(what);
         return if action.starts_with("Verify") || action.starts_with("Wait") {
-            format!("{what} did not appear (waited {wait}).")
+            format!("{what} did not appear (waited {wait}).{near}")
         } else {
-            format!("{what} was not on the screen (waited {wait}), so this step could not be done.")
+            format!("{what} was not on the screen (waited {wait}), so this step could not be done.{near}")
         };
     }
     if error.starts_with("text recognition failed") {
@@ -1060,6 +1064,13 @@ mod tests {
         assert_eq!(
             plain_failure("Verify text=\"Welcome\" is visible", "text=\"Welcome\" not found within 45000 ms. Visible: \"Home\""),
             "\"Welcome\" did not appear (waited 45 s)."
+        );
+        assert_eq!(
+            plain_failure(
+                "Tap \"Add to bag\"",
+                "\"Add to bag\" not found within 8000 ms. Did you mean \"Add to cart\"? Visible: \"Add to cart\", \"Search\""
+            ),
+            "\"Add to bag\" was not on the screen (waited 8 s), so this step could not be done. Did you mean \"Add to cart\"?"
         );
         let mut f = Finding::new(
             "API reported a failure (200): POST /v1/orders/{id}: \"Card declined\"",

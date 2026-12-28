@@ -294,6 +294,8 @@ pub struct Session {
     touched: Vec<String>,
     /// The current action types: into a field.
     typing: bool,
+    /// The last step that moved the focus touched a text field: a step that types without naming one types there.
+    at_field: bool,
     /// The current action may be healed (taps, long presses, typing into a field).
     healable: bool,
     /// A flow step that could not be found or healed: the driving AI redoes it with graphene_act and the step
@@ -321,6 +323,10 @@ pub struct Session {
     screen: Option<(i32, i32)>,
     finished: bool,
     pub quiet: bool,
+    /// Server calls the running test makes fail on purpose (its `expected_failures`).
+    pub expected_failures: Vec<String>,
+    /// Lines held back while a sub-flow runs: one line says it passed, or all are shown when it did not (see runner.rs).
+    folded: std::cell::RefCell<Option<Vec<String>>>,
     /// This process's hold on the device (see claim.rs), let go when the session is dropped.
     _claim: crate::claim::Claim,
 }
@@ -344,6 +350,10 @@ impl Session {
                 }
             )
         })?;
+
+        if platform == Platform::Android && !device::android::is_package(&app) {
+            bail!("`{app}` is not an Android package name (such as com.example.shop: letters, digits, `_` and dots)");
+        }
 
         let mut name = if opts.name.trim().is_empty() { opts.feature.clone().unwrap_or_else(|| "run".into()) } else { opts.name.clone() };
         // One of several devices run together (see matrix.rs): its own run name, proxy port and maybe no capture.
@@ -377,10 +387,6 @@ impl Session {
         }
 
         let _ = device.begin_crash_watch(&app);
-        if platform == Platform::Ios {
-            // SAFETY: set before any worker threads are spawned by this session.
-            unsafe { std::env::set_var("GRAPHENE_MACOS_NETWORK_SERVICE", &cfg.network.macos_network_service) };
-        }
         let net = if opts.no_network {
             NetworkCapture::off()
         } else {
@@ -458,6 +464,7 @@ impl Session {
             last_target: None,
             touched: vec![],
             typing: false,
+            at_field: false,
             healable: false,
             known: Default::default(),
             known_key: None,
@@ -479,6 +486,8 @@ impl Session {
             screen: None,
             finished: false,
             quiet: false,
+            folded: std::cell::RefCell::new(None),
+            expected_failures: vec![],
             _claim: claim,
         })
     }
@@ -494,6 +503,8 @@ impl Session {
             }
         }
         self.flow = name;
+        // (Each test says its own; one that says none expects no failure.)
+        self.expected_failures.clear();
         if feature.is_some() {
             self.feature = feature;
         }
@@ -501,8 +512,38 @@ impl Session {
     }
 
     pub fn log(&self, msg: &str) {
-        if !self.quiet {
-            eprintln!("{msg}");
+        if self.quiet {
+            return;
+        }
+        match self.folded.borrow_mut().as_mut() {
+            Some(held) => held.push(msg.to_string()),
+            None => eprintln!("{msg}"),
+        }
+    }
+
+    /// Hold back the lines logged from now, until [`Self::unfold`]. False when they are held already (a sub-flow in a
+    /// sub-flow): the outer one says how it went.
+    pub fn fold(&self) -> bool {
+        let mut f = self.folded.borrow_mut();
+        if self.quiet || f.is_some() {
+            return false;
+        }
+        *f = Some(vec![]);
+        true
+    }
+
+    /// Stop holding lines back. What passed (`summary`) is said in that one line, with the findings made meanwhile
+    /// under it; what did not shows every line held.
+    pub fn unfold(&self, summary: Option<String>) {
+        let held = self.folded.borrow_mut().take().unwrap_or_default();
+        match summary {
+            Some(line) => {
+                eprintln!("{line}");
+                for l in held.iter().filter(|l| l.trim_start().starts_with('⚑')) {
+                    eprintln!("{l}");
+                }
+            }
+            None => held.iter().for_each(|l| eprintln!("{l}")),
         }
     }
 
@@ -836,8 +877,16 @@ impl Session {
                 if !covered.is_empty() {
                     bail!("{} is covered by \"{}\" and stayed so for {timeout_ms} ms", sel.describe(), util::short(&covered, 60));
                 }
+                // (A test that names a button by a wrong text fails here as an app without the button does: say what is
+                // there that it may have meant.)
+                let near = record::closest(&els, sel, screen);
+                let near = match near.as_slice() {
+                    [] => String::new(),
+                    [one] => format!(" {DID_YOU_MEAN}\"{one}\"?"),
+                    many => format!(" {DID_YOU_MEAN}{}?", many.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(" or ")),
+                };
                 bail!(
-                    "{} not found within {} ms. Visible: {}{}",
+                    "{}{NOT_FOUND_WITHIN}{} ms.{near} Visible: {}{}",
                     sel.describe(),
                     timeout_ms,
                     visible(&els),
@@ -1110,6 +1159,16 @@ impl Session {
         self.meta.replay = Some(self.dir.join("recorded-flow.yaml").display().to_string());
         // (The tests that were run are saved already: a recording of them all would be one more test.)
         if self.meta.mode == "flows" {
+            return;
+        }
+        // A test that failed is no test to keep: it would fail in every `graphene run all` after it, and as a failed
+        // tap is left out of the recording, it would not even be the same test. It is saved once it passes.
+        if !self.meta.errors.is_empty() || self.steps.iter().any(|s| s.status == StepStatus::Failed) {
+            self.meta.notes.push(format!(
+                "Not saved to {}: a step failed. Its steps are in {}; once the test passes, it is saved.",
+                dir.strip_prefix(&self.cfg.root).unwrap_or(&dir).display(),
+                self.dir.join("recorded-flow.yaml").display()
+            ));
             return;
         }
         if path.exists() {
@@ -1512,7 +1571,11 @@ impl Session {
                     self.secrets.push(text.clone());
                 }
                 let mut rect = None;
-                if let Some(t) = target {
+                let target = match target {
+                    Some(t) => Some(t.clone()),
+                    None => self.field_to_type_into(text, *secret)?,
+                };
+                if let Some(t) = &target {
                     let (el, (x, y)) = self.resolve_uncovered(t, el_timeout)?;
                     self.device.tap(x, y)?;
                     std::thread::sleep(Duration::from_millis(200));
@@ -1810,6 +1873,7 @@ impl Session {
                 Ok(None)
             }
             Action::SameScreenshot { path, crop, least } => self.same_screenshot(path, crop.as_ref(), *least, el_timeout).map(|_| None),
+            Action::MatchDesign(d) => self.match_design(d).map(|_| None),
             Action::Record(Some(name)) => self.start_recording(name).map(|_| None),
             Action::Record(None) => self.stop_recording().map(|_| None),
             Action::ToggleNetwork => {
@@ -1881,7 +1945,7 @@ impl Session {
         let desc = label.unwrap_or_else(|| action.describe());
         let started_ms = util::now_ms();
         let t0 = Instant::now();
-        self.log(&format!("  {index:>3}. {desc}"));
+        self.log(&format!("  {index:>3}. {}", ui::plain_step(&desc)));
         // What the screen looked like before, if it was read recently: tells settle() whether the action did anything.
         let before = self.cache.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_millis(2000)).map(|(_, els)| layout(els));
         if action.mutates() {
@@ -1904,6 +1968,13 @@ impl Session {
         self.own_shot = None;
         let mut res = self.exec(action);
         marks.push(("action", Instant::now()));
+        match action {
+            Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. } => {
+                self.at_field = res.is_ok() && self.last_target.as_ref().is_some_and(|(e, _)| e.editable);
+            }
+            Action::Launch { .. } | Action::Stop | Action::OpenLink(_) | Action::Press(_) => self.at_field = false,
+            _ => {}
+        }
         self.healable = false;
         self.record_step(action, res.is_ok());
         if action.mutates() {
@@ -2048,7 +2119,7 @@ impl Session {
         }
         for id in &new_findings {
             if let Some(f) = self.findings.items.iter().find(|f| &f.id == id) {
-                self.log(&format!("       ⚑ {} [{}|{}] {}", f.id, f.severity.as_str(), f.owner.as_str(), f.title));
+                self.log(&format!("       ⚑ {} {}, {}: {}", f.id, f.severity.as_str(), f.owner.who(), f.title));
             }
         }
         self.step_mark = None;
@@ -2191,6 +2262,9 @@ impl Session {
         if f.owner == Owner::Backend {
             return; // backend issues get logs, not client fix prompts
         }
+        if f.description.contains(DESIGN_UNREAD) {
+            return; // nothing in the app to fix
+        }
         let mut needles = vec![];
         if let Some(st) = &f.stack_trace {
             needles.extend(findings::stack_needles(st, &self.app));
@@ -2218,7 +2292,7 @@ impl Session {
             source_hits: findings::locate_sources(&dirs, &needles),
         };
         let mut prompt = findings::fix_prompt(&f, &ctx);
-        if f.owner == Owner::Unknown {
+        if f.owner == Owner::Unknown && !f.missing_element() {
             prompt.push_str("\nNote: ownership is unclear. First confirm the problem is in the client; if the server response is wrong, report it to the backend team instead.\n");
         }
         let file = self.cfg.report.markdown.then(|| {
@@ -2238,6 +2312,16 @@ impl Session {
         let mut ids = vec![];
         for ex in new {
             if let Some(v) = network::classify(&ex, &self.cfg.network) {
+                // (A failure the test makes on purpose, by its address or by what the server said: said, not reported.)
+                let meant = v.category == Category::Api
+                    && self
+                        .expected_failures
+                        .iter()
+                        .any(|w| ex.url.contains(w.as_str()) || v.title.contains(w.as_str()) || v.diagnosis.explain().contains(w.as_str()));
+                if meant {
+                    self.log(&format!("       ✓ failed as expected: {}", v.title));
+                    continue;
+                }
                 let mut f = Finding::new(
                     v.title.clone(),
                     v.severity,
@@ -2465,7 +2549,11 @@ impl Session {
         if small.len() > 1 {
             let sizes: Vec<String> = small.iter().map(|i| i.title.trim_start_matches("Small touch target: ").to_string()).collect();
             issues.push(crate::checks::UiIssue {
-                title: format!("Small touch targets: {} on this screen", small.len()),
+                // (Named, as one is: `Small touch targets: "Back" (16x32pt), "Add" (52x20pt)`.)
+                title: match sizes.len() {
+                    n if n <= 3 => format!("Small touch targets: {}", sizes.join(", ")),
+                    n => format!("Small touch targets: {} and {} more", sizes[..3].join(", "), n - 3),
+                },
                 detail: format!("{}\n\n{}", sizes.join(", "), small[0].detail),
                 key: small.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join("\n"),
                 ..small[0].clone()
@@ -2509,7 +2597,40 @@ impl Session {
         ids
     }
 
+    /// Where a step that names no field types, when no field has the focus: the only one on the screen. `None`: type
+    /// where the focus is. Typing with the focus nowhere would type into nothing, and the steps after it would test a
+    /// screen where nothing was typed.
+    fn field_to_type_into(&mut self, text: &str, secret: bool) -> Result<Option<Selector>> {
+        if self.at_field {
+            return Ok(None);
+        }
+        let els = self.hierarchy()?;
+        // (iOS says of no element that it has the focus: a keyboard on the screen says that one has.)
+        if els.iter().any(|e| e.focused && e.editable) || keyboard_top(&els).is_some() {
+            return Ok(None);
+        }
+        let screen = self.screen_size()?;
+        let fields: Vec<&Element> = ui::interesting(&els, screen).into_iter().filter(|e| e.editable && e.enabled).collect();
+        let what = if secret { "it".to_string() } else { format!("\"{}\"", util::short(text, 40)) };
+        match fields.as_slice() {
+            [one] => Ok(Some(record::stable_selector(one, &els, screen))),
+            [] => bail!("there is no field on the screen to type {what} into ({NO_FIELD})"),
+            many => {
+                let names: Vec<String> = many.iter().map(|e| format!("\"{}\"", util::short(&e.label(), 30))).collect();
+                bail!(
+                    "{NO_FIELD} to type {what} into, and the screen has {}: {}. Name the field, e.g. enter {what} into {}",
+                    many.len(),
+                    names.join(", "),
+                    names[0]
+                )
+            }
+        }
+    }
+
     fn functional_failure(&mut self, step: usize, desc: &str, err: &str) -> Vec<String> {
+        if err.contains(DIFFERS_FROM_DESIGN) {
+            return vec![]; // its design issue was made by the step
+        }
         // Did a backend failure happen in this or the previous step?
         let window_start = self.steps.get(step.saturating_sub(2)).map(|s| s.started_ms).unwrap_or(0);
         let culprits: Vec<Finding> = self
@@ -2521,18 +2642,42 @@ impl Session {
             .cloned()
             .collect();
         let backend = culprits.iter().find(|f| f.owner == Owner::Backend);
-        let owner = if backend.is_some() {
+        // An element the step names and the screen lacks is as often a mistake in the test (a typo, an old name) as
+        // one in the app: graphene cannot tell which, and must not send a fix of the app's code after a typo.
+        let missing = test_may_be_wrong(err);
+        // Figma could not be read, or the step is on another screen: the test's setup, not the app.
+        let unread = err.contains(DESIGN_UNREAD);
+        let elsewhere = err.contains(NOT_THE_DESIGN);
+        let owner = if unread || elsewhere {
+            Owner::Unknown
+        } else if backend.is_some() {
             Owner::Backend
         } else if let Some(c) = culprits.first() {
             c.owner
+        } else if missing {
+            Owner::Unknown
         } else {
             Owner::Client
         };
         let mut description = format!("Step \"{desc}\" failed: {err}");
-        if let Some(b) = backend {
+        if unread {
+            description
+                .push_str("\n\ngraphene could not read the design from Figma, so the screen was not compared: not a problem of the app.");
+        } else if elsewhere {
+            description.push_str(
+                "\n\nEither the step is on another screen than the design (or links to another frame), or the app shows \
+                 something else entirely: check the test first.",
+            );
+        } else if let Some(b) = backend {
             description.push_str(&format!("\n\nLikely caused by backend failure {} ({}).", b.id, b.title));
         } else if let Some(c) = culprits.first() {
             description.push_str(&format!("\n\nRelated API problem: {} ({}).", c.id, c.title));
+        } else if missing {
+            description.push_str(if err.contains(DID_YOU_MEAN) {
+                "\n\nThe screen shows something much like what the step names: the test is most likely wrong, not the app."
+            } else {
+                "\n\nEither the test names this element wrongly, or the app does not show it: check the test first."
+            });
         }
         let mut f = Finding::new(format!("Step failed: {desc}"), Severity::High, Category::Functional, owner, description);
         f.related = culprits.iter().map(|c| c.id.clone()).collect();
@@ -2667,6 +2812,241 @@ impl Session {
                 None => bail!("{} could not be read", path.display()),
             }
         }
+    }
+
+    /// `match_design`: compare the screen with its design (design.rs). What differs is one issue of this screen, or with
+    /// `strict` a failed step.
+    fn match_design(&mut self, d: &crate::design::Step) -> Result<()> {
+        use crate::design::{self, Link};
+        let sent = d.figma.is_empty();
+        // The device's mode: for the dark frame, and to choose between a light and a dark one.
+        let dark_mode = if self.variant.as_deref().is_some_and(|v| v.contains("dark")) {
+            Some(true)
+        } else {
+            self.device.setting(crate::device::Setting::Appearance).ok().map(|a| a.trim().eq_ignore_ascii_case("dark"))
+        };
+        let dark = d.dark.is_some() && dark_mode == Some(true);
+        let url = if dark { d.dark.clone().unwrap_or_default() } else { d.figma.clone() };
+        let unread = |e: anyhow::Error| anyhow::anyhow!("{DESIGN_UNREAD}{e:#}");
+        let vars = d.vars();
+        let local = sent || design::is_file(&url);
+        // (Each design: what Figma gave, its link, and what to call it.)
+        let mut sources = vec![];
+        let mut note = None;
+        if sent {
+            let dir = self.cfg.resolve(design::SENT);
+            let files = design::sent(&dir);
+            if files.is_empty() {
+                return Err(unread(anyhow::anyhow!(
+                    "no designs from Figma yet in {}: run `graphene figma`, then in Figma select the screens (or the \
+                     section around them) and run the graphene plugin. Or give the step a link or a design file",
+                    design::SENT
+                )));
+            }
+            for f in files {
+                let (answer, link) = design::from_file(&f, &d.ignore_layers).map_err(unread)?;
+                sources.push((answer, link, f.file_name().unwrap_or_default().to_string_lossy().to_string()));
+            }
+        } else if local {
+            let (answer, link) = design::from_file(&self.cfg.resolve(url.trim()), &d.ignore_layers).map_err(unread)?;
+            sources.push((answer, link, url.trim().to_string()));
+        } else {
+            let link = Link::parse(&url).map_err(unread)?;
+            let (answer, n) = design::load(&self.cfg.resolve(crate::config::WORKSPACE), &link, &vars).map_err(unread)?;
+            note = n;
+            sources.push((answer, link, String::new()));
+        }
+        let note_free = note.is_none();
+        if dark {
+            let which = if local { url.trim().to_string() } else { format!("frame {}", sources[0].1.node) };
+            self.log(&format!("       (dark mode: compared with {which})"));
+        }
+        if let Some(n) = note {
+            self.log(&format!("       ({n})"));
+            self.meta.notes.push(n);
+        }
+        let mut frames = vec![];
+        let mut whence = vec![];
+        for (answer, link, label) in &sources {
+            for f in design::frames(answer, &d.ignore_layers).map_err(unread)? {
+                // (A frame of a section is fetched as a picture by its own id.)
+                whence.push((Link { file: link.file.clone(), node: if local { link.node.clone() } else { f.id.clone() } }, label.clone()));
+                frames.push(f);
+            }
+        }
+        // (Of frames alike, the one of the test's feature, or else named like the test.)
+        let about = self.feature.clone().or_else(|| self.flow.clone()).unwrap_or_default();
+        let closest = |seen: &design::Seen| design::pick(&frames, seen, &d.ignore, d.tolerance, d.colours, dark_mode, &about);
+        // (The screen may still be loading what the design shows: look again for a few seconds, while it changes, by its
+        // texts alone. Then once with its colours.)
+        let deadline = Instant::now() + Duration::from_millis(4000);
+        let mut before = String::new();
+        let (els, screen) = loop {
+            self.invalidate();
+            let els = self.hierarchy()?;
+            let screen = self.screen_size()?;
+            let seen = self.seen_for_design(&els, screen, None)?;
+            let now = texts(&els);
+            let settled = now == before;
+            before = now;
+            if closest(&seen).is_some_and(|(_, r)| r.fits(frames.len())) || Instant::now() >= deadline || settled {
+                break (els, screen);
+            }
+            std::thread::sleep(Duration::from_millis(600));
+        };
+        let png = self.device.screenshot()?;
+        let seen = self.seen_for_design(&els, screen, Some(&png))?;
+        let (k, report) = closest(&seen).context("the design has no frames")?;
+        let frame = &frames[k];
+        let (link, label) = whence[k].clone();
+        let name = frame.label();
+        let url = if sent || (frames.len() > 1 && !local) {
+            if local { format!("{label}, frame \"{}\"", frame.name) } else { format!("{url} → frame {}", frame.id) }
+        } else {
+            url
+        };
+        let step = self.steps.len() + 1;
+        self.own_picture(&format!("{step:03}-screen"), png);
+        // (Only with differences to show, and not while Figma can't be read.)
+        let wanted = !report.diffs.is_empty() && note_free && report.fits(frames.len()) && !local;
+        let workspace = self.cfg.resolve(crate::config::WORKSPACE);
+        let picture = wanted.then(|| design::picture(&workspace, &link, &vars)).flatten().map(|p| {
+            let rel = format!("screenshots/{step:03}-design.jpg");
+            self.evidence.save(p, self.dir.join(&rel), None);
+            rel
+        });
+        if !report.fits(frames.len()) {
+            if frames.len() > 1 {
+                bail!(
+                    "{NOT_THE_DESIGN}: none of the {} frames is this screen (the closest, {name}, has {} of its {} \
+                     texts on it, and {} of the screen's {}). Were this screen's frames sent from Figma? Texts that are \
+                     sample data go in `ignore`",
+                    frames.len(),
+                    report.matched,
+                    report.texts,
+                    report.found,
+                    report.shown
+                );
+            }
+            bail!(
+                "{NOT_THE_DESIGN} {name}: only {} of its {} texts are on it. Is the step on the right \
+                 screen, and the link to the right frame? Texts that are sample data go in `ignore`",
+                report.matched,
+                report.texts
+            );
+        }
+        // (Of several, which one: the frame's name alone is often "Frame 12".)
+        let chosen = if frames.len() > 1 { format!(" (the closest of {} frames)", frames.len()) } else { String::new() };
+        if report.diffs.is_empty() {
+            self.log(&format!("       matches the design {name}{chosen}"));
+            return Ok(());
+        }
+        let lines: Vec<String> = report.diffs.iter().map(ToString::to_string).collect();
+        let places = if lines.len() == 1 { "1 place".to_string() } else { format!("{} places", lines.len()) };
+        // (Listed with the findings at the end of the run, not here between the steps.)
+        self.log(&format!("       ≠ differs in {places} from the design {name}{chosen}"));
+        let mut description = format!("The screen differs in {places} from its design {name} ({url}):\n");
+        for l in &lines {
+            description.push_str(&format!("- {l}\n"));
+        }
+        if !dark && d.dark.is_some() {
+            description.push_str("\n(Compared with the light frame: the device was not in dark mode.)\n");
+        }
+        let title = format!("Differs in {places} from the design {name}");
+        // (With `strict` the step fails: this is its issue, and no other is made for it.)
+        let severity = if d.strict { Severity::Medium } else { Severity::Low };
+        let mut f = Finding::new(title, severity, Category::Design, Owner::Client, description);
+        f.points = lines.clone();
+        f.key = format!("design|{}|{}", self.flow.clone().unwrap_or_default(), if frame.id.is_empty() { &link.node } else { &frame.id });
+        if let Some(p) = picture {
+            f.evidence.push(p);
+        }
+        self.record_finding(f, Some(step), None);
+        if d.strict {
+            bail!("{DIFFERS_FROM_DESIGN}{places} from {name}, first {}", lines.first().cloned().unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// The screen as `match_design` compares it: its elements in points, with colours from the browser or a screenshot.
+    /// Without a screenshot, its texts and places alone.
+    fn seen_for_design(&mut self, els: &[Element], screen: (i32, i32), png: Option<&[u8]>) -> Result<crate::design::Seen> {
+        use crate::design::{self, Align, Item, Rect as R, Rgb, Seen};
+        let density = self.device.density().max(0.01);
+        let shown = ui::interesting(els, screen);
+        let boxes: Vec<crate::device::Rect> = shown.iter().map(|e| e.bounds).collect();
+        let styles = if png.is_some() { self.device.styles(&boxes).unwrap_or(None) } else { None };
+        let img = png.and_then(|p| image::load_from_memory(p).ok()).map(|i| i.to_rgb8());
+        // Screenshot pixels per element unit.
+        let px = img.as_ref().map_or(1.0, |i| i.width() as f32 / screen.0.max(1) as f32);
+        let part = |r: &crate::device::Rect, inset: f32| -> (u32, u32, u32, u32) {
+            let x = ((r.x1 as f32 + inset) * px).max(0.0) as u32;
+            let y = ((r.y1 as f32 + inset) * px).max(0.0) as u32;
+            let w = (((r.x2 - r.x1) as f32 - 2.0 * inset) * px).max(1.0) as u32;
+            let h = (((r.y2 - r.y1) as f32 - 2.0 * inset) * px).max(1.0) as u32;
+            (x, y, w, h)
+        };
+        let mut items = vec![];
+        for (k, e) in shown.iter().enumerate() {
+            let b = &e.bounds;
+            let rect = R {
+                x: b.x1 as f32 / density,
+                y: b.y1 as f32 / density,
+                w: (b.x2 - b.x1) as f32 / density,
+                h: (b.y2 - b.y1) as f32 / density,
+            };
+            let control = e.clickable || e.editable;
+            // (What the screen shows: an element's id or kind is no text of it.)
+            let label = if e.text.trim().is_empty() { e.desc.trim() } else { e.text.trim() };
+            let mut it = Item {
+                label: label.to_string(),
+                rect,
+                control,
+                editable: e.editable,
+                icon: e.class.contains("Image") || e.class.ends_with("Icon"),
+                ..Default::default()
+            };
+            match styles.as_ref().and_then(|s| s.at.get(k).cloned().flatten()) {
+                Some(st) => {
+                    it.color = Rgb::css(&st.color);
+                    it.fill = control.then(|| st.background.as_deref().and_then(Rgb::css)).flatten();
+                    it.size = st.size;
+                    it.weight = st.weight;
+                    it.family = (!st.family.is_empty()).then(|| st.family.clone());
+                    it.align = Align::from_css(&st.align);
+                    if control {
+                        it.radius = st.radius.map(|r| r / density);
+                        it.border = st.border.as_deref().and_then(Rgb::css);
+                    }
+                }
+                None => {
+                    if let Some(img) = &img {
+                        if control {
+                            // (The control's own colour: above its text, inside its border, away from rounded ends and
+                            // from an icon at either end.)
+                            let (w, h) = (b.x2 - b.x1, b.y2 - b.y1);
+                            let band = crate::device::Rect {
+                                x1: b.x1 + w / 5,
+                                y1: b.y1 + (h * 3 / 20).max(2),
+                                x2: b.x2 - w / 5,
+                                y2: b.y1 + (h * 3 / 10).max(3),
+                            };
+                            let (x, y, w, hh) = part(&band, 0.0);
+                            it.fill = design::main_colour(img, x, y, w, hh);
+                        } else {
+                            let (x, y, w, h) = part(b, 0.0);
+                            it.color = design::ink_colour(img, x, y, w, h);
+                        }
+                    }
+                }
+            }
+            items.push(it);
+        }
+        let background = styles
+            .as_ref()
+            .and_then(|s| s.page.as_deref().and_then(Rgb::css))
+            .or_else(|| img.as_ref().and_then(|i| design::main_colour(i, 0, i.height() / 10, i.width(), i.height() * 8 / 10)));
+        Ok(Seen { width: screen.0 as f32 / density, height: screen.1 as f32 / density, background, items })
     }
 
     /// Film the screen into `videos/<name>.mp4` of this run.
@@ -3244,6 +3624,30 @@ const GLIDE_MS: i32 = 500;
 
 /// Says in an error that a fixed position no longer holds what it did.
 pub const MOVED: &str = "is no longer the same element";
+
+/// Says in an error that what a step looks for never came on the screen.
+pub const NOT_FOUND_WITHIN: &str = " not found within ";
+
+/// Says in an error that a step typed without naming a field, and no field had the focus.
+pub const NO_FIELD: &str = "no field has the focus";
+
+/// Is this a step's error that a mistake in the test explains as well as one in the app (an element it names that is
+/// not on the screen, a field it does not name)?
+pub fn test_may_be_wrong(err: &str) -> bool {
+    err.contains(NOT_FOUND_WITHIN) || err.contains(NO_FIELD)
+}
+
+/// Starts the error of a design that could not be read (from Figma or its cache).
+pub const DESIGN_UNREAD: &str = "the design could not be read: ";
+
+/// Starts the error of a `strict` design step whose screen differs: the step made the issue already.
+pub const DIFFERS_FROM_DESIGN: &str = "the screen differs from its design: ";
+
+/// Starts the error of a screen that is not the one a design shows.
+pub const NOT_THE_DESIGN: &str = "the screen does not look like the design";
+
+/// Says in a "not found" error which text on the screen the step may have meant.
+pub const DID_YOU_MEAN: &str = "Did you mean ";
 
 /// How long macOS may take to load its text recognition model.
 const OCR_LOAD: Duration = Duration::from_secs(90);

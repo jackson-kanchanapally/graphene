@@ -63,6 +63,13 @@ struct State {
     seen_findings: usize,
 }
 
+/// The answer to a call that panicked: an internal error, with what the panic said.
+fn panicked(msg: &Value, p: &(dyn std::any::Any + Send)) -> Value {
+    let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+    json!({"jsonrpc": "2.0", "id": msg.get("id").cloned().unwrap_or(Value::Null),
+        "error": {"code": -32603, "message": format!("graphene failed inside this call ({what}); the other sessions go on")}})
+}
+
 /// A poisoned lock (a call that panicked) still holds usable data: keep serving the other calls.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -226,11 +233,11 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_finish",
-            "Finish the session: record the findings, fix prompts and backend logs, add the run to the results workbook (graphene-results.xlsx), and return the analysis (findings grouped by root cause, new vs known, flows to repair); optionally build the PDF report. The steps you drove are saved as a replayable flow (.graphene/flows/<feature>.yaml) unless one exists.",
+            "Finish the session: record the findings, fix prompts and backend logs, add the run to the results workbook (graphene-results.xlsx), and return the analysis (findings grouped by root cause, new vs known, flows to repair); optionally build the PDF report. The steps you drove are saved as a replayable flow (.graphene/flows/<feature>.yaml) when every step passed and none exists yet.",
             json!({
                 "pdf": {"type": "boolean", "description": "Build the PDF report (format from graphene.yaml report.pdf)"},
                 "feature": {"type": "string", "description": "Limit the PDF to this feature"},
-                "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in .graphene/flows (default true; never overwrites an existing flow)"}
+                "save_flow": {"type": "boolean", "description": "Save the steps of this session as a replayable flow in .graphene/flows (default true; only when every step passed; never overwrites an existing flow)"}
             }),
             &[]
         ),
@@ -1141,7 +1148,10 @@ pub fn serve(cfg: Config) -> Result<()> {
         if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
             let (server, stdout) = (server.clone(), stdout.clone());
             calls.push(std::thread::spawn(move || {
-                if let Some(r) = server.handle(&msg) {
+                // (A call that panics answers with an error, and the other sessions go on: see `lock`.)
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.handle(&msg)))
+                    .unwrap_or_else(|p| Some(panicked(&msg, p.as_ref())));
+                if let Some(r) = r {
                     write(&stdout, &r);
                 }
             }));
@@ -1171,6 +1181,17 @@ pub fn serve(cfg: Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_call_that_panics_is_answered_with_an_error() {
+        let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call"});
+        let caught = std::panic::catch_unwind(|| panic!("index out of bounds")).unwrap_err();
+        let r = panicked(&msg, caught.as_ref());
+        assert_eq!((r["id"].clone(), r["error"]["code"].clone()), (json!(7), json!(-32603)));
+        assert!(r["error"]["message"].as_str().unwrap().contains("index out of bounds"), "{r}");
+        let owned = std::panic::catch_unwind(|| panic!("{} left", 3)).unwrap_err();
+        assert!(panicked(&msg, owned.as_ref())["error"]["message"].as_str().unwrap().contains("3 left"));
+    }
     use super::*;
 
     fn with_slots(ids: &[(&str, &str)]) -> Server {

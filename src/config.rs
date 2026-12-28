@@ -1,7 +1,7 @@
 //! `graphene.yaml` configuration. Every field has a sensible default so an
 //! empty (or missing) config file still works.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -403,7 +403,7 @@ impl Default for IntegrationsConfig {
 pub struct FlowsConfig {
     /// Where recorded flows are saved (relative to graphene.yaml).
     pub dir: String,
-    /// Save each AI-driven or plain-English session as a replayable flow when it finishes.
+    /// Save each AI-driven or plain-English session as a replayable flow when it finishes with every step passed.
     pub record: bool,
     /// When a replayed step's element is gone, find it by its other attributes or a close text match, and
     /// update the step in the flow file.
@@ -475,6 +475,9 @@ pub struct AiConfig {
     pub base_url: Option<String>,
     /// Environment variable holding the API key.
     pub api_key_env: Option<String>,
+    /// Read the token of `ant auth login`. Off unless set: another program
+    /// named `ant` (Apache Ant) would otherwise be run in the project folder.
+    pub ant_login: bool,
     /// Effort level sent to Anthropic models (low|medium|high|xhigh|max).
     pub effort: Option<String>,
     pub max_steps: usize,
@@ -490,6 +493,7 @@ impl Default for AiConfig {
             model: "claude-opus-5-5".into(),
             base_url: None,
             api_key_env: None,
+            ant_login: false,
             effort: None,
             max_steps: 40,
             screenshots: true,
@@ -621,6 +625,14 @@ impl Config {
         // `.graphene/graphene.yaml` belongs to the project folder around it.
         if parent.file_name().is_some_and(|n| n == WORKSPACE) {
             parent = parent.parent().map(Path::to_path_buf).unwrap_or(parent);
+        }
+        if let Some(pkg) = cfg.app.android.as_ref().map(|a| a.package.trim()).filter(|p| !p.is_empty()) {
+            if !crate::device::android::is_package(pkg) {
+                bail!(
+                    "app.android.package in {} is `{pkg}`, which is not an Android package name (such as com.example.shop)",
+                    path.display()
+                );
+            }
         }
         cfg.root = parent;
         cfg.report.pdf.drop_example_company();
@@ -790,6 +802,19 @@ mod tests {
         cfg.ensure_workspace();
         assert!(!root.join("graphene/.gitignore").exists(), "tracked files mean the team commits the folder");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_android_package_that_could_break_a_shell_line_is_refused() {
+        let dir = std::env::temp_dir().join(format!("graphene-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("graphene.yaml");
+        std::fs::write(&file, "app:\n  android:\n    package: \"com.x; reboot\"\n").unwrap();
+        let err = Config::load(Some(&file)).unwrap_err().to_string();
+        assert!(err.contains("not an Android package name"), "{err}");
+        std::fs::write(&file, "app:\n  android:\n    package: com.example.shop\n").unwrap();
+        assert!(Config::load(Some(&file)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

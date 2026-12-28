@@ -90,8 +90,9 @@ fn api_key(cfg: &AiConfig) -> Option<(String, bool)> {
                 return Some((t, true));
             }
         }
-        // `ant auth login` profile.
-        if crate::util::which("ant").is_some() {
+        // `ant auth login` profile, only when asked for: an `ant` on PATH may
+        // be Apache Ant, which would run the build file in this folder.
+        if cfg.ant_login && crate::util::which("ant").is_some() {
             if let Ok(t) = crate::util::run_str("ant", &["auth", "print-credentials", "--access-token"]) {
                 let t = t.trim().to_string();
                 if !t.is_empty() && !t.starts_with('{') {
@@ -133,7 +134,7 @@ fn http_post(url: &str, headers: &[(&str, String)], body: &Value) -> Result<(u16
 /// One decision from the model.
 fn decide(cfg: &AiConfig, prompt: &str, jpeg: Option<&[u8]>) -> Result<Value> {
     let (cred, bearer) = api_key(cfg).context(
-        "no AI credentials: run `ant auth login` or set ANTHROPIC_API_KEY (or configure ai.provider/ai.base_url for another model)",
+        "no AI credentials: set ANTHROPIC_API_KEY, or run `ant auth login` and set ai.ant_login: true (or configure ai.provider/ai.base_url for another model)",
     )?;
     let img_b64 = jpeg.map(|p| base64::engine::general_purpose::STANDARD.encode(p));
     if cfg.provider == "anthropic" {

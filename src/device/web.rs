@@ -224,6 +224,25 @@ pub fn shared_server(cfg: &Config) -> Result<Option<Group>> {
     start_server(app, &cfg.root, &address(&app.url, &cfg.root))
 }
 
+/// A log file only this user can read, written afresh; a link left in its place is removed, not followed.
+fn private_log(path: &Path) -> std::io::Result<std::fs::File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::remove_file(path)?;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        o.mode(0o600);
+        let f = o.open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        return Ok(f);
+    }
+    #[allow(unreachable_code)]
+    o.open(path)
+}
+
 /// Start the app's own server (`app.web.start`) when nothing answers at its address.
 fn start_server(app: &WebApp, root: &Path, url: &str) -> Result<Option<Group>> {
     let local = parts(url).is_some_and(|(_, host, _)| is_local(&host));
@@ -237,10 +256,13 @@ fn start_server(app: &WebApp, root: &Path, url: &str) -> Result<Option<Group>> {
         );
     };
     eprintln!("  starting your web app: {start}");
-    let log = std::env::temp_dir().join(format!("graphene-server-{}.log", std::process::id()));
+    // In the project's own folder, not the shared temporary one, where another user could set the name up first.
+    let ws = root.join(crate::config::WORKSPACE);
+    crate::config::ensure_workspace_dir(&ws);
+    let log = ws.join("web-server.log");
     let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
     cmd.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(start).current_dir(root);
-    let out = std::fs::File::create(&log).with_context(|| format!("writing {}", log.display()))?;
+    let out = private_log(&log).with_context(|| format!("writing {}", log.display()))?;
     cmd.stdout(out.try_clone()?).stderr(out);
     let mut server = Group::spawn(&mut cmd, None).with_context(|| format!("starting `{start}`"))?;
     let until = Instant::now() + Duration::from_secs(app.start_timeout_s);
@@ -733,10 +755,8 @@ impl Web {
     }
 
     fn run_browser_once(&mut self, with: Option<&Path>) -> Result<Arc<Cdp>> {
-        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let profile = std::env::temp_dir().join(format!("graphene-web-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&profile);
+        // A new folder only this user can open: a profile someone else set up first could bring its own settings.
+        let profile = crate::util::private_dir("graphene-web")?;
         std::fs::create_dir_all(profile.join("Default"))?;
         for (name, from) in with.into_iter().flat_map(|w| STORES.iter().map(move |s| (s, w.join(s)))).filter(|(_, p)| p.is_dir()) {
             super::copy_tree(&from, &profile.join("Default").join(name))?;
@@ -798,6 +818,7 @@ impl Web {
         }
         let state = self.state.clone();
         let cdp = Cdp::connect(port, &path, Box::new(move |c, session, method, p| on_event(c, &state, session, method, p)))?;
+        let downloads = profile.join("Downloads");
         self.browser = Some(Browser { cdp: cdp.clone(), group, profile });
         self.open = false;
         let v = cdp.call("", "Browser.getVersion", json!({}), ANSWER)?;
@@ -807,7 +828,7 @@ impl Web {
         if let Some(l) = &mut lock(&self.state).look {
             l.agent = v["userAgent"].as_str().unwrap_or_default().to_string();
         }
-        cdp.send("", "Browser.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": std::env::temp_dir()}));
+        cdp.send("", "Browser.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": downloads}));
         cdp.call("", "Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}), ANSWER)?;
         Ok(cdp)
     }
@@ -1281,6 +1302,64 @@ impl Device for Web {
         self.mouse(&session, "mouseReleased", (x, y), false)
     }
 
+    fn styles(&mut self, at: &[super::Rect]) -> Result<Option<super::Styles>> {
+        // For each element: what is at its middle, through shadow roots and frames of the same site, and of that the
+        // element whose box is the one asked about (not a header drawn over it, nor an icon in it). Its text's colour
+        // and font come from the element holding the text. A transparent background shows the one behind it; the
+        // page's own is the body's, or the root's.
+        let code = format!(
+            r#"(() => {{
+  const alpha = c => {{ const m = /rgba?\(([^)]*)\)/.exec(c || ''); if (!m) return c === 'transparent' ? 0 : 1;
+    const p = m[1].split(/[\s,\/]+/).filter(Boolean); if (p.length < 4) return 1;
+    return p[3].endsWith('%') ? parseFloat(p[3]) / 100 : parseFloat(p[3]); }};
+  const clear = c => !c || alpha(c) < 0.05;
+  const up = e => e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
+  const behind = e => {{ for (; e; e = up(e)) {{ const b = getComputedStyle(e).backgroundColor; if (!clear(b)) return b; }} return null; }};
+  const root = getComputedStyle(document.documentElement).backgroundColor;
+  const page = behind(document.body) || (clear(root) ? null : root);
+  const pierce = (r, x, y) => {{ const out = [];
+    for (const e of r.elementsFromPoint(x, y)) {{
+      if (e.shadowRoot && e.shadowRoot !== r) for (const s of pierce(e.shadowRoot, x, y)) if (s !== e && !out.includes(s)) out.push(s);
+      if (!out.includes(e)) out.push(e); }}
+    return out; }};
+  const stack = (x, y) => {{ let doc = document, ox = 0, oy = 0;
+    for (let depth = 0; depth < 5; depth++) {{
+      const list = pierce(doc, x - ox, y - oy).map(e => [e, ox, oy]);
+      const f = list.length && list[0][0];
+      let inner = null; try {{ inner = f && f.tagName === 'IFRAME' && f.contentDocument; }} catch (_) {{}}
+      if (!inner) return list;
+      const r = f.getBoundingClientRect(); ox += r.left + f.clientLeft; oy += r.top + f.clientTop; doc = inner; }}
+    return []; }};
+  const own = e => [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+  return {{ page, at: {rects}.map(([x1, y1, x2, y2]) => {{
+    const list = stack((x1 + x2) / 2, (y1 + y2) / 2);
+    if (!list.length) return null;
+    const box = ([e, ox, oy]) => {{ const r = e.getBoundingClientRect(); return [r.left + ox, r.top + oy, r.right + ox, r.bottom + oy]; }};
+    const near = b => Math.abs(b[0] - x1) <= 3 && Math.abs(b[1] - y1) <= 3 && Math.abs(b[2] - x2) <= 3 && Math.abs(b[3] - y2) <= 3;
+    const within = b => b[0] >= x1 - 3 && b[1] >= y1 - 3 && b[2] <= x2 + 3 && b[3] <= y2 + 3;
+    const el = (list.find(p => near(box(p))) || list.find(p => within(box(p))) || list[0])[0];
+    let ink = el;
+    if (!own(el)) {{ const w = el.ownerDocument.createTreeWalker(el, 1); for (let n = w.nextNode(); n; n = w.nextNode()) if (own(n)) {{ ink = n; break; }} }}
+    const s = getComputedStyle(el), t = getComputedStyle(ink);
+    // (A control the browser draws itself, appearance auto, has a border and corners of its own, not its style's.)
+    const drawn = (s.appearance || s.webkitAppearance || 'none') === 'none';
+    // (Of a border on some sides only, a line under a field, the widest side's colour; of corners rounded unalike, the
+    // roundest.)
+    const side = ['Top', 'Right', 'Bottom', 'Left'].map(k => [parseFloat(s['border' + k + 'Width']) || 0, s['border' + k + 'Color']])
+      .filter(([w, c]) => w > 0 && !clear(c)).sort((a, b) => b[0] - a[0])[0];
+    const border = drawn && side ? side[1] : null;
+    const round = Math.max(...['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map(k => parseFloat(s['border' + k + 'Radius']) || 0));
+    return {{ color: t.color, background: behind(el) || page, size: parseFloat(t.fontSize), weight: parseInt(t.fontWeight, 10),
+      family: t.fontFamily, align: t.textAlign, radius: drawn ? round : null, border }};
+  }}) }};
+}})()"#,
+            rects = serde_json::to_string(&at.iter().map(|r| [r.x1, r.y1, r.x2, r.y2]).collect::<Vec<_>>())?
+        );
+        let v = self.eval(&self.page()?, &code)?;
+        let at: Vec<Option<super::Style>> = serde_json::from_value(v["at"].clone()).unwrap_or_default();
+        Ok(Some(super::Styles { page: v["page"].as_str().map(str::to_string), at }))
+    }
+
     fn hover(&mut self, x: i32, y: i32) -> Result<()> {
         if self.phone() {
             bail!("a phone has no mouse to hover with: tap instead");
@@ -1673,7 +1752,7 @@ impl Device for Web {
         }))
     }
 
-    fn set_proxy(&mut self, _port: Option<u16>) -> Result<()> {
+    fn set_proxy(&mut self, _port: Option<u16>, _service: &str) -> Result<()> {
         bail!("the browser reports its calls itself: no proxy is needed (network.capture: auto)")
     }
 

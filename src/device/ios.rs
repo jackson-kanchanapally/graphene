@@ -913,7 +913,16 @@ impl Device for Ios {
     }
 
     fn clear_data(&mut self, app: &str) -> Result<()> {
-        let Some(data) = self.data_container(app)? else { bail!("a physical iPhone can't clear an app's data: reinstall the app instead") };
+        let Some(data) = self.data_container(app)? else {
+            if !self.sim() {
+                bail!("a physical iPhone can't clear an app's data: reinstall the app instead");
+            }
+            // (simctl answers "(null)" for an app that comes with iOS, such as Settings: its data is iOS's own.)
+            bail!(
+                "{app} has no data of its own on this simulator to clear (an app that comes with iOS keeps its data with \
+                 the system), so it can't be opened fresh: open it without a fresh start"
+            );
+        };
         self.stop(app)?;
         super::empty_dir(&data)?;
         // (Settings are cached by the simulator's preferences daemon: through it, or they come back.)
@@ -1137,12 +1146,12 @@ impl Device for Ios {
         Ok(v)
     }
 
-    fn set_proxy(&mut self, port: Option<u16>) -> Result<()> {
+    fn set_proxy(&mut self, port: Option<u16>, service: &str) -> Result<()> {
         // Simulators share the Mac's network stack, so the macOS system proxy applies. The settings from before
         // are saved and put back afterwards (see network/macproxy.rs).
         match port {
             Some(p) if self.system_proxy.is_none() => {
-                self.system_proxy = Some(crate::network::macproxy::SystemProxy::enable(p, &crate::network::macproxy::fallback_service())?);
+                self.system_proxy = Some(crate::network::macproxy::SystemProxy::enable(p, service)?);
             }
             Some(_) => {}
             None => {

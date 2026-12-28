@@ -156,7 +156,7 @@ impl Test {
 
 fn is_check(a: &flow::Action) -> bool {
     use flow::Action::*;
-    matches!(a, AssertVisible { .. } | AssertNotVisible { .. } | ExpectApi { .. } | WaitFor { .. } | SameScreenshot { .. })
+    matches!(a, AssertVisible { .. } | AssertNotVisible { .. } | ExpectApi { .. } | WaitFor { .. } | SameScreenshot { .. } | MatchDesign(_))
 }
 
 fn documents(text: &str) -> Vec<Value> {

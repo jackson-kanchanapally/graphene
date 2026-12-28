@@ -1,0 +1,36 @@
+<style>
+  body { font: 12px Inter, system-ui, sans-serif; margin: 12px; color: #222 }
+  p { margin: 0 0 10px } b { font-weight: 600 } .bad { color: #b00020 }
+  button { font: inherit; padding: 6px 12px; margin-right: 6px; border-radius: 6px; border: 1px solid #ccc; background: #fff; cursor: pointer }
+  button.main { background: #0d6efd; color: #fff; border-color: #0d6efd }
+</style>
+<p id="what">Reading the frames…</p>
+<p id="said"></p>
+<button class="main" id="again">Send again</button><button id="save">Save as a file</button><button id="close">Close</button>
+<script>
+  let last = null;
+  const $ = (id) => document.getElementById(id);
+  // graphene listens on this computer while `graphene figma` runs.
+  async function deliver(d) {
+    $('what').innerHTML = `<b>${d.frames}</b> frame${d.frames === 1 ? '' : 's'} of “${d.name}”`;
+    try {
+      const r = await fetch('http://localhost:7357/design?name=' + encodeURIComponent(d.name), { method: 'POST', body: d.json, headers: { 'Content-Type': 'text/plain' } });
+      const said = await r.text();
+      $('said').className = r.ok ? '' : 'bad';
+      $('said').textContent = said;
+    } catch (_) {
+      $('said').className = 'bad';
+      $('said').textContent = 'graphene is not listening. In the app’s folder run: graphene figma — then Send again. Or save as a file into the app’s designs folder.';
+    }
+  }
+  onmessage = (e) => { const d = e.data.pluginMessage; if (d && d.type === 'design') { last = d; deliver(d); } };
+  $('again').onclick = () => parent.postMessage({ pluginMessage: { type: 'send' } }, '*');
+  $('close').onclick = () => parent.postMessage({ pluginMessage: { type: 'close' } }, '*');
+  $('save').onclick = () => {
+    if (!last) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([last.json], { type: 'application/json' }));
+    a.download = last.name.replace(/[^\w.-]+/g, '-') + '.json';
+    a.click();
+  };
+</script>
