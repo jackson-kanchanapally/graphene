@@ -720,10 +720,15 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                         l.para(&t(line.trim()), size, Font::Regular, ink);
                     }
                 }
-                let gaps = crate::coverage::load(input.run_dir).map(|c| (c.headline(), c.gaps())).filter(|(_, g)| !g.is_empty());
-                if let Some((head, gaps)) = gaps {
-                    l.heading("Not tested");
-                    l.para(&t(&format!("{head}.")), 10.5, Font::Regular, INK);
+                if let Some(c) = crate::coverage::load(input.run_dir) {
+                    l.heading(&t(&c.feature.as_ref().map_or("Every flow of the app".into(), |f| format!("Every flow of {f}"))));
+                    l.para(&t(&format!("{}.", c.headline())), 10.5, Font::Regular, INK);
+                    let rows: Vec<Vec<String>> = c.table().iter().map(|r| r.iter().map(|x| t(x)).collect()).collect();
+                    table(&mut l, &["Flow", "Result", "Why"], &[0.0, 60.0, 170.0], &rows);
+                    let gaps = c.other_gaps();
+                    if !gaps.is_empty() {
+                        l.heading("Not tested");
+                    }
                     for g in &gaps {
                         l.para(&t(&format!("- {g}")), 10.0, Font::Regular, MUTED);
                     }

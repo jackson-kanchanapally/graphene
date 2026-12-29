@@ -278,8 +278,11 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
                 crate::network::Condition::Slow { latency_ms, kbps } => {
                     map(vec![("latency", ms(*latency_ms)), ("kbps", Value::Number((*kbps).into()))])
                 }
-                crate::network::Condition::Fail { url_contains, status } => {
-                    map(vec![("fail", s(url_contains)), ("status", Value::Number((*status as u64).into()))])
+                crate::network::Condition::Fail(a) => {
+                    let mut step = vec![(if a.body.is_some() { "answer" } else { "fail" }, s(&a.url_contains))];
+                    step.push(("status", Value::Number((a.status as u64).into())));
+                    step.extend(a.body.as_deref().map(|b| ("body", s(b))));
+                    map(step)
                 }
             },
         )]),

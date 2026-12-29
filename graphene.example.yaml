@@ -48,6 +48,7 @@ network:
   backend_hosts: []          # e.g. [api.example.com]; empty = all hosts except ignore_hosts
   slow_ms: 3000
   redact_headers: [authorization, cookie, set-cookie, x-api-key]
+  # redact_fields: [name, email, phone, address]   # personal data, saved as <email-1>
   # passthrough_hosts: [ws.example.com]    # websockets / pinned hosts, not decrypted
   # ios_system_proxy: true                 # capture iOS simulators even without `graphene setup-capture`
 

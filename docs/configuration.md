@@ -41,7 +41,8 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `network.passthrough_hosts` | `[]` | Tunnelled without decryption |
 | `network.slow_ms` | 3000 | Slow-response threshold |
 | `network.logcat_tags` | OkHttp tags | logcat tags to parse |
-| `network.redact_headers` | auth, cookies, api keys | Masked in saved logs, with any header named like a credential (`X-Auth-Token`, `X-Session-Id`…) |
+| `network.redact_headers` | auth, cookies, api keys | Masked in saved calls, with any header named like a credential (`X-Auth-Token`, `X-Session-Id`…) |
+| `network.redact_fields` | `[]` | Fields with personal data, e.g. `[name, email, customer.address]`: saved calls have placeholders such as `<email-1>` instead ([more](network.md#secrets-and-personal-data-in-saved-calls)) |
 | `network.ios_system_proxy` | false | Capture iOS simulator traffic even without `graphene setup-capture` (normally it turns on by itself for simulators set up with it) |
 | `network.macos_network_service` | `Wi-Fi` | Used when the active network service cannot be detected |
 | `checks.enabled` | true | |

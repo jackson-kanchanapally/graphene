@@ -42,10 +42,12 @@ pub fn junit(data: &RunData) -> String {
         data.meta.unfinished.contains(name) && !steps.iter().any(|s| s.status == StepStatus::Failed)
     };
     let errors = data.meta.errors.len() + flows.iter().filter(|(n, v)| cut_off(n, v)).count();
+    let idle = |v: &[&crate::session::StepRecord]| v.iter().all(|s| s.status == StepStatus::Skipped);
+    let idle_flows = flows.iter().filter(|(_, v)| idle(v)).count();
     let failed_flows = flows.iter().filter(|(_, v)| v.iter().any(|s| s.status == StepStatus::Failed)).count();
     let _ = writeln!(
         out,
-        "  <testsuite name=\"{suite_name}\" tests=\"{}\" failures=\"{failed_flows}\" errors=\"{errors}\" time=\"{}\">",
+        "  <testsuite name=\"{suite_name}\" tests=\"{}\" failures=\"{failed_flows}\" errors=\"{errors}\" skipped=\"{idle_flows}\" time=\"{}\">",
         flows.len() + data.meta.errors.len(),
         secs(data.meta.duration_ms)
     );
@@ -67,6 +69,9 @@ pub fn junit(data: &RunData) -> String {
                     xml(&f.error.clone().unwrap_or_default()),
                     xml(&log)
                 );
+            }
+            None if idle(steps) => {
+                let _ = write!(out, ">\n      <skipped message=\"not run: what it needs did not pass\"/>\n    </testcase>\n");
             }
             None if cut_off(name, steps) => {
                 let _ = write!(
@@ -134,7 +139,7 @@ pub fn issue_body(f: &Finding, data: &RunData, run_dir: &Path) -> String {
             Owner::Unknown => "owner unclear",
         },
         if f.regression { " · **regression** (this step passed in the previous run)" } else { "" },
-        f.description.trim()
+        crate::network::redact::in_markdown(f.description.trim())
     );
     if !f.repro.is_empty() {
         s.push_str("**Steps to reproduce**\n\n");

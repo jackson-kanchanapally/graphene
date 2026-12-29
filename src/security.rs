@@ -219,7 +219,7 @@ pub fn secrets_in_urls<'a>(exs: &'a [Exchange], secrets: &[String]) -> Vec<&'a E
 }
 
 /// The name of a URL parameter (`name=value`) that holds a password, code or access token, going by its name.
-fn secret_param(pair: &str) -> Option<&str> {
+pub fn secret_param(pair: &str) -> Option<&str> {
     // Marks a place in a list, a device or a form.
     const NO_SECRET: &[&str] = &["page", "next", "prev", "cursor", "sync", "continuation", "csrf", "xsrf", "push", "device", "fcm", "apns"];
     let (name, value) = pair.split_once('=')?;
@@ -238,15 +238,6 @@ pub fn secret_params(exs: &[Exchange]) -> Vec<(&Exchange, String)> {
             Some((e, query.split('&').find_map(secret_param)?.to_string()))
         })
         .collect()
-}
-
-/// A URL with the values of its secret parameters masked, as it may be written to results and reports.
-pub fn mask_params(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else { return url.to_string() };
-    let (query, fragment) = query.split_once('#').map_or((query, None), |(q, f)| (q, Some(f)));
-    let masked: Vec<String> =
-        query.split('&').map(|p| secret_param(p).map_or_else(|| p.to_string(), |name| format!("{name}={}", crate::flow::MASK))).collect();
-    format!("{base}?{}{}", masked.join("&"), fragment.map(|f| format!("#{f}")).unwrap_or_default())
 }
 
 /// A URL with every typed secret masked.
@@ -297,8 +288,6 @@ mod tests {
                 .into();
         let names: Vec<String> = secret_params(&exs).into_iter().map(|(_, n)| n).collect();
         assert_eq!(names, ["access_token", "password"]);
-        assert_eq!(mask_params(&exs[0].url), format!("https://api.example.com/v1/items?id=7&access_token={}", crate::flow::MASK));
-        assert_eq!(mask_params(&exs[2].url), exs[2].url);
     }
 
     #[test]

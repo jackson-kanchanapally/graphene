@@ -138,6 +138,20 @@ fn run_block_steps(s: &mut Session, b: &Block, label: Option<&str>) -> StepOutco
     if !out.ok && b.optional { fine(s, b.describe()) } else { out }
 }
 
+/// A test that can't be run as things are: its steps are listed as such, and it has neither passed nor failed.
+fn not_run(s: &mut Session, f: &Flow, why: String) -> FlowResult {
+    s.set_flow(Some(f.name.clone()), f.feature.clone());
+    if !s.quiet {
+        eprintln!("▶ {}\n       – not run: {why}", f.name);
+    }
+    for a in &f.steps {
+        s.skip(a);
+    }
+    FlowResult { name: f.name.clone(), passed: false, steps: 0, failed_step: Some(why), mode: NOT_RUN.into() }
+}
+
+const NOT_RUN: &str = "not run";
+
 /// Run a flow from step `start` (0-based), e.g. to continue after a step was redone by hand.
 pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
     // A flow that starts from a setup state begins with the app open in that state.
@@ -145,14 +159,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
     if start == 0 {
         if let Some(name) = &f.setup {
             if let Err(why) = prepare(s, name, f.source.as_deref()) {
-                s.set_flow(Some(f.name.clone()), f.feature.clone());
-                if !s.quiet {
-                    eprintln!("▶ {}  ✗ skipped: {why}", f.name);
-                }
-                for a in &f.steps {
-                    s.skip(a);
-                }
-                return FlowResult { name: f.name.clone(), passed: false, steps: 0, failed_step: Some(why), mode: "flow".into() };
+                return not_run(s, f, why);
             }
             // The app is already open in that state: relaunching (or clearing it) would only undo that.
             start = f.steps.iter().take_while(|a| matches!(a, Action::Stop | Action::Launch { .. })).count();
@@ -443,7 +450,15 @@ pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize)
     let feature = s.feature.clone();
     let ran = run_file_inner(s, path, force_ai, start);
     s.feature = feature;
+    let test = flow::read_saved(path.to_path_buf());
+    s.not_passed.retain(|t| t.path != test.path);
+    if !ran.as_ref().is_ok_and(|(r, _)| r.passed) {
+        s.not_passed.push(test);
+    }
     let (r, case) = ran?;
+    if r.mode == NOT_RUN {
+        return Ok(r);
+    }
     // (One that was cut off has neither passed nor failed: see `RunMeta::unfinished`.)
     if start == 0 && (r.passed || !crate::util::stopping()) {
         s.meta.flow_runs.push(FlowRun {
@@ -483,6 +498,11 @@ fn run_file_inner(s: &mut Session, path: &Path, force_ai: bool, start: usize) ->
     crate::rules::note(&s.cfg, path, s.feature.as_deref(), &mut case);
     if case.precondition.is_none() {
         case.precondition = f.setup.as_ref().map(|x| format!("Starts from the setup \"{x}\""));
+    }
+    let lacking = f.needs.iter().filter(|_| start == 0).find_map(|n| s.not_passed.iter().find(|t| t.is(n)));
+    if let Some(t) = lacking {
+        let why = format!("it needs \"{}\", which did not pass", if t.name.is_empty() { &t.stem } else { &t.name });
+        return Ok((not_run(s, &f, why), case));
     }
     Ok((run_flow_from(s, &f, start), case))
 }

@@ -22,6 +22,7 @@ Around a run:
 |---|---|
 | `compare.rs` | Compares a run with the previous run of the same test (findings by fingerprint, UI and accessibility ones by title alone; steps, screens, timings, API shapes) → `changes.json` |
 | `security.rs` | Scans app logs and API traffic for secrets, card numbers, plain HTTP and secrets in URLs |
+| `network/redact.rs` | Takes secrets and personal data (`network.redact_fields`) out of a call before it is saved or shown |
 | `matrix.rs` | Runs one command on several devices as child processes and combines their runs; with `run --split`, combines them into one result (flaky flows, one compare for the whole suite) |
 | `mcp.rs` | The MCP server: sessions with ids, and tool calls on their own threads so agents on different devices run in parallel |
 | `claim.rs` | Device claims shared by every graphene process (`~/.graphene/claims/`), so runs from different harnesses never drive the same device |

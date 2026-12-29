@@ -590,6 +590,10 @@ fn print_summary(
     for n in flow_notes(data) {
         eprintln!("{n}");
     }
+    let idle = data.not_run();
+    if !idle.is_empty() {
+        eprintln!("Not run, as what they need did not pass: {}", idle.join(", "));
+    }
     if !data.meta.stuck.is_empty() {
         eprintln!("\n{} flow step(s) could not find their element; the run went on without them:", data.meta.stuck.len());
         for st in &data.meta.stuck {
@@ -719,7 +723,10 @@ fn real_main(mut cli: Cli) -> Result<i32> {
     if let Cmd::Run { require_confirmed: true, .. } = &cli.cmd {
         rules::require();
     }
+    // (Several names are run in the order they are given.)
+    let mut one_name = true;
     if let Cmd::Run { paths, tags, exclude_tags, .. } = &mut cli.cmd {
+        one_name = paths.len() <= 1;
         let dir = cfg.resolve(&cfg.flows.dir);
         if paths.is_empty() && tags.is_empty() && exclude_tags.is_empty() {
             let tests = flow::list_saved(&dir);
@@ -742,6 +749,14 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 let files = flow::with_tags(flow::collect_files(paths), tags, exclude_tags);
                 if files.is_empty() {
                     anyhow::bail!("no flow/scenario files found in {:?}", paths);
+                }
+                let tests: Vec<flow::Saved> = files.iter().cloned().map(flow::read_saved).collect();
+                if let Some(t) = tests.iter().find(|t| t.needs.iter().any(|n| tests.iter().any(|x| x.is(n)))) {
+                    anyhow::bail!(
+                        "\"{}\" needs another of these tests to run first (`needs:`), so they can't be split between devices: run them \
+                         without --split",
+                        t.stem
+                    );
                 }
                 let variants: Vec<String> = variants.iter().map(|v| v.trim().to_string()).collect();
                 let items = queue::plan(&cfg.output_root(), &files, &variants);
@@ -866,6 +881,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             if files.is_empty() {
                 anyhow::bail!("no flow/scenario files found in {:?}", paths);
             }
+            let files = coverage::in_order(&cfg, files, one_name)?;
             // Maestro flows say which app they test: no graphene.yaml is needed to run them.
             let mut cfg = cfg;
             let mut opts = opts;
@@ -905,6 +921,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             let passes = if variants.is_empty() { vec![(String::new(), vec![])] } else { variants };
             for (variant, settings) in &passes {
                 s.variant = (!variant.is_empty()).then(|| variant.clone());
+                s.not_passed.clear();
                 if let Err(e) = settings.iter().try_for_each(|(k, v)| s.change_setting(*k, v)) {
                     eprintln!("✗ variant {variant}: {e:#}");
                     s.meta.errors.push(format!("variant {variant}: {e:#}"));
@@ -1061,7 +1078,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                         println!(
                             "{} {} → {} ({} ms){verdict}",
                             e.method,
-                            security::mask_params(&e.url),
+                            network::redact::clean_url(e, &cfg.network),
                             if e.status == 0 { e.error.clone().unwrap_or_default() } else { e.status.to_string() },
                             e.duration_ms
                         );

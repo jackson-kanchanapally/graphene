@@ -34,8 +34,8 @@ pub struct Faults {
     pub latency_ms: u64,
     /// Response bandwidth limit in KB/s (0 = unlimited).
     pub kbps: u64,
-    /// Requests whose URL contains the text get this status from graphene instead of the server.
-    pub fail: Vec<(String, u16)>,
+    /// Requests that graphene answers instead of the server.
+    pub fail: Vec<super::Answer>,
 }
 
 pub struct ProxyHandle {
@@ -571,16 +571,15 @@ fn exchange(
     if faults.latency_ms > 0 {
         std::thread::sleep(Duration::from_millis(faults.latency_ms));
     }
-    if let Some((_, status)) = faults.fail.iter().find(|(part, _)| url.contains(part.as_str())) {
-        let body = format!("{{\"error\":\"simulated by graphene\",\"status\":{status}}}");
-        ex.status = *status;
+    if let Some(answer) = super::Answer::to(&faults.fail, url) {
+        let (status, body, kind) = (answer.status, answer.body(), answer.content_type());
+        ex.status = status;
         ex.injected = true;
         ex.resp_body = body.clone();
         ex.duration_ms = t0.elapsed().as_millis() as u64;
         ctx.store.lock().unwrap().push(ex);
         client.write_all(
-            format!("HTTP/1.1 {status} Simulated\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-                .as_bytes(),
+            format!("HTTP/1.1 {status} Simulated\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
         )?;
         client.flush()?;
         return Ok(true);
@@ -789,13 +788,22 @@ mod tests {
         drop(st);
 
         // Simulated server error: answered by the proxy, marked as injected.
-        h.faults.lock().unwrap().fail.push(("/balance".into(), 503));
+        h.faults.lock().unwrap().fail.push(super::super::Answer { url_contains: "/balance".into(), status: 503, body: None });
         let mut c = TcpStream::connect(("127.0.0.1", pport)).unwrap();
         write!(c, "GET http://127.0.0.1:{sport}/balance HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
         let mut buf = [0u8; 256];
         let n = c.read(&mut buf).unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 503"));
         assert!(store.lock().unwrap().last().unwrap().injected);
+
+        // An answer of the test's own, given later for the same address.
+        let answer = super::super::Answer { url_contains: "/balance".into(), status: 200, body: Some("{\"balance\":7}".into()) };
+        h.faults.lock().unwrap().fail.push(answer);
+        let mut c = TcpStream::connect(("127.0.0.1", pport)).unwrap();
+        write!(c, "GET http://127.0.0.1:{sport}/balance HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let n = c.read(&mut buf).unwrap();
+        let said = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(said.starts_with("HTTP/1.1 200") && said.ends_with("{\"balance\":7}"), "{said}");
 
         // Offline: the connection closes without an answer.
         h.faults.lock().unwrap().offline = true;

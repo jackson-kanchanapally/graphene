@@ -245,6 +245,8 @@ pub struct NetworkConfig {
     pub logcat_tags: Vec<String>,
     /// Header values masked in saved logs.
     pub redact_headers: Vec<String>,
+    /// Body fields and address parameters whose values are personal: saved as placeholders (`<email-1>`).
+    pub redact_fields: Vec<String>,
     /// iOS simulator: set the macOS system proxy for the duration of a run.
     pub ios_system_proxy: bool,
     /// macOS network service used for `ios_system_proxy`.
@@ -293,6 +295,7 @@ impl Default for NetworkConfig {
             slow_ms: 3000,
             logcat_tags: vec!["okhttp.OkHttpClient".into(), "OkHttp".into()],
             redact_headers: vec!["authorization".into(), "cookie".into(), "set-cookie".into(), "x-api-key".into()],
+            redact_fields: vec![],
             ios_system_proxy: false,
             macos_network_service: "Wi-Fi".into(),
         }

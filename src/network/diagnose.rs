@@ -103,7 +103,7 @@ impl Diagnosis {
 
     /// The error names a request field that was missing or empty.
     pub fn bad_input(&self) -> bool {
-        self.fields.iter().any(|f| f.sent.as_deref().is_none_or(|v| v.is_empty() || v == "null" || v == "\"\""))
+        self.fields.iter().any(|f| f.sent.as_deref().is_none_or(empty))
     }
 }
 
@@ -148,7 +148,7 @@ pub fn diagnose(ex: &Exchange) -> Diagnosis {
         let hit = sent.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name) || leaf(k).eq_ignore_ascii_case(leaf(&name)));
         let note = FieldNote {
             name: hit.map(|(k, _)| k.clone()).unwrap_or(name.clone()),
-            sent: hit.map(|(k, v)| if is_secret(k) { crate::flow::MASK.to_string() } else { crate::util::truncate(v, 80) }),
+            sent: hit.map(|(k, v)| if is_secret(k) && !empty(v) { crate::flow::MASK.to_string() } else { crate::util::truncate(v, 80) }),
         };
         if !d.fields.iter().any(|f| f.name.eq_ignore_ascii_case(&note.name)) && d.fields.len() < 5 {
             d.fields.push(note);
@@ -172,6 +172,10 @@ pub fn diagnose(ex: &Exchange) -> Diagnosis {
         });
     }
     d
+}
+
+fn empty(sent: &str) -> bool {
+    sent.is_empty() || sent == "null" || sent == "\"\""
 }
 
 fn leaf(path: &str) -> &str {
@@ -308,7 +312,7 @@ pub fn request_fields(ex: &Exchange) -> Vec<(String, String)> {
 fn form_pairs(s: &str, out: &mut Vec<(String, String)>) {
     for pair in s.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.push((k.to_string(), v.replace('+', " ")));
+        out.push((super::redact::decode(k), super::redact::decode(v)));
     }
 }
 
@@ -360,33 +364,6 @@ pub fn is_secret(name: &str) -> bool {
     words.push(cur);
     let whole = name.to_ascii_lowercase().replace(['_', '-'], "");
     words.iter().any(|w| SECRET_WORDS.contains(&w.as_str())) || SECRET_WORDS.contains(&whole.as_str())
-}
-
-/// The body with the values of secret-named JSON fields masked (bodies that are not JSON are kept).
-pub fn mask_body(body: &str) -> String {
-    fn walk(v: &mut Value) {
-        match v {
-            Value::Object(m) => {
-                for (k, x) in m.iter_mut() {
-                    if is_secret(k) && !x.is_object() && !x.is_array() && !x.is_null() {
-                        *x = Value::String(crate::flow::MASK.into());
-                    } else {
-                        walk(x);
-                    }
-                }
-            }
-            Value::Array(a) => a.iter_mut().for_each(walk),
-            _ => {}
-        }
-    }
-    match serde_json::from_str::<Value>(body) {
-        Ok(mut v) => {
-            let before = v.clone();
-            walk(&mut v);
-            if v == before { body.to_string() } else { serde_json::to_string(&v).unwrap_or_else(|_| body.to_string()) }
-        }
-        Err(_) => body.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -449,7 +426,8 @@ mod tests {
         assert_eq!(d.fields[0].sent.as_deref(), Some(crate::flow::MASK));
         assert!(is_secret("new_password") && is_secret("accessToken") && is_secret("otp") && is_secret("MPIN"));
         assert!(!is_secret("shipping") && !is_secret("keyboardType") && !is_secret("opinion"));
-        let masked = mask_body(r#"{"user": {"password": "hunter2", "email": "a@b.c"}}"#);
-        assert!(!masked.contains("hunter2") && masked.contains("a@b.c"));
+        // That it was sent empty is why the call failed.
+        let d = diagnose(&ex(400, r#"{"password": ""}"#, r#"{"message": "password is required"}"#));
+        assert!(d.bad_input() && d.explain().contains("The request sent password = \"\""), "{}", d.explain());
     }
 }

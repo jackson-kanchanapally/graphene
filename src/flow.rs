@@ -486,6 +486,9 @@ pub struct Flow {
     /// of their address or of what the server said: `expected_failures: ["/coupons/apply", "Coupon expired"]`.
     /// Their failures are named in the run as expected, and are no findings.
     pub expected_failures: Vec<String>,
+    /// Tests that must have passed first (`needs: activate`), by file name, id or name: they run before this one, and when
+    /// one of them did not pass in the same run, this one is not run.
+    pub needs: Vec<String>,
 }
 
 /// A text field that may also be written as a list (one item per line).
@@ -720,15 +723,16 @@ pub fn parse_step(step: &Value) -> Result<Action> {
             timeout,
         },
         "check_ui" | "check" | "assert_no_ui_issues" => Action::CheckUi,
-        "network" => Action::Network(parse_condition(&val)?),
+        "network" => Action::Network(parse_condition(&val, Path::new(""))?),
         "device" | "device_settings" | "settings" => Action::Device(parse_settings(&val)?),
         "note" | "comment" | "step" => Action::Note(val.as_str().unwrap_or("").into()),
         other => bail!("unknown step `{other}`"),
     })
 }
 
-/// `offline`, `online`, `slow` / `3g`, `2g`, `{ latency: 800ms, kbps: 100 }`, `{ fail: "/orders", status: 503 }`.
-pub fn parse_condition(v: &Value) -> Result<crate::network::Condition> {
+/// `offline`, `online`, `slow` / `3g`, `2g`, `{ latency: 800ms, kbps: 100 }`, `{ fail: "/orders", status: 503 }`,
+/// `{ answer: "/orders", body: { orders: [] } }` or with `file: orders.json` (found from `dir`).
+pub fn parse_condition(v: &Value, dir: &Path) -> Result<crate::network::Condition> {
     use crate::network::Condition;
     if let Some(s) = v.as_str() {
         return Ok(match s.trim().to_ascii_lowercase().as_str() {
@@ -736,12 +740,27 @@ pub fn parse_condition(v: &Value) -> Result<crate::network::Condition> {
             "online" | "normal" | "on" | "reset" | "wifi" => Condition::Normal,
             "slow" | "3g" => Condition::Slow { latency_ms: 400, kbps: 50 },
             "2g" | "edge" | "very_slow" => Condition::Slow { latency_ms: 1500, kbps: 10 },
-            o => bail!("unknown network condition `{o}` (offline, online, slow, 3g, 2g, or {{ fail: \"/path\", status: 503 }})"),
+            o => bail!(
+                "unknown network condition `{o}` (offline, online, slow, 3g, 2g, {{ fail: \"/path\", status: 503 }}, or {{ answer: \"/path\", body: … }})"
+            ),
         });
+    }
+    if let Some(part) = get_str(v, "answer") {
+        let status = get(v, "status").and_then(Value::as_u64).unwrap_or(200) as u16;
+        let body = match (get(v, "body"), get_str(v, "file")) {
+            (Some(Value::String(s)), None) => s.clone(),
+            (Some(b), None) => serde_json::to_string(b).context("the body of a network answer")?,
+            (None, Some(f)) => {
+                let path = dir.join(&f);
+                std::fs::read_to_string(&path).with_context(|| format!("the network answer in {}", path.display()))?
+            }
+            _ => bail!("`answer: \"{part}\"` needs what to answer: `body: {{ orders: [] }}`, or `file: orders.json`"),
+        };
+        return Ok(Condition::Fail(crate::network::Answer { url_contains: part, status, body: Some(body) }));
     }
     if let Some(part) = get_str(v, "fail") {
         let status = get(v, "status").and_then(Value::as_u64).unwrap_or(500) as u16;
-        return Ok(Condition::Fail { url_contains: part, status });
+        return Ok(Condition::Fail(crate::network::Answer { url_contains: part, status, body: None }));
     }
     if get(v, "latency").is_some() || get(v, "kbps").is_some() {
         return Ok(Condition::Slow {
@@ -749,7 +768,7 @@ pub fn parse_condition(v: &Value) -> Result<crate::network::Condition> {
             kbps: get(v, "kbps").and_then(Value::as_u64).unwrap_or(0),
         });
     }
-    bail!("network needs offline, online, slow, or {{ fail: \"/path\", status: 503 }}")
+    bail!("network needs offline, online, slow, {{ fail: \"/path\", status: 503 }}, or {{ answer: \"/path\", body: … }}")
 }
 
 /// `{ appearance: dark, text_size: largest, orientation: landscape }`, or a single word: `dark`, `light`,
@@ -859,6 +878,10 @@ pub fn arguments(v: &Value) -> Result<Vec<(String, crate::device::Arg)>> {
 /// `if`, `repeat`, `retry` and `run`: steps made of other steps.
 fn parse_block(step: &Value, at: &Place) -> Result<Option<Action>> {
     let Some((Some(key), val)) = step.as_mapping().and_then(|m| m.iter().next()).map(|(k, v)| (k.as_str(), v)) else { return Ok(None) };
+    // (A file is found beside the flow, which only this knows.)
+    if key == "network" && get(val, "file").is_some() {
+        return Ok(Some(Action::Network(parse_condition(&expand(val, &at.vars), &at.dir)?)));
+    }
     let list = |k: &str| get(val, k).and_then(Value::as_sequence).map(|s| parse_steps(s, at)).transpose();
     let conds = |v: &Value| -> Result<Vec<Cond>> {
         let v = expand(v, &at.vars);
@@ -907,6 +930,16 @@ fn parse_block(step: &Value, at: &Place) -> Result<Option<Action>> {
     Ok(Some(Action::Block(Box::new(block))))
 }
 
+/// A text, or a list of them.
+fn one_or_more(v: &Value, key: &str) -> Vec<String> {
+    let list = match get(v, key) {
+        Some(Value::Sequence(l)) => l.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(s)) => vec![s.as_str()],
+        _ => vec![],
+    };
+    list.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
 pub fn parse_flow(text: &str, source: Option<&Path>) -> Result<Flow> {
     if crate::compat::is_flow(text) {
         return crate::compat::parse(text, source);
@@ -951,13 +984,8 @@ fn parse_at(text: &str, source: Option<&Path>, mut at: Place) -> Result<Flow> {
         source: source.map(Path::to_path_buf),
         setup: get_str(&meta, "setup").filter(|x| !x.trim().is_empty()),
         finally: finally.unwrap_or_default(),
-        expected_failures: match get(&meta, "expected_failures") {
-            Some(Value::Sequence(l)) => {
-                l.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect()
-            }
-            Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
-            _ => vec![],
-        },
+        expected_failures: one_or_more(&meta, "expected_failures"),
+        needs: one_or_more(&meta, "needs"),
         ..Default::default()
     })
 }
@@ -999,6 +1027,16 @@ pub struct Saved {
     pub feature: String,
     pub id: String,
     pub tags: Vec<String>,
+    pub needs: Vec<String>,
+}
+
+impl Saved {
+    /// Is this the test that `what` names, by its file name, id or name?
+    pub fn is(&self, what: &str) -> bool {
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let what = plain(what.trim().trim_end_matches(".yaml").trim_end_matches(".yml"));
+        !what.is_empty() && [&self.stem, &self.id, &self.name].iter().any(|s| plain(s) == what)
+    }
 }
 
 pub fn saved(dir: &Path) -> Vec<Saved> {
@@ -1009,7 +1047,7 @@ pub fn saved(dir: &Path) -> Vec<Saved> {
     collect_files(&[dir.to_path_buf()]).into_iter().map(read_saved).collect()
 }
 
-fn read_saved(path: PathBuf) -> Saved {
+pub fn read_saved(path: PathBuf) -> Saved {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let yaml = matches!(path.extension().and_then(|x| x.to_str()), Some("yaml" | "yml"));
     // (A file with a mistake is still one that can be asked for: running it says what is wrong.)
@@ -1026,6 +1064,7 @@ fn read_saved(path: PathBuf) -> Saved {
             feature: feature.unwrap_or_default(),
             id: case.id.unwrap_or_default(),
             tags: vec![],
+            needs: vec![],
             path,
         };
     }
@@ -1035,6 +1074,7 @@ fn read_saved(path: PathBuf) -> Saved {
         feature: field("feature"),
         id: field("id"),
         tags: tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+        needs: one_or_more(&head, "needs"),
         path,
     }
 }
@@ -1262,6 +1302,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_test_can_answer_instead_of_the_server() {
+        use crate::network::Condition;
+        let dir = std::env::temp_dir().join(format!("graphene-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("empty.json"), "[]").unwrap();
+        let read = |step: &str| parse_flow(&format!("name: A\nsteps:\n  - network: {step}\n"), Some(&dir.join("a.yaml"))).map(|f| f.steps);
+        let answer = |step: &str| match read(step).unwrap().remove(0) {
+            Action::Network(Condition::Fail(a)) => (a.status, a.body.unwrap()),
+            a => panic!("{a:?}"),
+        };
+        assert_eq!(answer("{ answer: /orders, body: { orders: [1] } }"), (200, r#"{"orders":[1]}"#.into()));
+        assert_eq!(answer("{ answer: /orders, status: 404, body: gone }"), (404, "gone".into()));
+        assert_eq!(answer("{ answer: /orders, file: empty.json }"), (200, "[]".into()));
+        assert!(read("{ answer: /orders }").is_err());
+        assert!(format!("{:#}", read("{ answer: /orders, file: none.json }").unwrap_err()).contains("none.json"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn steps_made_from_words_get_values_and_are_recorded_with_the_names() {
         let step = |t: &str| crate::scenario::compile(t).actions().remove(0);
         // (HOME is set everywhere the tests run.)
@@ -1300,6 +1359,7 @@ mod tests {
             parse_flow("name: Old coupon\nexpected_failures: [\"/coupons/apply\", \" \", \"Coupon expired\"]\nsteps:\n  - launch\n", None)
                 .unwrap();
         assert_eq!(f.expected_failures, ["/coupons/apply", "Coupon expired"]);
+        assert_eq!(parse_flow("name: Pay\nneeds: add-product\nsteps:\n  - launch\n", None).unwrap().needs, ["add-product"]);
         let one = parse_flow("name: One\nexpected_failures: /orders\nsteps:\n  - launch\n", None).unwrap();
         assert_eq!(one.expected_failures, ["/orders"]);
         assert!(parse_flow("name: None\nsteps:\n  - launch\n", None).unwrap().expected_failures.is_empty());

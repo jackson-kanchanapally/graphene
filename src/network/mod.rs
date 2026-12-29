@@ -9,6 +9,7 @@ pub mod logcat;
 pub mod macproxy;
 #[cfg(feature = "proxy")]
 pub mod proxy;
+pub mod redact;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,8 @@ pub fn is_relevant(ex: &Exchange, cfg: &NetworkConfig) -> bool {
     cfg.backend_hosts.is_empty() || cfg.backend_hosts.iter().any(|h| host.ends_with(&h.to_lowercase()))
 }
 
-/// Decide whether an exchange is a problem, and whose, reading the bodies for the reason.
+/// Decide whether an exchange is a problem, and whose, reading the bodies for the reason. What it says about it is
+/// without secrets and personal data (`network.redact_fields`).
 pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
     if ex.injected {
         return None;
@@ -99,8 +101,16 @@ pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
     if !is_relevant(ex, cfg) {
         return None;
     }
-    let d = diagnose::diagnose(ex);
-    let mut verdict = by_status(ex, cfg, &d)?;
+    redact::learn(ex, cfg);
+    let found = by_status(ex, cfg, &diagnose::diagnose(ex))?;
+    let shown = redact::clean(ex, cfg);
+    let d = diagnose::diagnose(&shown);
+    // (Judged by the call as it was; only worded without the values.)
+    let (title, reason) = match by_status(&shown, cfg, &d) {
+        Some(v) => (v.title, v.reason),
+        None => (format!("Failed call: {} {}", shown.method, shown.path().split('?').next().unwrap_or("/")), String::new()),
+    };
+    let mut verdict = ApiVerdict { title, reason, ..found };
     // The server's own words make the title specific.
     if let Some(m) = &d.message {
         verdict.title = format!("{}: \"{}\"", verdict.title, crate::util::truncate(m, 70));
@@ -277,50 +287,29 @@ fn by_status(ex: &Exchange, cfg: &NetworkConfig, d: &diagnose::Diagnosis) -> Opt
     }
 }
 
-/// Words in a header's name that mark its value as a credential, whatever the API calls it
-/// (`X-Auth-Token`, `X-Session-Id`, `X-Client-Tkn`, `X-Signature`…).
-const SECRET_WORDS: &[&str] = &["auth", "token", "tkn", "secret", "session", "apikey", "api-key", "signature", "password", "otp"];
-
-fn secret_header(name: &str, cfg: &NetworkConfig) -> bool {
-    let n = name.to_ascii_lowercase();
-    cfg.redact_headers.iter().any(|r| r.eq_ignore_ascii_case(name)) || SECRET_WORDS.iter().any(|w| n.contains(w))
-}
-
-fn redact(h: &[(String, String)], cfg: &NetworkConfig) -> Vec<(String, String)> {
-    h.iter()
-        .map(|(k, val)| {
-            if secret_header(k, cfg) {
-                let keep: String = val.chars().take(10).collect();
-                (k.clone(), format!("{keep}…[redacted]"))
-            } else {
-                (k.clone(), val.clone())
-            }
-        })
-        .collect()
-}
-
-pub fn request_text(ex: &Exchange, cfg: &NetworkConfig) -> String {
+/// The request as text. Like the others below, of a call that `redact::clean` has been over.
+fn request_text(ex: &Exchange) -> String {
     let mut s = format!("{} {}\n", ex.method, ex.url);
-    for (k, v) in redact(&ex.req_headers, cfg) {
+    for (k, v) in &ex.req_headers {
         let _ = writeln!(s, "{k}: {v}");
     }
     if !ex.req_body.is_empty() {
-        let _ = write!(s, "\n{}\n", pretty(&diagnose::mask_body(&ex.req_body)));
+        let _ = write!(s, "\n{}\n", pretty(&ex.req_body));
     }
     s
 }
 
-pub fn response_text(ex: &Exchange, cfg: &NetworkConfig) -> String {
+fn response_text(ex: &Exchange) -> String {
     let mut s = if ex.status == 0 {
         format!("NO RESPONSE: {}\n", ex.error.clone().unwrap_or_default())
     } else {
         format!("HTTP {} ({} ms)\n", ex.status, ex.duration_ms)
     };
-    for (k, v) in redact(&ex.resp_headers, cfg) {
+    for (k, v) in &ex.resp_headers {
         let _ = writeln!(s, "{k}: {v}");
     }
     if !ex.resp_body.is_empty() {
-        let _ = write!(s, "\n{}\n", pretty(&diagnose::mask_body(&ex.resp_body)));
+        let _ = write!(s, "\n{}\n", pretty(&ex.resp_body));
     }
     s
 }
@@ -332,18 +321,21 @@ fn pretty(body: &str) -> String {
         .unwrap_or_else(|| body.to_string())
 }
 
-fn curl(ex: &Exchange, cfg: &NetworkConfig) -> String {
+fn curl(ex: &Exchange) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let mut s =
-        format!("#!/bin/sh\n# Reproduce the failing call. Redacted headers must be filled in.\ncurl -i -X {} {}", ex.method, q(&ex.url));
-    for (k, v) in redact(&ex.req_headers, cfg) {
+    let mut s = format!(
+        "#!/bin/sh\n# Reproduce the failing call. Values that graphene took out must be filled in.\ncurl -i -X {} {}",
+        ex.method,
+        q(&ex.url)
+    );
+    for (k, v) in &ex.req_headers {
         if ["host", "content-length", "connection", "accept-encoding"].contains(&k.to_lowercase().as_str()) {
             continue;
         }
         let _ = write!(s, " \\\n  -H {}", q(&format!("{k}: {v}")));
     }
     if !ex.req_body.is_empty() {
-        let _ = write!(s, " \\\n  --data-raw {}", q(&diagnose::mask_body(&ex.req_body)));
+        let _ = write!(s, " \\\n  --data-raw {}", q(&ex.req_body));
     }
     s.push('\n');
     s
@@ -357,20 +349,15 @@ pub fn save_evidence(
     cfg: &NetworkConfig,
     excerpt_chars: usize,
 ) -> Result<BackendEvidence> {
-    let ex = &Exchange { url: crate::security::mask_params(&ex.url), ..ex.clone() };
+    let ex = &redact::clean(ex, cfg);
     let rel = format!("api/{finding_id}");
     let dir = run_dir.join(&rel);
     std::fs::create_dir_all(&dir)?;
-    let req = request_text(ex, cfg);
-    let resp = response_text(ex, cfg);
+    let req = request_text(ex);
+    let resp = response_text(ex);
     std::fs::write(dir.join("request.http"), &req)?;
     std::fs::write(dir.join("response.http"), &resp)?;
-    std::fs::write(dir.join("curl.sh"), curl(ex, cfg))?;
-    let mut red = ex.clone();
-    red.req_headers = redact(&ex.req_headers, cfg);
-    red.resp_headers = redact(&ex.resp_headers, cfg);
-    red.req_body = diagnose::mask_body(&ex.req_body);
-    red.resp_body = diagnose::mask_body(&ex.resp_body);
+    std::fs::write(dir.join("curl.sh"), curl(ex))?;
     let why = diagnose::diagnose(ex).explain();
     if !why.is_empty() {
         std::fs::write(
@@ -378,7 +365,7 @@ pub fn save_evidence(
             format!("{} {} → {}\n\n{why}\n", ex.method, ex.url, if ex.status == 0 { "no response".into() } else { ex.status.to_string() }),
         )?;
     }
-    std::fs::write(dir.join("exchange.json"), serde_json::to_vec_pretty(&red)?)?;
+    std::fs::write(dir.join("exchange.json"), serde_json::to_vec_pretty(ex)?)?;
     Ok(BackendEvidence {
         method: ex.method.clone(),
         url: ex.url.clone(),
@@ -413,11 +400,34 @@ pub enum Condition {
         latency_ms: u64,
         kbps: u64,
     },
-    /// Requests whose URL contains the text get this status (one more rule each time).
-    Fail {
-        url_contains: String,
-        status: u16,
-    },
+    /// Requests whose URL contains the text get this answer, and never reach the server (one more rule each time; of two
+    /// that fit, the later one counts).
+    Fail(Answer),
+}
+
+/// What graphene answers instead of the server.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Answer {
+    pub url_contains: String,
+    pub status: u16,
+    /// Without one: an error in graphene's words.
+    pub body: Option<String>,
+}
+
+impl Answer {
+    pub fn body(&self) -> String {
+        self.body.clone().unwrap_or_else(|| format!("{{\"error\":\"simulated by graphene\",\"status\":{}}}", self.status))
+    }
+
+    pub fn content_type(&self) -> &'static str {
+        let json = serde_json::from_str::<serde_json::Value>(&self.body()).is_ok();
+        if json { "application/json" } else { "text/plain; charset=utf-8" }
+    }
+
+    /// The one of `rules` for this address.
+    pub fn to<'a>(rules: &'a [Answer], url: &str) -> Option<&'a Answer> {
+        rules.iter().rev().find(|a| url.contains(a.url_contains.as_str()))
+    }
 }
 
 impl Condition {
@@ -426,7 +436,8 @@ impl Condition {
             Condition::Normal => "Network back to normal".into(),
             Condition::Offline => "Network offline".into(),
             Condition::Slow { latency_ms, kbps } => format!("Slow network ({latency_ms} ms latency, {kbps} KB/s)"),
-            Condition::Fail { url_contains, status } => format!("Requests to {url_contains} fail with {status}"),
+            Condition::Fail(a) if a.body.is_none() => format!("Requests to {} fail with {}", a.url_contains, a.status),
+            Condition::Fail(a) => format!("Requests to {} get the test's own answer, not the server's ({})", a.url_contains, a.status),
         }
     }
 }
@@ -632,7 +643,7 @@ impl NetworkCapture {
                     f.latency_ms = *latency_ms;
                     f.kbps = *kbps;
                 }
-                Condition::Fail { url_contains, status } => f.fail.push((url_contains.clone(), *status)),
+                Condition::Fail(a) => f.fail.push(a.clone()),
             }
             return true;
         }
@@ -741,24 +752,27 @@ mod tests {
         for f in ["request.http", "curl.sh", "exchange.json"] {
             assert!(!std::fs::read_to_string(dir.join("api/GF-001").join(f)).unwrap().contains("123456"), "{f} shows the PIN");
         }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn redacts() {
-        let cfg = NetworkConfig::default();
-        let mut e = ex(500, "/a");
-        e.req_headers.push(("Authorization".into(), "Bearer supersecrettoken".into()));
-        assert!(request_text(&e, &cfg).contains("[redacted]"));
-        assert!(!request_text(&e, &cfg).contains("supersecrettoken"));
-        // Custom credential headers too, by their name.
-        for h in ["X-Auth-Token", "X-Client-Tkn", "X-Session-Id", "X-Signature"] {
-            let mut e = ex(500, "/a");
-            e.req_headers.push((h.into(), "abcdefghij-SECRETVALUE".into()));
-            assert!(!request_text(&e, &cfg).contains("SECRETVALUE"), "{h}");
+        // A login sent as a form, and personal data that the app was told about.
+        let cfg = NetworkConfig { redact_fields: vec!["email".into()], ..Default::default() };
+        let mut e = ex(422, "/customers/lee@example.com");
+        e.req_headers.push(("Authorization".into(), "Bearer abcdefghij-SECRET".into()));
+        e.req_body = "email=lee%40example.com&password=hunter-22".into();
+        e.resp_body = r#"{"message": "email lee@example.com is not allowed"}"#.into();
+        let b = save_evidence(&dir, "GF-002", &e, &cfg, 400).unwrap();
+        let mut texts: Vec<(String, String)> = ["request.http", "response.http", "curl.sh", "exchange.json", "why.txt"]
+            .map(|f| (f.to_string(), std::fs::read_to_string(dir.join("api/GF-002").join(f)).unwrap()))
+            .to_vec();
+        texts.push(("evidence".into(), format!("{b:?}")));
+        let v = classify(&e, &cfg).unwrap();
+        texts.push(("finding".into(), format!("{v:?}")));
+        for (f, t) in &texts {
+            assert!(t.contains("<email-"), "{f}: {t}");
+            assert!(!["lee", "hunter", "abcdefghij"].iter().any(|s| t.contains(s)), "{f}: {t}");
         }
-        let mut e = ex(500, "/a");
-        e.req_headers.push(("Accept-Language".into(), "en-IN".into()));
-        assert!(request_text(&e, &cfg).contains("en-IN"));
+        assert!(texts[4].1.contains("The request sent email = <email-"), "{}", texts[4].1);
+        // Whose fault it is does not depend on the setting.
+        let plain = classify(&e, &NetworkConfig::default()).unwrap();
+        assert_eq!((plain.owner, plain.severity, plain.category), (v.owner, v.severity, v.category));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

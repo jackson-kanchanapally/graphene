@@ -746,9 +746,13 @@ impl Server {
                     "network" => Action::Network(match txt.strip_prefix("fail:") {
                         Some(rest) => {
                             let (part, status) = rest.rsplit_once(':').filter(|(_, s)| s.parse::<u16>().is_ok()).unwrap_or((rest, "500"));
-                            crate::network::Condition::Fail { url_contains: part.into(), status: status.parse().unwrap_or(500) }
+                            crate::network::Condition::Fail(crate::network::Answer {
+                                url_contains: part.into(),
+                                status: status.parse().unwrap_or(500),
+                                body: None,
+                            })
                         }
-                        None => crate::flow::parse_condition(&serde_yaml::Value::String(txt.clone()))?,
+                        None => crate::flow::parse_condition(&serde_yaml::Value::String(txt.clone()), std::path::Path::new(""))?,
                     }),
                     "device" => Action::Device(crate::flow::preset(&txt)?),
                     o => bail!("unknown action {o}"),
@@ -849,15 +853,15 @@ impl Server {
                 let mut lines: Vec<String> = all
                     .iter()
                     .rev()
-                    .map(|e| (e, crate::network::diagnose::diagnose(e)))
-                    .filter(|(e, d)| !failed_only || e.status == 0 || e.status >= 400 || d.body_error)
+                    .filter(|e| !failed_only || e.status == 0 || e.status >= 400 || crate::network::diagnose::diagnose(e).body_error)
                     .take(limit)
-                    .map(|(e, d)| {
-                        let why = d.explain();
+                    .map(|e| {
+                        let e = crate::network::redact::clean(e, &s.cfg.network);
+                        let why = crate::network::diagnose::diagnose(&e).explain();
                         format!(
                             "{} {} → {} ({} ms){}{}",
                             e.method,
-                            crate::security::mask_params(&e.url),
+                            e.url,
                             if e.status == 0 { "no response".to_string() } else { e.status.to_string() },
                             e.duration_ms,
                             e.error.as_ref().map(|x| format!(" {x}")).unwrap_or_default(),

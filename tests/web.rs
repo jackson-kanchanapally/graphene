@@ -76,6 +76,56 @@ fn a_broken_page_is_reported() {
     assert!(text.contains("JavaScript error: ReferenceError: nowhere is not defined"), "{text}");
 }
 
+/// A feature is tested from its start to its end: in the order of its list, with answers of the server that need another
+/// person given by the test, and a test whose start failed is not run.
+#[test]
+fn a_whole_feature_is_tested_in_order_and_every_flow_is_reported() {
+    let Some(dir) = shop("feature") else { return };
+    let write = |file: &str, text: &str| {
+        let p = dir.join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write(
+        "index.html",
+        "<!doctype html><title>Friends</title><h1>Friends</h1><p id=who>Loading</p><button onclick=\"who.textContent='You are friends'\">Accept</button>\
+         <script>fetch('https://shop.example/invites').then(r => r.json()).then(d => who.textContent = d.from ? 'Invite from ' + d.from : 'No invites')\
+         .catch(() => who.textContent = 'No answer')</script>",
+    );
+    let test = |file: &str, head: &str, body: &str, end: &str| {
+        let steps = format!("  - network: {{ answer: /invites, {body} }}\n  - launch\n{end}");
+        write(&format!("flows/{file}.yaml"), &format!("name: {head}\nfeature: Friends\nsteps:\n{steps}"));
+    };
+    write("flows/asha.json", "{\"from\": \"Asha\"}");
+    test("a-accept", "Accept an invite\nneeds: invited", "file: asha.json", "  - tap: Accept\n  - assert_visible: You are friends\n");
+    test("invited", "An invite comes", "body: { from: Asha }", "  - assert_visible: Invite from Asha\n");
+    test("nobody", "No invites", "body: {}", "  - assert_visible: No invites\n");
+    write(
+        "features/friends.yaml",
+        "feature: Friends\nflows:\n  - No invites\n  - An invite comes\n  - Accept an invite\n  - { name: Call a friend, skip: a browser can't call }\n",
+    );
+    let at = |text: &str, what: &str| text.find(what).unwrap_or_else(|| panic!("no {what:?} in {text}"));
+
+    let (code, text) = graphene(&dir, &["run", "friends"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(at(&text, "▶ No invites") < at(&text, "▶ An invite comes") && at(&text, "▶ An invite comes") < at(&text, "▶ Accept"), "{text}");
+    assert!(
+        text.contains("Friends: 4 flows, 3 passed, 1 left out") && text.contains("Call a friend: left out, a browser can't call"),
+        "{text}"
+    );
+
+    // The start fails: what needs it is not run, and is no pass.
+    test("invited", "An invite comes", "body: {}", "  - assert_visible: { text: Invite from Asha, timeout: 1s }\n");
+    let (code, text) = graphene(&dir, &["run", "friends"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("not run: it needs \"An invite comes\", which did not pass"), "{text}");
+    assert!(text.contains("Not run, as what they need did not pass: Accept an invite"), "{text}");
+    assert!(text.contains("1 passed, 1 failed, 1 not run yet, 1 left out"), "{text}");
+    assert!(text.contains("Accept an invite: not run, what it needs did not pass"), "{text}");
+    #[cfg(unix)]
+    assert!(newest_file(&dir, "junit.xml").contains("<skipped message=\"not run"), "{text}");
+}
+
 /// The code may be wrong: what comes from it alone is not confirmed, and a rule from a requirement finds the mistake.
 #[test]
 fn a_rule_finds_what_the_code_gets_wrong() {
@@ -685,4 +735,102 @@ impl Drop for Stopped {
             let _ = c.wait();
         }
     }
+}
+
+/// Every file under a folder.
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.path().is_dir() { out.extend(files_in(&e.path())) } else { out.push(e.path()) }
+    }
+    out
+}
+
+/// Failed calls are reported without the passwords and the personal data in them, in every file of the run.
+#[test]
+fn personal_data_in_failed_calls_is_not_saved() {
+    use std::io::{Read, Write};
+    let Some(dir) = shop("personal") else { return };
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in server.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = s;
+                let (mut got, mut buf) = (vec![], [0; 4096]);
+                // (The head, and as much of a body as it says.)
+                let request = loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    let len =
+                        text.to_lowercase().split_once("content-length: ").map_or(0, |(_, r)| r.lines().next().unwrap().parse().unwrap());
+                    if n == 0 || text.split_once("\r\n\r\n").is_some_and(|(_, b)| b.len() >= len) {
+                        break text;
+                    }
+                };
+                let (status, kind, body) = match request.split(' ').nth(1).unwrap_or_default() {
+                    "/" => (
+                        "200 OK",
+                        "text/html",
+                        "<!doctype html><title>Sign in</title><h1>Sign in</h1><p id=said>Ready</p><button onclick=\"go()\">Sign in</button><script>\
+                         const post = (to, body) => fetch(to, { method: 'POST', headers: { Authorization: 'Bearer abcdefghij-KLMNOP' }, body });\
+                         async function go() {\
+                           await post('/login', new URLSearchParams({ email: 'robin@example.com', password: 'hunter-22' }));\
+                           await post('/orders?email=robin@example.com', JSON.stringify({ customer: { full_name: 'Robin Field' }, amount: 6000 }));\
+                           await fetch('/customers/robin@example.com');\
+                           said.textContent = 'Done';\
+                         }</script>",
+                    ),
+                    "/login" => ("422 Unprocessable", "application/json", "{\"message\": \"email robin@example.com is blocked\"}"),
+                    p if p.starts_with("/orders") => (
+                        "500 Error",
+                        "application/json",
+                        "{\"message\": \"No credit for Robin Field\", \"customer\": {\"full_name\": \"Robin Field\"}}",
+                    ),
+                    _ => ("404 Not Found", "application/json", "{\"message\": \"no such customer\"}"),
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let config = |fields: &str| format!("app:\n  web:\n    url: {address}\nnetwork:\n  redact_fields: [{fields}]\nflows:\n  dir: flows\n");
+    std::fs::write(dir.join("graphene.yaml"), config("email, customer")).unwrap();
+    std::fs::write(dir.join("flows/sign-in.yaml"), "name: Sign in\nsteps:\n  - launch\n  - tap: Sign in\n  - assert_visible: Done\n")
+        .unwrap();
+    let run = || {
+        let (_, text) = graphene(&dir, &["run", "sign-in"]);
+        let runs = dir.join(".graphene/runs");
+        assert!(runs.is_dir(), "{text}");
+        let mut all = vec![("the terminal".to_string(), text)];
+        for f in files_in(&runs) {
+            all.push((f.display().to_string(), String::from_utf8_lossy(&std::fs::read(&f).unwrap()).to_string()));
+        }
+        all
+    };
+    let _ = std::fs::remove_dir_all(dir.join(".graphene/runs"));
+    let all = run();
+    let said = |what: &str| all.iter().filter(|(_, t)| t.contains(what)).count();
+    assert!(said("email <email-1> is blocked") >= 4, "{}", all[0].1);
+    assert!(said("No credit for <customer.full_name-1>") >= 4, "{}", all[0].1);
+    assert!(said("/customers/<email-1>") >= 2, "{}", all[0].1);
+    assert!(
+        all.iter().any(|(f, _)| f.ends_with("why.txt"))
+            && all.iter().any(|(f, t)| f.ends_with("api.json") && t.contains("/customers/{email}"))
+    );
+    for (f, t) in &all {
+        for v in ["robin", "Robin Field", "hunter-22", "abcdefghij"] {
+            assert!(!t.contains(v), "{v} is in {f}:\n{:.3000}", t);
+        }
+    }
+    // Without the setting, only the secrets.
+    std::fs::write(dir.join("graphene.yaml"), config("")).unwrap();
+    std::fs::remove_dir_all(dir.join(".graphene/runs")).unwrap();
+    let all = run();
+    assert!(all.iter().any(|(_, t)| t.contains("robin@example.com")));
+    assert!(!all.iter().any(|(_, t)| t.contains("hunter-22") || t.contains("abcdefghij")));
 }

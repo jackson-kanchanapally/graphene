@@ -78,7 +78,31 @@ For every failed call graphene reads both bodies and writes what it found into t
 
 The finding's title ends with the server's message, e.g. `Request rejected (422): POST /orders: "amount must not exceed 5000"`.
 
-API findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh`, `exchange.json` and `why.txt`. Headers in `redact_headers`, and any header named like a credential (`auth`, `token`, `session`, `signature`, `secret`… in its name), are masked, and so are the values of body fields named like secrets (`pin`, `password`, `otp`, `cvv`, `token`, `secret`, `key`, …). Other body values are kept, so use test accounts.
+API findings get `api/GF-xxx/request.http`, `response.http`, `curl.sh`, `exchange.json` and `why.txt`. They are written without secrets, and without the personal data you name (below).
+
+## Secrets and personal data in saved calls
+
+**Secrets are always masked.** That is the value of every header in `redact_headers` or named like a credential (`auth`, `token`, `session`, `signature`, `secret`… in its name; only the word `Bearer` or `Basic` is kept), and of every field and address parameter named like a secret (`pin`, `password`, `otp`, `cvv`, `token`, `secret`, `key`, …). Bodies can be JSON (also cut off, or inside a string), forms, multipart, XML or plain text.
+
+**Personal data is replaced when you name its fields:**
+
+```yaml
+network:
+  redact_fields: [name, email, phone, customer.address]
+```
+
+```
+POST /orders                                        →  422
+{"email": "<email-1>", "amount": 6000}                 {"message": "<email-1> is blocked"}
+```
+
+- The same value has the same placeholder in the request, the response and the other calls of the run, so you can still see that two values are the same, or that they differ. The numbers start again each time graphene is started, and the values behind them are saved nowhere.
+- An entry is the whole name of a field, however it is written (`billing_email` is also `billingEmail`), or the end of its path (`customer.address`). `*` stands for the rest of a name: `"*email*"`. Everything inside a named object or list is replaced.
+- A value that was found is also replaced where it is repeated without its name: in the server's message, in an address. A value shorter than 4 characters is not, and neither is part of one (a first name, when the field held the full name).
+- An empty value and `null` are kept, as they are often why a call failed.
+- It covers everything that graphene writes or shows about a call: the files under `api/`, `api.json`, findings, reports, published issues, and what AI agents read through `graphene_network`.
+
+**Not covered:** screenshots and videos, texts read from the screen, what the test itself types (its steps say so; name a variable like a secret to mask it), and the app's own logs. For those, use a test account.
 
 ## API changes between runs
 

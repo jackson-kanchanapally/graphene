@@ -68,7 +68,8 @@ pub fn id_like(seg: &str) -> bool {
 
 /// `https://api.x.com/v1/users/42/orders?page=2` → `api.x.com/v1/users/{id}/orders`
 pub fn endpoint(url: &str) -> String {
-    let rest = url.split("://").nth(1).unwrap_or(url);
+    let url = crate::network::redact::without_numbers(url);
+    let rest = url.split("://").nth(1).unwrap_or(&url);
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     rest.split('/')
         .enumerate()

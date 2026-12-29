@@ -357,8 +357,8 @@ struct Look {
     offline: bool,
     latency_ms: u64,
     kbps: u64,
-    /// (part of the address, status to answer with)
-    fail: Vec<(String, u16)>,
+    /// What is answered instead of the server.
+    fail: Vec<crate::network::Answer>,
     agent: String,
 }
 
@@ -613,14 +613,17 @@ fn on_event(cdp: &Arc<Cdp>, state: &Mutex<State>, session: &str, method: &str, p
         "Fetch.requestPaused" => {
             let url = s(&p["request"]["url"]);
             let id = &p["requestId"];
-            match st.look.as_ref().and_then(|l| l.fail.iter().find(|(u, _)| url.contains(u.as_str()))).map(|f| f.1) {
-                Some(status) => {
+            match st.look.as_ref().and_then(|l| crate::network::Answer::to(&l.fail, &url)).cloned() {
+                Some(own) => {
                     if let Some(a) = p["networkId"].as_str().and_then(|n| st.asked.get_mut(&(session.to_string(), n.to_string()))) {
                         a.ex.injected = true;
                     }
-                    let body = base64::engine::general_purpose::STANDARD.encode(r#"{"error":"simulated by graphene"}"#);
-                    let headers = json!([{"name": "content-type", "value": "application/json"}, {"name": "access-control-allow-origin", "value": "*"}]);
-                    let answer = json!({"requestId": id, "responseCode": status, "responseHeaders": headers, "body": body});
+                    let body = base64::engine::general_purpose::STANDARD.encode(own.body());
+                    let mut headers = vec![json!({"name": "content-type", "value": own.content_type()})];
+                    for what in ["origin", "headers", "methods"] {
+                        headers.push(json!({"name": format!("access-control-allow-{what}"), "value": "*"}));
+                    }
+                    let answer = json!({"requestId": id, "responseCode": own.status, "responseHeaders": headers, "body": body});
                     cdp.send(session, "Fetch.fulfillRequest", answer);
                 }
                 None => cdp.send(session, "Fetch.continueRequest", json!({"requestId": id})),
@@ -1600,7 +1603,7 @@ impl Device for Web {
             }
             Condition::Offline => l.offline = true,
             Condition::Slow { latency_ms, kbps } => (l.offline, l.latency_ms, l.kbps) = (false, *latency_ms, *kbps),
-            Condition::Fail { url_contains, status } => l.fail.push((url_contains.clone(), *status)),
+            Condition::Fail(a) => l.fail.push(a.clone()),
         })?;
         Ok(true)
     }

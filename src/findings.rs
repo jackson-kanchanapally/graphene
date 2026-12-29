@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::network::redact::in_markdown;
 use crate::ui::plain_step;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -674,7 +675,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
     let _ = writeln!(s, "| ID | Severity | Category | Owner | Title |\n|---|---|---|---|---|");
     for f in &items {
         let owner = if f.owner == Owner::Backend { "**⚠ SERVER**" } else { f.owner.who() };
-        let mut title = f.title.replace('|', "\\|");
+        let mut title = in_markdown(&f.title).replace('|', "\\|");
         if f.regression {
             title.push_str(" 🆕 *regression*");
         }
@@ -690,7 +691,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
     if backend > 0 {
         let _ = writeln!(s, "## ⚠ Backend issues (for the API team)\n");
         for f in items.iter().filter(|f| f.owner == Owner::Backend) {
-            let _ = writeln!(s, "- **{}** {}", f.id, f.title);
+            let _ = writeln!(s, "- **{}** {}", f.id, in_markdown(&f.title));
             if let Some(b) = &f.backend {
                 let _ = writeln!(s, "  - `{} {}` → **{}** in {} ms", b.method, b.url, b.status, b.duration_ms);
                 let _ = writeln!(
@@ -705,7 +706,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
 
     let _ = writeln!(s, "## Details\n");
     for f in &items {
-        let _ = writeln!(s, "### {} · {}\n", f.id, f.title);
+        let _ = writeln!(s, "### {} · {}\n", f.id, in_markdown(&f.title));
         let _ = writeln!(
             s,
             "- **Severity:** {}  **Category:** {}  **Owner:** {}  **Source:** {}",
@@ -732,7 +733,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
         if !f.related.is_empty() {
             let _ = writeln!(s, "- **Related:** {}", f.related.join(", "));
         }
-        let _ = writeln!(s, "\n{}\n", f.description.trim());
+        let _ = writeln!(s, "\n{}\n", in_markdown(f.description.trim()));
         if !f.repro.is_empty() {
             let _ = writeln!(s, "**Steps to reproduce**\n");
             for (i, r) in f.repro.iter().enumerate() {

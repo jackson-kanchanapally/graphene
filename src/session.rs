@@ -191,6 +191,18 @@ pub struct RunData {
 }
 
 impl RunData {
+    /// The tests that were not run at all, because what they need did not pass.
+    pub fn not_run(&self) -> Vec<String> {
+        let ran = |name: &String| self.steps.iter().any(|s| s.flow.as_ref() == Some(name) && s.status != StepStatus::Skipped);
+        let mut out: Vec<String> = vec![];
+        for name in self.steps.iter().filter(|s| s.status == StepStatus::Skipped).filter_map(|s| s.flow.clone()) {
+            if !out.contains(&name) && !ran(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
     pub fn load(dir: &Path) -> Result<RunData> {
         let p = dir.join("run.json");
         let text = std::fs::read_to_string(&p).with_context(|| format!("no run.json in {}", dir.display()))?;
@@ -337,6 +349,8 @@ pub struct Session {
     pub quiet: bool,
     /// Server calls the running test makes fail on purpose (its `expected_failures`).
     pub expected_failures: Vec<String>,
+    /// The tests of this run that did not pass: those that need one of them are not run.
+    pub not_passed: Vec<crate::flow::Saved>,
     /// Lines held back while a sub-flow runs: one line says it passed, or all are shown when it did not (see runner.rs).
     folded: std::cell::RefCell<Option<Vec<String>>>,
     /// This process's hold on the device (see claim.rs), let go when the session is dropped.
@@ -504,6 +518,7 @@ impl Session {
             quiet: false,
             folded: std::cell::RefCell::new(None),
             expected_failures: vec![],
+            not_passed: vec![],
             _claim: claim,
         })
     }
@@ -1260,8 +1275,21 @@ impl Session {
     /// Text found in a screenshot by text recognition, as elements in device coordinates. For UI the
     /// accessibility tree does not expose. Off with `GRAPHENE_OCR=0`.
     fn recognized_elements(&mut self) -> Result<Vec<Element>> {
-        // (The last and exact one.)
-        self.start_reading()?.into_iter().last().context("text recognition stopped")?
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        let (rx, mut last, mut told) = (self.start_reading()?, None, false);
+        loop {
+            match rx.recv_timeout(if told { OCR_LOAD * 10 } else { Duration::from_secs(4) }) {
+                Ok(r) => last = Some(r),
+                Err(Timeout) if !told => {
+                    told = true;
+                    self.log(
+                        "       (macOS is loading its text reader, to find the keys: up to a minute the first time. Please touch nothing)",
+                    );
+                }
+                // (The last one is the exact one.)
+                Err(_) => return last.context("text recognition stopped")?,
+            }
+        }
     }
 
     /// Take a screenshot and read its text in the background: its words at once, then everything exactly, which can
@@ -1604,12 +1632,28 @@ impl Session {
                 }
                 // A PIN pad often opens a moment after the tap before it (a sheet sliding up, a call to the
                 // server): wait for its keys as for any element, instead of failing on the screen before it.
-                let deadline = Instant::now() + Duration::from_millis(el_timeout);
+                let mut deadline = Instant::now() + Duration::from_millis(el_timeout);
+                let mut before: Option<std::collections::HashMap<char, (i32, i32)>> = None;
                 let pos = loop {
+                    let looked = Instant::now();
                     let pos = self.keypad_keys(keys)?;
-                    if keys.chars().all(|c| pos.contains_key(&c)) || Instant::now() >= deadline {
+                    // What took long to read is an old picture: the pad may be gone, and the keys of a PIN would be tapped
+                    // on whatever is there now. They count once they are seen again.
+                    let old = looked.elapsed() >= OLD_PICTURE;
+                    let all = |on: &std::collections::HashMap<char, (i32, i32)>| keys.chars().all(|c| on.contains_key(&c));
+                    let seen = before.as_ref().is_some_and(all);
+                    if all(&pos) && (!old || before.as_ref().is_some_and(|b| same_keys(b, &pos, keys))) {
                         break pos;
                     }
+                    if old && (before.is_none() || all(&pos) && !seen) {
+                        deadline = Instant::now() + Duration::from_millis(el_timeout);
+                    } else if Instant::now() >= deadline {
+                        if seen {
+                            bail!("the keypad went away while graphene was reading it, so no key was tapped: did somebody use the device?");
+                        }
+                        break pos;
+                    }
+                    before = old.then_some(pos).or(before);
                     std::thread::sleep(Duration::from_millis(250));
                     self.invalidate();
                 };
@@ -1998,7 +2042,12 @@ impl Session {
                     if let Some(e) = hit {
                         if let Some(s) = status {
                             if e.status != *s {
-                                bail!("{} {} returned {} (expected {s})", e.method, crate::security::mask_params(&e.url), e.status);
+                                bail!(
+                                    "{} {} returned {} (expected {s})",
+                                    e.method,
+                                    network::redact::clean_url(e, &self.cfg.network),
+                                    e.status
+                                );
                             }
                         }
                         return Ok(None);
@@ -2426,12 +2475,11 @@ impl Session {
         let mut ids = vec![];
         for ex in new {
             if let Some(v) = network::classify(&ex, &self.cfg.network) {
+                let url = network::redact::clean_url(&ex, &self.cfg.network);
+                let said = network::diagnose::diagnose(&ex).explain();
                 // (A failure the test makes on purpose, by its address or by what the server said: said, not reported.)
                 let meant = v.category == Category::Api
-                    && self
-                        .expected_failures
-                        .iter()
-                        .any(|w| ex.url.contains(w.as_str()) || v.title.contains(w.as_str()) || v.diagnosis.explain().contains(w.as_str()));
+                    && self.expected_failures.iter().any(|w| [&ex.url, &v.title, &said].iter().any(|t| t.contains(w.as_str())));
                 if meant {
                     self.log(&format!("       ✓ failed as expected: {}", v.title));
                     continue;
@@ -2445,7 +2493,7 @@ impl Session {
                         "{}\n\n{} {} → {} in {} ms.{}",
                         v.reason,
                         ex.method,
-                        crate::security::mask_params(&ex.url),
+                        url,
                         if ex.status == 0 { "no response".to_string() } else { ex.status.to_string() },
                         ex.duration_ms,
                         match v.diagnosis.explain() {
@@ -2455,7 +2503,7 @@ impl Session {
                     ),
                 );
                 // Same endpoint + status counts once.
-                f.key = format!("api|{}|{}|{}", ex.method, ex.url.split('?').next().unwrap_or(""), ex.status);
+                f.key = format!("api|{}|{}|{}", ex.method, url.split('?').next().unwrap_or(""), ex.status);
                 // An answer that came late belongs to the step, and the test case, that asked.
                 let asked = self.step_at(ex.started_ms).filter(|i| ex.started_ms > 0 && step.is_none_or(|s| *i < s));
                 if let Some(s) = asked.and_then(|i| self.steps.get(i - 1)) {
@@ -3509,7 +3557,7 @@ impl Session {
                 self.record_for_call(f, e);
             }
             for e in crate::security::secrets_in_urls(&exs, &self.secrets).into_iter().take(3) {
-                let url = crate::security::masked_url(&e.url, &self.secrets);
+                let url = crate::security::masked_url(&network::redact::clean_url(e, &self.cfg.network), &self.secrets);
                 let mut f = Finding::new(
                     "A PIN or password typed in the test is sent in a URL",
                     Severity::High,
@@ -3532,8 +3580,9 @@ impl Session {
                 if typed.contains(&endpoint) || named.contains(&endpoint) || named.len() >= 3 {
                     continue;
                 }
+                let shown = network::redact::clean(e, &self.cfg.network);
                 let mut f = Finding::new(
-                    format!("Secret in a URL: \"{param}\" in {} {}", e.method, e.path().split('?').next().unwrap_or_default()),
+                    format!("Secret in a URL: \"{param}\" in {} {}", e.method, shown.path().split('?').next().unwrap_or_default()),
                     Severity::High,
                     Category::Security,
                     Owner::Client,
@@ -3541,7 +3590,7 @@ impl Session {
                         "The parameter `{param}` of {} {} carries a secret. Values in URLs end up in server, proxy and analytics logs. \
                          Send it in a header (for an access token: `Authorization`) or in the request body instead.",
                         e.method,
-                        e.url.split('?').next().unwrap_or_default()
+                        shown.url.split('?').next().unwrap_or_default()
                     ),
                 );
                 f.key = format!("secret-url|{endpoint}");
@@ -3677,8 +3726,13 @@ impl Session {
         if self.meta.unfinished.is_empty() {
             self.final_checks();
         }
-        let api =
-            compare::api_calls(&self.net.all().into_iter().filter(|e| network::is_relevant(e, &self.cfg.network)).collect::<Vec<_>>());
+        let mut calls: Vec<Exchange> = self.net.all().into_iter().filter(|e| network::is_relevant(e, &self.cfg.network)).collect();
+        if !self.cfg.network.redact_fields.is_empty() {
+            for e in &mut calls {
+                *e = network::redact::clean(e, &self.cfg.network);
+            }
+        }
+        let api = compare::api_calls(&calls);
         if !api.is_empty() {
             let _ = std::fs::write(self.dir.join("api.json"), serde_json::to_vec_pretty(&api).unwrap_or_default());
         }
@@ -3825,6 +3879,9 @@ pub const NOT_THE_DESIGN: &str = "the screen does not look like the design";
 
 /// Says in a "not found" error which text on the screen the step may have meant.
 pub const DID_YOU_MEAN: &str = "Did you mean ";
+
+/// A picture that took this long to read may be of a screen that has gone.
+const OLD_PICTURE: Duration = Duration::from_secs(2);
 
 /// How long macOS may take to load its text recognition model.
 const OCR_LOAD: Duration = Duration::from_secs(90);
@@ -3993,8 +4050,21 @@ fn same_counted<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
     seen.into_iter().map(|(s, n)| if n > 1 { format!("{s} ×{n}") } else { s.to_string() }).collect()
 }
 
+/// Is each key of `keys` still where it was?
+fn same_keys(before: &std::collections::HashMap<char, (i32, i32)>, now: &std::collections::HashMap<char, (i32, i32)>, keys: &str) -> bool {
+    keys.chars().all(|c| matches!((before.get(&c), now.get(&c)), (Some(a), Some(b)) if (a.0 - b.0).abs() <= 8 && (a.1 - b.1).abs() <= 8))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keys_read_slowly_count_when_they_are_still_there() {
+        let at = |y: i32| std::collections::HashMap::from([('1', (60, y)), ('2', (180, y)), ('3', (300, y))]);
+        assert!(super::same_keys(&at(500), &at(503), "121"));
+        assert!(!super::same_keys(&at(500), &at(560), "121"), "the pad has moved");
+        assert!(!super::same_keys(&at(500), &Default::default(), "121"), "it is gone");
+    }
+
     #[test]
     fn the_same_small_target_in_every_row_is_named_once_with_a_count() {
         let names = ["\"Back\" (9x16pt)", "\"Pay\" (100x19pt)", "\"Pay\" (100x19pt)", "\"Pay\" (100x19pt)"];

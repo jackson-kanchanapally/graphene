@@ -208,6 +208,53 @@ fn checklist(cfg: &Config, feature: &str) -> anyhow::Result<Option<(PathBuf, Str
     Ok(None)
 }
 
+/// The order to run `files` in: the tests of a feature as its list has them (when `listed`), and every test after the ones
+/// it `needs`. The rest stays as it is.
+pub fn in_order(cfg: &Config, files: Vec<PathBuf>, listed: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let mut tests: Vec<Saved> = files.into_iter().map(crate::flow::read_saved).collect();
+    let mut features: Vec<String> = tests.iter().filter(|t| listed && !t.feature.is_empty()).map(|t| t.feature.clone()).collect();
+    features.sort();
+    features.dedup();
+    for feature in features {
+        let Some((_, _, list)) = checklist(cfg, &feature)? else { continue };
+        // (They take each other's places: those of other features stay where they are.)
+        let places: Vec<usize> = (0..tests.len()).filter(|i| tests[*i].feature == feature).collect();
+        let mut own: Vec<Saved> = places.iter().map(|i| tests[*i].clone()).collect();
+        own.sort_by_key(|t| list.iter().position(|w| w.tested_by(t, &feature)).unwrap_or(usize::MAX));
+        places.into_iter().zip(own).for_each(|(i, t)| tests[i] = t);
+    }
+    if tests.iter().all(|t| t.needs.is_empty()) {
+        return Ok(tests.into_iter().map(|t| t.path).collect());
+    }
+    let all = crate::flow::saved(&cfg.resolve(&cfg.flows.dir));
+    fn put(i: usize, tests: &[Saved], all: &[Saved], open: &mut Vec<usize>, out: &mut Vec<usize>) -> anyhow::Result<()> {
+        if out.contains(&i) {
+            return Ok(());
+        }
+        let t = &tests[i];
+        if open.contains(&i) {
+            let round: Vec<&str> = open.iter().map(|i| tests[*i].stem.as_str()).collect();
+            anyhow::bail!("these tests need each other, so none can be first: {}", round.join(", "));
+        }
+        open.push(i);
+        for n in &t.needs {
+            match tests.iter().position(|x| x.is(n)) {
+                Some(first) => put(first, tests, all, open, out)?,
+                None if all.iter().any(|x| x.is(n)) => {}
+                None => anyhow::bail!("{} needs \"{n}\", and there is no such test", t.path.display()),
+            }
+        }
+        open.pop();
+        out.push(i);
+        Ok(())
+    }
+    let (mut open, mut out) = (vec![], vec![]);
+    for i in 0..tests.len() {
+        put(i, &tests, &all, &mut open, &mut out)?;
+    }
+    Ok(out.into_iter().map(|i| tests[i].path.clone()).collect())
+}
+
 fn parse_checklist(text: &str) -> anyhow::Result<(String, Vec<Wanted>)> {
     use anyhow::Context;
     let v: serde_yaml::Value = serde_yaml::from_str(text)?;
@@ -372,6 +419,63 @@ fn alike(controls: &mut Vec<String>, seen: &Seen) {
     });
 }
 
+/// The flows of one feature: those of its list, then the tests that are of none of them.
+fn flows_of(tests: &[Saved], runs: &BTreeMap<PathBuf, Last>, name: &str, list: &[Wanted], mine: &dyn Fn(&Saved) -> bool) -> Vec<FlowState> {
+    let state = |t: &Saved| match runs.get(&real(&t.path)).and_then(|l| l.passed) {
+        Some(true) => State::Passed,
+        Some(false) => State::Failed,
+        None => State::NotRun,
+    };
+    let title = |t: &Saved| if t.name.is_empty() { t.stem.clone() } else { t.name.clone() };
+    let mut flows = vec![];
+    let mut counted: BTreeSet<&Path> = BTreeSet::new();
+    for w in list {
+        let of: Vec<&Saved> = tests.iter().filter(|t| !w.tests.is_empty() || mine(t)).filter(|t| w.tested_by(t, name)).collect();
+        counted.extend(of.iter().map(|t| t.path.as_path()));
+        let states: Vec<State> = of.iter().map(|t| state(t)).collect();
+        // (One failing test of a flow is a flow that fails.)
+        let order = [State::Failed, State::NotRun, State::Passed];
+        let now = order.into_iter().find(|s| states.contains(s));
+        flows.push(FlowState {
+            flow: w.name.clone(),
+            state: now.unwrap_or(if w.skip.is_some() { State::Skipped } else { State::NoTest }),
+            tests: of.iter().map(|t| t.stem.clone()).collect(),
+            note: w.skip.clone().unwrap_or_else(|| w.note.clone()),
+        });
+    }
+    for t in tests.iter().filter(|t| mine(t) && !counted.contains(t.path.as_path())) {
+        flows.push(FlowState { flow: title(t), state: state(t), tests: vec![t.stem.clone()], note: String::new() });
+    }
+    flows
+}
+
+/// The flows of every feature that has a test or a list, each with its feature's name, and the tests of no feature.
+fn flows_of_all(cfg: &Config, tests: &[Saved], runs: &BTreeMap<PathBuf, Last>) -> anyhow::Result<Vec<FlowState>> {
+    let mut features: BTreeMap<String, String> = BTreeMap::new();
+    for t in tests.iter().filter(|t| !t.feature.is_empty()) {
+        features.entry(plain(&t.feature)).or_insert_with(|| t.feature.clone());
+    }
+    for f in std::fs::read_dir(features_dir(cfg)).into_iter().flatten().flatten() {
+        let yaml = f.path().extension().is_some_and(|x| x == "yaml" || x == "yml");
+        let Some(stem) = f.path().file_stem().filter(|_| yaml).map(|s| s.to_string_lossy().into_owned()) else { continue };
+        if let Some((_, name, _)) = checklist(cfg, &stem)? {
+            features.entry(plain(&name)).or_insert(name);
+        }
+    }
+    let mut out = vec![];
+    for (key, name) in &features {
+        let list = checklist(cfg, name)?.map(|(_, _, l)| l).unwrap_or_default();
+        for mut f in flows_of(tests, runs, name, &list, &|t| plain(&t.feature) == *key) {
+            if !plain(&f.flow).contains(key) {
+                f.flow = format!("{name}: {}", lower_first(&f.flow));
+            }
+            out.push(f);
+        }
+    }
+    out.extend(flows_of(tests, runs, "", &[], &|t| t.feature.is_empty()));
+    Ok(out)
+}
+
 /// Coverage of `feature`, or of the whole app.
 pub fn of(cfg: &Config, feature: Option<&str>) -> anyhow::Result<Coverage> {
     let tests = flow::saved(&cfg.resolve(&cfg.flows.dir));
@@ -396,35 +500,10 @@ pub fn of(cfg: &Config, feature: Option<&str>) -> anyhow::Result<Coverage> {
     // The feature as it is written in its tests or its list, not as it was asked for.
     let written = tests.iter().find(|t| feature.is_some_and(|f| plain(&t.feature) == plain(f))).map(|t| t.feature.clone());
     let name = list.as_ref().map(|(_, n, _)| n.clone()).or(written).or(feature.map(str::to_string));
-    let state = |t: &Saved| match runs.get(&real(&t.path)).and_then(|l| l.passed) {
-        Some(true) => State::Passed,
-        Some(false) => State::Failed,
-        None => State::NotRun,
+    let flows = match &name {
+        Some(n) => flows_of(&tests, &runs, n, list.as_ref().map_or(&[], |(_, _, l)| l.as_slice()), &mine),
+        None => flows_of_all(cfg, &tests, &runs)?,
     };
-    let title = |t: &Saved| if t.name.is_empty() { t.stem.clone() } else { t.name.clone() };
-    let mut flows = vec![];
-    let mut counted: BTreeSet<&Path> = BTreeSet::new();
-    for w in list.iter().flat_map(|(_, _, l)| l) {
-        let of: Vec<&Saved> = tests
-            .iter()
-            .filter(|t| !w.tests.is_empty() || mine(t))
-            .filter(|t| w.tested_by(t, name.as_deref().unwrap_or_default()))
-            .collect();
-        counted.extend(of.iter().map(|t| t.path.as_path()));
-        let states: Vec<State> = of.iter().map(|t| state(t)).collect();
-        // (One failing test of a flow is a flow that fails.)
-        let order = [State::Failed, State::NotRun, State::Passed];
-        let now = order.into_iter().find(|s| states.contains(s));
-        flows.push(FlowState {
-            flow: w.name.clone(),
-            state: now.unwrap_or(if w.skip.is_some() { State::Skipped } else { State::NoTest }),
-            tests: of.iter().map(|t| t.stem.clone()).collect(),
-            note: w.skip.clone().unwrap_or_else(|| w.note.clone()),
-        });
-    }
-    for t in tests.iter().filter(|t| mine(t) && !counted.contains(t.path.as_path())) {
-        flows.push(FlowState { flow: title(t), state: state(t), tests: vec![t.stem.clone()], note: String::new() });
-    }
 
     // What was on screen in this feature's tests, and what any test used.
     let (mut here, mut elsewhere) = (Seen::default(), Seen::default());
@@ -611,10 +690,19 @@ impl Coverage {
         for f in &self.flows {
             match f.state {
                 State::NoTest => out.push(format!("{}: no test", f.flow)),
+                State::NotRun if !f.note.is_empty() => out.push(format!("{}: not run, {}", f.flow, f.note)),
                 State::NotRun => out.push(format!("{}: has a test that was not run ({})", f.flow, f.tests.join(", "))),
+                State::Skipped => out.push(format!("{}: left out, {}", f.flow, f.note)),
                 _ => {}
             }
         }
+        out.extend(self.other_gaps());
+        out
+    }
+
+    /// The gaps that are no flow of the list.
+    pub fn other_gaps(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
         for u in &self.untouched {
             out.push(format!("on screen after {}, never used: {}", util::short(&lower_first(&u.after), 60), some(&u.controls, 8)));
         }
@@ -626,6 +714,21 @@ impl Coverage {
             out.push(format!("in the app's code, never on screen: {}", some(&l, 12)));
         }
         out
+    }
+
+    /// Every flow with its result, and why it has none.
+    pub fn table(&self) -> Vec<[String; 3]> {
+        let row = |f: &FlowState| {
+            let what = match f.state {
+                State::Passed => "passed",
+                State::Failed => "failed",
+                State::NotRun => "not run",
+                State::NoTest => "no test",
+                State::Skipped => "left out",
+            };
+            [f.flow.clone(), what.to_string(), f.note.clone()]
+        };
+        self.flows.iter().map(row).collect()
     }
 
     pub fn markdown(&self) -> String {
@@ -722,11 +825,34 @@ pub fn save_checklist(cfg: &Config, c: &Coverage) -> anyhow::Result<PathBuf> {
 /// Coverage of the feature a run was about: when every test it ran is of one feature, and it ran more than one of them
 /// or the only one there is. (Who asked for one flow of several did not ask about the others.)
 pub fn of_run(cfg: &Config, data: &RunData) -> Option<Coverage> {
+    let mut c = of_tests_run(cfg, data)?;
+    // (An older pass says nothing about a test that this run could not come to.)
+    let tests = flow::saved(&cfg.resolve(&cfg.flows.dir));
+    let idle: Vec<&str> = idle(&tests, data).iter().map(|t| t.stem.as_str()).collect();
+    for f in c.flows.iter_mut().filter(|f| f.state != State::Failed && f.tests.iter().any(|t| idle.contains(&t.as_str()))) {
+        (f.state, f.note) = (State::NotRun, "what it needs did not pass".into());
+    }
+    Some(c)
+}
+
+/// The tests that the run could not come to.
+fn idle<'a>(tests: &'a [Saved], data: &RunData) -> Vec<&'a Saved> {
+    let names = data.not_run();
+    tests.iter().filter(|t| names.iter().any(|n| *n == if t.name.is_empty() { &*t.stem } else { &*t.name })).collect()
+}
+
+fn of_tests_run(cfg: &Config, data: &RunData) -> Option<Coverage> {
     let files: BTreeSet<PathBuf> = data.meta.flow_runs.iter().map(|r| real(Path::new(&r.file))).collect();
     let tests = flow::saved(&cfg.resolve(&cfg.flows.dir));
-    let ran: Vec<&Saved> = tests.iter().filter(|t| files.contains(&real(&t.path))).collect();
+    let idle = idle(&tests, data);
+    let was_run = |t: &Saved| files.contains(&real(&t.path));
+    let ran: Vec<&Saved> = tests.iter().filter(|t| was_run(t) || idle.iter().any(|i| i.path == t.path)).collect();
+    if ran.len() == tests.len() && ran.iter().any(|t| plain(&t.feature) != plain(&ran[0].feature)) {
+        // (The whole app: its flows. What else was on its screens is a long list, and `graphene coverage` has it.)
+        return of(cfg, None).ok().map(|c| Coverage { untouched: vec![], ..c });
+    }
     let feature = ran.first().map(|t| t.feature.clone()).filter(|f| !f.is_empty())?;
-    if ran.len() != files.len() || ran.iter().any(|t| plain(&t.feature) != plain(&feature)) {
+    if ran.iter().filter(|t| was_run(t)).count() != files.len() || ran.iter().any(|t| plain(&t.feature) != plain(&feature)) {
         return None;
     }
     let all = tests.iter().filter(|t| plain(&t.feature) == plain(&feature)).count();
@@ -756,9 +882,12 @@ pub fn after_run(dir: &Path) -> Option<String> {
     if gaps.is_empty() {
         return None;
     }
-    let f = c.feature.as_deref().unwrap_or_default();
     let l: String = gaps.iter().map(|g| format!("  - {g}\n")).collect();
-    Some(format!("Not tested in {f}:\n{l}  More: graphene coverage \"{f}\""))
+    let (of, more) = match &c.feature {
+        Some(f) => (f.as_str(), format!("graphene coverage \"{f}\"")),
+        None => ("the app", "graphene coverage".into()),
+    };
+    Some(format!("{}\nNot tested in {of}:\n{l}  More: {more}", c.headline()))
 }
 
 /// The same for the analysis of a run.
@@ -841,6 +970,35 @@ mod tests {
     }
 
     #[test]
+    fn a_feature_runs_in_the_order_of_its_list_and_after_what_it_needs() {
+        let cfg = project("order");
+        let flows = cfg.root.join(".graphene/flows");
+        let test =
+            |file: &str, head: &str| std::fs::write(flows.join(format!("{file}.yaml")), format!("{head}\nsteps:\n  - launch\n")).unwrap();
+        test("a-delete", "name: Delete the plan\nfeature: Plan");
+        test("b-top-up", "name: Top up\nfeature: Plan");
+        test("c-start", "name: Start the plan\nfeature: Plan");
+        let order = |listed: bool| -> anyhow::Result<Vec<String>> {
+            let files = crate::flow::collect_files(std::slice::from_ref(&flows));
+            Ok(in_order(&cfg, files, listed)?.iter().map(|p| p.file_stem().unwrap().to_string_lossy().into_owned()).collect())
+        };
+        assert_eq!(order(true).unwrap(), ["a-delete", "b-top-up", "c-start", "cart-add", "cart-pay", "login"], "no list: as before");
+        std::fs::create_dir_all(cfg.root.join(".graphene/features")).unwrap();
+        let list = "feature: Plan\nflows:\n  - Start the plan\n  - { name: Add money, tests: [b-top-up] }\n  - Delete the plan\n";
+        std::fs::write(cfg.root.join(".graphene/features/plan.yaml"), list).unwrap();
+        assert_eq!(order(true).unwrap(), ["c-start", "b-top-up", "a-delete", "cart-add", "cart-pay", "login"]);
+        assert_eq!(order(false).unwrap()[0], "a-delete", "named one by one: as they were named");
+        // What a test needs comes first, whatever the order.
+        test("a-delete", "name: Delete the plan\nfeature: Plan\nneeds: [b-top-up]");
+        test("b-top-up", "name: Top up\nfeature: Plan\nneeds: Start the plan");
+        assert_eq!(order(false).unwrap()[..3], ["c-start", "b-top-up", "a-delete"]);
+        test("c-start", "name: Start the plan\nfeature: Plan\nneeds: a-delete");
+        assert!(order(false).unwrap_err().to_string().contains("need each other"));
+        test("c-start", "name: Start the plan\nfeature: Plan\nneeds: sign-up");
+        assert!(order(false).unwrap_err().to_string().contains("there is no such test"));
+    }
+
+    #[test]
     fn names_what_no_test_covers() {
         let cfg = project("gaps");
         let home = ["Cart, 2", "Profile", "Back"];
@@ -908,7 +1066,7 @@ mod tests {
             ]
         );
         assert_eq!(c.headline(), "Cart: 4 flows, 1 passed, 1 failed, 1 without a test, 1 left out");
-        assert_eq!(c.gaps(), ["Remove a product: no test"]);
+        assert_eq!(c.gaps(), ["Remove a product: no test", "Refund: left out, needs the shop's staff"]);
         // One test of several was asked for: nothing is said about the others.
         assert!(of_run(&cfg, &one).is_none());
         let mut both = one.clone();
@@ -917,6 +1075,9 @@ mod tests {
             .push(FlowRun { file: cfg.root.join(".graphene/flows/cart-add.yaml").display().to_string(), ..Default::default() });
         assert!(of_run(&cfg, &both).is_some());
         both.meta.flow_runs.push(FlowRun { file: cfg.root.join(".graphene/flows/login.yaml").display().to_string(), ..Default::default() });
+        let all = of_run(&cfg, &both).unwrap();
+        assert!(all.feature.is_none() && all.flows.iter().any(|f| f.flow == "Cart: refund"), "every test: the whole app, {:?}", all.flows);
+        both.meta.flow_runs.remove(0);
         assert!(of_run(&cfg, &both).is_none(), "tests of two features");
         let _ = std::fs::remove_dir_all(&cfg.root);
     }

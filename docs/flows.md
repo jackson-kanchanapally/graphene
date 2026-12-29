@@ -92,7 +92,7 @@ Anywhere a step targets an element:
 | permissions | `- permissions: { all: allow }` · `{ camera: deny }` (before `launch`) |
 | location | `- location: { latitude: 12.97, longitude: 77.59 }` (simulators and emulators) |
 | note | `- note: "Starting guest checkout"` |
-| network | `- network: offline` · `slow` / `3g` (400 ms + 50 KB/s) · `2g` (1.5 s + 10 KB/s) · `{ latency: 800ms, kbps: 100 }` · `{ fail: "/v1/feed", status: 503 }` · `online` |
+| network | `- network: offline` · `slow` / `3g` (400 ms + 50 KB/s) · `2g` (1.5 s + 10 KB/s) · `{ latency: 800ms, kbps: 100 }` · `{ fail: "/v1/feed", status: 503 }` · `{ answer: "/v1/feed", body: { items: [] } }` · `online` |
 | device | `- device: dark` · `light` · `large-text` · `larger-text` · `small-text` · `landscape` · `portrait` · `default` · `{ appearance: dark, text_size: largest, orientation: landscape }` |
 
 ### Steps made of other steps
@@ -127,6 +127,7 @@ Some UI is not in the accessibility tree: secure PIN pads, games, canvases, some
 - `offline` cuts every connection. Through the capture proxy the app sees its requests fail. On Android without the proxy, Wi-Fi and mobile data are turned off (and back on at the end).
 - `slow`, `3g`, `2g` and `{ latency, kbps }` delay each response and limit its speed. They need the capture proxy.
 - `{ fail: "/path", status: 503 }` answers every request whose URL contains `/path` with that status, without reaching the server. Use it to check the app's error handling. The injected responses are not reported as backend issues.
+- `{ answer: "/path", body: { items: [] } }` answers those requests with what the test says (`status:` 200 unless given), or with a file beside the flow: `{ answer: "/path", file: empty-feed.json }`. Use it for what one person on one device can't bring about: an invitation from somebody else, an account with nothing in it, a plan that has expired. Of two answers for the same address the later one counts. Give the answer before the step that asks for it. Such a test checks the app, not the server: test what you can against the real one too.
 
 ```yaml
 steps:
@@ -187,6 +188,18 @@ flows:
 ```
 
 Where the flows folder is not in `.graphene/`, the list is in a `features/` folder beside it.
+
+`graphene run "Cart"` runs the tests in the order of the list, so write it as a person goes through the feature: open an account, use it, close it. A test that only makes sense after another says so, by file name, id or name:
+
+```yaml
+name: Close the account
+feature: Account
+needs: open-account                  # or a list: [open-account, sign-in]
+```
+
+What a test needs runs before it. When that did not pass, the test is not run, and the run, `junit.xml` and the workbook say so: it has neither passed nor failed. Asked for by itself (`graphene run close-account`), it runs as it is. Tests that need each other can't be shared out with `--split`.
+
+At the end, the run and its PDF have every flow of the feature with its result: passed, failed, not run, no test, or left out and why. `graphene run all` does the same for the whole app.
 
 ## Rules: what is right, not only what the app does
 
