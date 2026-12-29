@@ -963,3 +963,79 @@ fn only_what_failed_is_run_again_until_it_passes() {
     assert!(code == 0 && said["status"] == "nothing_to_run", "{text}");
     let _ = std::fs::remove_file(dir.join("flows/gift.yaml"));
 }
+
+/// A page that says it is done is not waited for by the clock, and one that still moves is: also when what moves is drawn
+/// by a script, in a web component or in a frame, and nothing changes its place.
+#[test]
+fn a_tap_waits_for_the_page_and_no_longer() {
+    let Some(dir) = shop("waits") else { return };
+    let run = |page: &str, steps: &str| {
+        std::fs::write(dir.join("index.html"), format!("<!doctype html><title>Wait</title>{page}")).unwrap();
+        std::fs::write(dir.join("flows/waits.yaml"), format!("name: Waits\nsteps:\n  - launch\n{steps}")).unwrap();
+        graphene(&dir, &["run", "flows/waits.yaml", "-d", "chrome"])
+    };
+
+    // Each button is new when it is tapped. (The quickest of them counts: the computer may be busy.)
+    let page = "<h1>Steps</h1><p id=said>Go</p><main></main><script>
+        let n = 0, best = 1e9, since;
+        const next = () => { const m = document.querySelector('main'); m.innerHTML = '<button style=\"margin:' + 20 * n + 'px\">Step ' + 'ABCDEFGH'[n] + '</button>';
+          since = performance.now(); m.firstChild.onclick = () => { if (n) best = Math.min(best, performance.now() - since);
+            if (++n < 8) next(); else said.textContent = best < 450 ? 'Quick' : 'Slow ' + best; }; };
+        next();</script>";
+    let steps: String = "ABCDEFGH".chars().map(|c| format!("  - tap: Step {c}\n")).collect();
+    let (code, text) = run(page, &(steps + "  - assert_visible: Quick\n"));
+    assert_eq!(code, 0, "{text}");
+
+    // A sheet that fades in and takes no tap before it is there.
+    let sheet = "<button id=pay>Pay</button><p id=said>Not paid</p>";
+    let paid = "pay.onclick = () => said.textContent = ready ? 'Paid' : 'Too early';";
+    let open = "<h1>Shop</h1><button onclick='show()'>Open</button><div id=at></div>";
+    let steps = "  - tap: Open\n  - tap: Pay\n  - assert_visible: { text: Paid, timeout: 1s }\n";
+    let fade = "#s{animation:f .4s}@keyframes f{from{opacity:.1}}";
+    for (what, script) in [
+        (
+            "a stylesheet",
+            format!("<style>{fade}</style><script>let ready; function show() {{ at.innerHTML = '<div id=s>{sheet}</div>'; {paid} s.onanimationend = () => ready = true }}</script>"),
+        ),
+        (
+            "a script",
+            format!(
+                "<script>let ready; function show() {{ at.innerHTML = '<div id=s>{sheet}</div>'; {paid} const t = performance.now();
+                 (function f(n) {{ const p = Math.min(1, (n - t) / 400); s.style.opacity = .1 + .9 * p; if (p < 1) requestAnimationFrame(f); else ready = true }})(t) }}</script>"
+            ),
+        ),
+        (
+            "a web component",
+            format!(
+                "<script>let ready; function show() {{ const r = at.attachShadow({{ mode: 'open' }}); r.innerHTML = '<style>{fade}</style><div id=s>{sheet}</div>';
+                 const [pay, said, s] = ['pay', 'said', 's'].map((i) => r.getElementById(i)); {paid} s.onanimationend = () => ready = true }}</script>"
+            ),
+        ),
+        (
+            "a frame",
+            format!(
+                "<script>let ready; function show() {{ const i = document.createElement('iframe'); i.srcdoc = '<style>{fade}</style><div id=s>{sheet}</div>'; at.append(i);
+                 i.onload = () => {{ const [pay, said, s] = ['pay', 'said', 's'].map((n) => i.contentDocument.getElementById(n)); {paid} s.onanimationend = () => ready = true }} }}</script>"
+            ),
+        ),
+    ] {
+        let (code, text) = run(&format!("{open}{script}"), steps);
+        assert_eq!(code, 0, "{what}: {text}");
+    }
+}
+
+/// Browsers that would have no test to run are not started, and a test that fails is still tried once more.
+#[test]
+fn a_split_run_starts_no_more_browsers_than_tests() {
+    let Some(dir) = shop("split") else { return };
+    let (code, text) = graphene(&dir, &["run", "flows/cart.yaml", "flows/checkout.yaml", "--split", "-p", "web"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains(" 3]") && text.contains("whole suite"), "{text}");
+
+    let flow = "name: Gift\nsteps:\n  - launch\n  - assert_visible: { text: Pay by gift card, timeout: 1s }\n";
+    std::fs::write(dir.join("flows/gift.yaml"), flow).unwrap();
+    let (code, text) = graphene(&dir, &["run", "flows/gift.yaml", "--split", "-p", "web"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(!text.contains(" 2]") && text.matches("▶ Gift").count() == 2, "{text}");
+    let _ = std::fs::remove_file(dir.join("flows/gift.yaml"));
+}

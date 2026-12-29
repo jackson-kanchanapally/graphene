@@ -765,7 +765,8 @@ impl Session {
     /// the transition ends, and checking that frame gives false "cut off" and "overlap" findings. So the screen
     /// must stay still for `stable_ms` while it has not reacted to the action yet (a reply may still be on its
     /// way) or while elements stick out past a side edge (a transition in progress). Once it has changed and
-    /// nothing sticks out, 30% of that is enough (150 ms by default: three equal reads).
+    /// nothing sticks out, 30% of that is enough (150 ms by default: three equal reads), and less where the page itself
+    /// says that it is done.
     pub fn settle(&mut self, before: Option<String>) -> Result<Vec<Element>> {
         self.invalidate();
         let width = self.screen_size().map(|s| s.0).unwrap_or(0);
@@ -795,7 +796,8 @@ impl Session {
             }
             last = next;
             let needed = if changed && !off_side_edge(&last, width) { stable * 3 / 10 } else { stable };
-            if read_at.duration_since(since) >= needed {
+            let same_for = read_at.duration_since(since);
+            if same_for >= needed || changed && same_for >= BRIEFLY && self.at_rest(&last) {
                 break;
             }
         }
@@ -803,11 +805,20 @@ impl Session {
         Ok(last)
     }
 
+    /// Does the app say that it is done with what it was doing (web pages can)? Never when `stable_ms` was raised: then
+    /// it is waited for in full.
+    fn at_rest(&mut self, els: &[Element]) -> bool {
+        self.cfg.timeouts.stable_ms <= crate::config::Timeouts::default().stable_ms
+            && !els.iter().any(Element::is_loading)
+            && self.device.at_rest()
+    }
+
     /// Find `sel` on screen (waiting up to `timeout_ms`) and where to touch it.
     ///
     /// With `touch`, an element that has just arrived where it is (in an alert or sheet that is opening, a list that
     /// is still gliding) is only touched once it has been there for `stable_ms`: a tap during the animation is
-    /// ignored by the app, or only stops the list. The rest of the screen may keep moving (a banner).
+    /// ignored by the app, or only stops the list. The rest of the screen may keep moving (a banner). A web page that
+    /// says it is done is not waited for that long.
     fn resolve(&mut self, sel: &Selector, timeout_ms: u64, touch: bool) -> Result<(Option<Element>, (i32, i32))> {
         let screen = self.screen_size()?;
         let web = self.is_web();
@@ -924,7 +935,8 @@ impl Session {
                 // "PAY" contained in "Payment from …" may only mean the screen is still loading:
                 // take a partial match once the screen has settled, and an exact one at once
                 // (to touch it, once the screen is still).
-                let still = !touch || self.placed.get(&place(e)).is_some_and(|t| t.elapsed() >= settled);
+                let there = self.placed.get(&place(e)).map_or(Duration::ZERO, Instant::elapsed);
+                let still = !touch || there >= settled || there >= BRIEFLY && self.at_rest(&els);
                 // (A web form often enables its button a moment after the last field is filled in.)
                 let still = still && (e.enabled || !web || !touch);
                 // (A heading that only contains the name, "Pay anyone" for "PAY", does nothing when touched: what is meant may
@@ -4277,6 +4289,9 @@ fn rows_in_common(before: &[Element], after: &[Element], area: (i32, i32)) -> bo
     };
     !rows(before).is_disjoint(&rows(after))
 }
+
+/// How long a screen stays the same, at the least, before the app is asked whether it is done.
+const BRIEFLY: Duration = Duration::from_millis(100);
 
 /// How long a text that cannot be pressed, and only contains the name of what to press, is passed over.
 const HEADING: Duration = Duration::from_secs(5);

@@ -1107,6 +1107,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 }
                 let variants: Vec<String> = variants.iter().map(|v| v.trim().to_string()).collect();
                 let items = queue::plan(&cfg.output_root(), &files, &variants);
+                let devices = matrix::enough(devices, items.len());
                 return matrix::run(&cfg, devices, opts.json, opts.pdf, Some(items));
             }
         }

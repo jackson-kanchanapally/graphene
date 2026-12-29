@@ -33,7 +33,7 @@ graphene devices                      # what is installed
 graphene run all -d edge              # in another browser
 graphene run all -d chrome-phone      # in a window the size of a phone's, with touch
 graphene run all -d "chrome,chrome-phone"   # both, in one report
-graphene run all --split              # several copies of the browser share the tests
+graphene run all --split              # several copies of the browser share the tests, never more than there are tests
 graphene run all --headed             # watch it
 ```
 
@@ -61,6 +61,7 @@ steps:
 
 - Fields are found by their label, placeholder or accessible name, also when the label is not tied to the field.
 - graphene scrolls to what is further down the page, waits for a button that is still disabled, and says what covers an element that cannot be clicked.
+- Between steps graphene waits until the page is done: loaded, nothing moving, no request on its way. If a page changes later than that and a step comes too early, set `timeouts.stable_ms` above 500, and that time is always waited.
 - Frames (of other sites too), shadow DOM, `alert`/`confirm`/`prompt` windows and new tabs need no special steps.
 - API calls are captured by the browser itself, without a proxy. `network: offline`, `slow` and `{ fail: "/api/cart", status: 503 }` work too.
 

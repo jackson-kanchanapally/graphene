@@ -15,6 +15,23 @@
     return v ? { w: Math.round(v.width), h: Math.round(v.height), x: v.offsetLeft, y: v.offsetTop, scale: v.scale }
       : { w: window.innerWidth, h: window.innerHeight, x: 0, y: 0, scale: 1 };
   };
+  // Notes when the page last changed, scrolled or drew something new (for `atRest`), here and in the parts of it that
+  // are documents of their own: frames of this site and web components.
+  G.roots = [];
+  const watch = (root) => {
+    G.roots.push(root);
+    if (!G.watcher) {
+      G.changed = () => { G.moved = performance.now(); };
+      G.watcher = new MutationObserver(G.changed);
+      G.watched = new WeakSet();
+    }
+    if (G.watched.has(root)) return;
+    G.watched.add(root);
+    G.watcher.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+    root.addEventListener('scroll', G.changed, { capture: true, passive: true });
+    G.changed();
+  };
+  watch(document);
   const V = view(), W = V.w, H = V.h;
   const out = [], nodes = [];
   const clean = (s) => (s || '').replace(/[\s\u00a0]+/g, ' ').trim().slice(0, 2000);
@@ -170,6 +187,7 @@
     if (out.length >= MAX || SKIP.has(el.tagName)) return;
     const cs = getComputedStyle(el);
     if (cs.display === 'none') return;
+    if (el.shadowRoot) watch(el.shadowRoot);
     let raw = rectOf(el, s);
     const field = el.matches('input');
     const hidden = cs.visibility !== 'visible' || (cs.opacity === '0' && !field);
@@ -181,6 +199,7 @@
       let doc = null;
       try { doc = el.contentDocument; } catch (e) { /* another site's page: web.rs asks that one itself */ }
       if (doc && doc.documentElement && !empty(raw) && !hidden) {
+        watch(doc);
         const dx = raw.x1 + el.clientLeft, dy = raw.y1 + el.clientTop;
         const clip = cut(raw, s.clip);
         if (!empty(clip)) walk(doc.documentElement, { ...s, doc, dx, dy, clip, scroll: true, inner: true, depth: s.depth + 1 });
@@ -327,6 +346,18 @@
   }
 
   G.nodes = nodes;
+  // Is the page done with what it was doing? Only when it is sure: false also stands for "can't tell".
+  G.atRest = () => {
+    const now = performance.now();
+    if (document.readyState !== 'complete' || now - G.moved < 100) return false;
+    // (Scripts still take over the buttons of a page that has just been loaded.)
+    const load = performance.getEntriesByType('navigation')[0];
+    if (load && (!load.loadEventEnd || now - load.loadEventEnd < 500)) return false;
+    // What goes on for ever (a pulsing dot) or follows the scrolling is no transition, and a change of colour moves nothing.
+    const moves = (a) => (a.playState === 'running' || a.pending) && a.timeline && !('source' in a.timeline) && a.effect
+      && a.effect.getComputedTiming().endTime !== Infinity && !/color|shadow|fill|stroke|outline|decoration/.test(a.transitionProperty || '');
+    return !G.roots.some((r) => r.getAnimations().some(moves));
+  };
   // Bring an element into view and say where it is now, and what lies over it. `away`: the frame this page is in is out
   // of view, which only the page around it can tell.
   G.reveal = (i, away) => {

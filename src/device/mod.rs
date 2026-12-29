@@ -443,6 +443,11 @@ pub trait Device: Send {
     fn reveal(&mut self, _e: &Element) -> Result<Option<Revealed>> {
         Ok(None)
     }
+    /// Does the app itself say that nothing on the screen last read moves, loads or has just changed? `false` when it
+    /// does not, or can't tell (phones): then only time shows that a screen has settled.
+    fn at_rest(&mut self) -> bool {
+        false
+    }
     /// The computed look (colours, font) of what is at each point, and the page's background. `None` where the
     /// device can't tell (phones: colours then come from a screenshot, fonts not at all).
     fn styles(&mut self, _at: &[Rect]) -> Result<Option<Styles>> {

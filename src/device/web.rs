@@ -89,6 +89,10 @@ pub fn copy(d: &DeviceInfo, n: &str) -> DeviceInfo {
     DeviceInfo { id: format!("{}#{n}", d.id), name: format!("{} {n}", d.name), ..d.clone() }
 }
 
+pub fn is_copy(d: &DeviceInfo) -> bool {
+    d.platform == Platform::Web && d.id.contains('#')
+}
+
 /// Is this the address of a web app, and not an app id?
 pub fn is_address(app: &str) -> bool {
     ["http://", "https://", "file://"].iter().any(|s| app.starts_with(s))
@@ -368,6 +372,13 @@ struct Asked {
     since: f64,
 }
 
+impl Asked {
+    /// May the page change once it is answered? (Not for pictures, fonts and what is only reported to somebody.)
+    fn awaited(&self) -> bool {
+        matches!(self.kind.as_str(), "Document" | "XHR" | "Fetch" | "Script" | "Stylesheet")
+    }
+}
+
 #[derive(Default)]
 struct State {
     tabs: Vec<Tab>,
@@ -384,6 +395,8 @@ struct State {
     drag: Option<Value>,
     origins: BTreeSet<String>,
     look: Option<Look>,
+    /// When a request that a page may be waiting for last ended.
+    ended: Option<Instant>,
 }
 
 impl State {
@@ -399,8 +412,17 @@ impl State {
         }
     }
 
+    /// A request that is no longer under way.
+    fn given_up(&mut self, key: &(String, String)) -> Option<Asked> {
+        let a = self.asked.remove(key)?;
+        if a.awaited() {
+            self.ended = Some(Instant::now());
+        }
+        Some(a)
+    }
+
     fn finished(&mut self, key: (String, String), at: f64, body: bool) {
-        let Some(mut a) = self.asked.remove(&key) else { return };
+        let Some(mut a) = self.given_up(&key) else { return };
         a.ex.duration_ms = ((at - a.since).max(0.0) * 1000.0) as u64;
         let call = matches!(a.kind.as_str(), "XHR" | "Fetch" | "Document");
         let failed = a.ex.status >= 400 || a.ex.error.is_some();
@@ -593,7 +615,7 @@ fn on_event(cdp: &Arc<Cdp>, state: &Mutex<State>, session: &str, method: &str, p
         "Network.loadingFailed" => {
             // (Given up by the page itself, which went somewhere else.)
             if p["canceled"] == true {
-                st.asked.remove(&key());
+                st.given_up(&key());
                 return;
             }
             let offline = st.look.as_ref().is_some_and(|l| l.offline);
@@ -1259,6 +1281,28 @@ impl Device for Web {
                 r => return r,
             }
         }
+    }
+
+    fn at_rest(&mut self) -> bool {
+        let Ok(tab) = self.tab() else { return false };
+        {
+            let st = lock(&self.state);
+            // (The browser draws a dialog itself, at once.)
+            if st.dialog.is_some() {
+                return true;
+            }
+            let here = |session: &str| self.places.iter().any(|p| p.session == session);
+            if tab.crashed
+                || !here(&tab.session)
+                || st.ended.is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+                || st.asked.iter().any(|((session, _), a)| here(session) && a.awaited())
+            {
+                return false;
+            }
+        }
+        // (A frame that the page around it can look into is watched with it.)
+        let ask = "!!(window.frameElement || window.__graphene && window.__graphene.atRest && window.__graphene.atRest())";
+        self.places.iter().all(|p| self.eval(p, ask).is_ok_and(|v| v == true))
     }
 
     fn screenshot(&mut self) -> Result<Vec<u8>> {

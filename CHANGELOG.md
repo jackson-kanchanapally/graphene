@@ -37,6 +37,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The Defects sheet gives each issue an id that stays the same in every run (`BUG-001`), and the Test Cases sheet names issues by it. The number an issue has in one run (`GF-001`) is in a column of its own.
 
 ### Changed
+- **Web tests wait for the page, not for the clock.** Between steps graphene asks the page whether it is done: loaded, no animation or transition, no request on its way, and nothing changed for a moment. Before, a button that was new on the screen was tapped only after it had been there for half a second. Where a page can't tell, the times are as they were, and a `timeouts.stable_ms` above 500 is always waited in full.
+- `graphene run --split` starts no more browsers than there are tests to share out.
 - **A phrase that is not understood is refused, never guessed at.** `check total` was done as a tap on "total", and "the second", "next to 'Mug'" and "twice" were left out, so the wrong thing was tapped and the test passed. The message names the phrase and how to write it.
 - **A run on several devices reports an issue once**, with the devices when only some of them have it, instead of once for each; so do the workbook and published issues.
 - A test whose steps all passed but on whose way a critical or high issue was found counts as failed everywhere. The run was FAILED while its PDF said "10 passed, 0 failed" and the workbook "Pass". The run, the PDF and the analysis say why.

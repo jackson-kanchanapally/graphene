@@ -83,6 +83,15 @@ pub fn for_split(cfg: &Config, spec: Option<&str>, platform: Option<Platform>) -
     Ok(v)
 }
 
+/// No more copies of a browser than there are flows to share out: each takes time to start, and has nothing to do.
+/// (Devices stay as they are: they run already.)
+pub fn enough(mut devices: Vec<DeviceInfo>, flows: usize) -> Vec<DeviceInfo> {
+    if devices.iter().all(device::web::is_copy) {
+        devices.truncate(flows.max(1));
+    }
+    devices
+}
+
 /// The command line with the device and platform options taken out (each device gets its own).
 fn args_without_device() -> Vec<String> {
     let mut out = vec![];
@@ -714,6 +723,20 @@ mod tests {
         assert_eq!(flaky.len(), 1);
         assert_eq!((flaky[0].file.as_str(), flaky[0].failed_on.as_str(), flaky[0].passed_on.as_str()), ("pay.yaml", "A", "B"));
         assert!(flaky[0].error.contains("not found"), "{:?}", flaky[0]);
+    }
+
+    #[test]
+    fn no_more_browsers_than_flows() {
+        let dev =
+            |id: &str, platform| DeviceInfo { id: id.into(), platform, name: id.into(), os_version: String::new(), kind: String::new() };
+        let chrome = dev("chrome", Platform::Web);
+        let copies: Vec<_> = (1..=5).map(|n| device::web::copy(&chrome, &n.to_string())).collect();
+        for (flows, browsers) in [(0, 1), (1, 1), (2, 2), (5, 5), (40, 5)] {
+            assert_eq!(enough(copies.clone(), flows).len(), browsers, "{flows} flows");
+        }
+        // Devices that run already, and browsers that were named, are all used.
+        assert_eq!(enough(vec![dev("A", Platform::Ios), dev("B", Platform::Android)], 1).len(), 2);
+        assert_eq!(enough(vec![chrome, dev("edge", Platform::Web)], 1).len(), 2);
     }
 
     #[test]

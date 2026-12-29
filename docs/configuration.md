@@ -26,7 +26,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `output_dir` | `.graphene/runs` | Run folders |
 | `timeouts.element_ms` | 8000 | Wait for elements |
 | `timeouts.settle_ms` | 2000 | Max wait for the screen to stop changing |
-| `timeouts.stable_ms` | 500 | How long the screen must stay unchanged to count as settled (longer than a screen transition). 30% of it once the screen has reacted to the action and nothing is mid-transition |
+| `timeouts.stable_ms` | 500 | How long the screen must stay unchanged to count as settled (longer than a screen transition). 30% of it once the screen has reacted to the action and nothing is mid-transition. A web page that is done (loaded, nothing moving, no request on its way) is not waited for that long; with a value above 500, it is |
 | `timeouts.poll_ms` | 50 | Poll interval |
 | `timeouts.launch_ms` | 15000 | Wait for the first screen after launch |
 | `evidence.screenshots` | `on_issue` | `on_issue`: failed steps and steps with findings. `every_step`: a screenshot of every step (slower). `off`: none except `screenshot` steps and findings. `--screenshots every-step` on the command line, or `screenshots` in `graphene_start`, overrides it for one run |
