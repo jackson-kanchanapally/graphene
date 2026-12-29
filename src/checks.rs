@@ -338,7 +338,7 @@ impl Checker {
                     out.push(issue(
                         Category::Accessibility,
                         Severity::Low,
-                        &format!("Small touch target: \"{}\" ({:.0}x{:.0}{unit})", name(e), w, h),
+                        &format!("Small touch target: \"{}\" ({}{:.0}x{:.0}{unit})", name(e), shows_value(e), w, h),
                         &if web {
                             format!("The least size is {least}px (WCAG 2.5.8, level AA); 44px is easy to hit with a finger.")
                         } else {
@@ -406,6 +406,12 @@ fn short(s: &str) -> String {
 fn name(e: &Element) -> String {
     let value = !e.text.is_empty() && e.text.chars().all(|c| c.is_ascii_digit());
     if value && !e.desc.trim().is_empty() { e.desc.trim().to_string() } else { e.label() }
+}
+
+/// The kind of a control that is called by what it is set to ("None"), which says nothing of which one it is.
+fn shows_value(e: &Element) -> String {
+    let picks = ["PopUp", "Spinner", "DropDown", "Picker"].iter().any(|c| e.class.contains(c));
+    if picks { format!("{}, ", e.short_class()) } else { String::new() }
 }
 
 /// Does this class draw something itself, which need not have a text?

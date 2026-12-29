@@ -44,7 +44,7 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
         return Ok(vec![]);
     }
     let adb = adb_bin();
-    let out = util::run_str(&adb, &["devices"])?;
+    let out = util::lookup(Command::new(&adb).arg("devices"))?;
     let mut v = vec![];
     for line in out.lines().skip(1) {
         let mut parts = line.split_whitespace();
@@ -52,8 +52,11 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
         if state != "device" {
             continue;
         }
-        let prop =
-            |name: &str| util::run_str(&adb, &["-s", serial, "shell", "getprop", name]).map(|s| s.trim().to_string()).unwrap_or_default();
+        let prop = |name: &str| {
+            util::lookup(Command::new(&adb).args(["-s", serial, "shell", "getprop", name]))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
         let model = prop("ro.product.model");
         let release = prop("ro.build.version.release");
         let kind = if serial.starts_with("emulator-") || prop("ro.kernel.qemu") == "1" { "emulator" } else { "physical" };

@@ -209,7 +209,7 @@ impl Drop for IdbServer {
 pub fn list(physical: bool) -> Result<Vec<DeviceInfo>> {
     let mut v = vec![];
     if cfg!(target_os = "macos") && util::which("xcrun").is_some() {
-        if let Ok(out) = util::run_str("xcrun", &["simctl", "list", "devices", "booted", "-j"]) {
+        if let Ok(out) = util::lookup(Command::new("xcrun").args(["simctl", "list", "devices", "booted", "-j"])) {
             let json: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
             if let Some(map) = json.get("devices").and_then(Value::as_object) {
                 for (runtime, devs) in map {
@@ -232,8 +232,7 @@ pub fn list(physical: bool) -> Result<Vec<DeviceInfo>> {
     }
     // Physical devices via idb.
     if physical && util::which("idb").is_some() {
-        let out = idb_command().args(["list-targets", "--json"]).output().ok().filter(|o| o.status.success());
-        if let Some(out) = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()) {
+        if let Ok(out) = util::lookup(idb_command().args(["list-targets", "--json"])) {
             for line in out.lines() {
                 let Ok(t) = serde_json::from_str::<Value>(line) else { continue };
                 if t["type"].as_str() == Some("device") && t["state"].as_str() == Some("Booted") {

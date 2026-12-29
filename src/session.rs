@@ -112,6 +112,10 @@ pub struct RunMeta {
     /// One device's part of a run on several devices: the combined run reports it (see matrix.rs).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub part: bool,
+    /// The tests that were being run when the run was stopped (Ctrl-C, a closed terminal), one for each device: neither
+    /// passed nor failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<String>,
 }
 
 /// One run of one flow file.
@@ -241,6 +245,10 @@ pub struct Session {
     launched: Option<()>,
     /// How long the app kept a read of its screen waiting, when that was suspiciously long.
     hung: Option<Duration>,
+    /// The last tap, while nothing at all has come of it (see `tap_once_more`).
+    unanswered: Option<Unanswered>,
+    /// The screen's whole state before the tap being done.
+    state_before: Option<u64>,
     /// A button tapped with no effect so far (see `check_quiet_tap`).
     quiet_tap: Option<QuietTap>,
     /// The screen (fingerprint) a tap was made on.
@@ -274,6 +282,8 @@ pub struct Session {
     stopped: bool,
     /// Record steps (off while exploring or smoke testing; steps replayed from a flow file are never recorded).
     pub record: bool,
+    /// Save what is recorded among the tests, once it has passed. Without it the recording stays in the run's folder.
+    pub keep_flow: bool,
     /// The text of the next step exactly as given (`${APP_PIN}`): recorded instead of its value.
     pub record_text: Option<String>,
     /// Texts with the values of `${NAME}` in them, and as they were given: only the latter are recorded.
@@ -445,6 +455,8 @@ impl Session {
             placed: Default::default(),
             hung: None,
             launched: None,
+            unanswered: None,
+            state_before: None,
             quiet_tap: None,
             before_tap: None,
             uncaptured: Default::default(),
@@ -461,6 +473,7 @@ impl Session {
             permissions: Default::default(),
             stopped: false,
             record: true,
+            keep_flow: true,
             record_text: None,
             given_texts: vec![],
             replaying: None,
@@ -562,6 +575,10 @@ impl Session {
 
     /// Read the screen's elements, noticing when the app kept the read waiting (see `check_frozen`).
     fn read_tree(&mut self) -> Result<Vec<Element>> {
+        // (Ends whatever waits for something to come up on the screen.)
+        if util::stopping() {
+            bail!(util::STOPPED);
+        }
         let t0 = Instant::now();
         let els = self.device.hierarchy();
         let took = t0.elapsed();
@@ -804,6 +821,10 @@ impl Session {
                     return Ok((Some(e.clone()), sel.touch_point(&e)));
                 }
             }
+            if found.is_none() && self.tap_once_more(&els)? {
+                may_heal = self.healable && self.replaying.is_some() && self.cfg.flows.heal;
+                continue;
+            }
             // iOS 27 leaves out what is behind the keyboard: put that away once, as a person would, and look again.
             if touch && found.is_none() && keyboard_up && steady && started.elapsed() >= Duration::from_millis(1200) {
                 if let Some(top) = keyboard_top(&els) {
@@ -882,6 +903,7 @@ impl Session {
                 }
                 // (A test that names a button by a wrong text fails here as an app without the button does: say what is
                 // there that it may have meant.)
+                let unanswered = self.after_unanswered();
                 let near = record::closest(&els, sel, screen);
                 let near = match near.as_slice() {
                     [] => String::new(),
@@ -893,7 +915,7 @@ impl Session {
                     sel.describe(),
                     timeout_ms,
                     visible(&els),
-                    self.after_blind() + &std::mem::take(&mut self.hint)
+                    self.after_blind() + &unanswered + &std::mem::take(&mut self.hint)
                 );
             }
             self.invalidate();
@@ -1136,6 +1158,31 @@ impl Session {
     }
 
     /// Save the recording as a flow file when the session did something worth replaying.
+    /// How many steps are recorded; with a number, only that many are kept.
+    pub fn recorded_steps(&mut self, keep: Option<usize>) -> usize {
+        self.recorded.truncate(keep.unwrap_or(usize::MAX));
+        self.recorded.len()
+    }
+
+    /// The steps recorded after the first `n`.
+    pub fn recorded_from(&self, n: usize) -> Vec<serde_yaml::Value> {
+        self.recorded.iter().skip(n).map(|(s, _)| s.clone()).collect()
+    }
+
+    pub fn take_recording(&mut self) -> Vec<serde_yaml::Value> {
+        std::mem::take(&mut self.recorded).into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// End a session that was no test (`graphene new`): the device is as it was, and nothing is left of the run.
+    pub fn discard(&mut self) {
+        self.end_flow();
+        self.restore_device();
+        self.net.stop(self.device.as_mut());
+        self.evidence.flush();
+        self.finished = true;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
     fn save_recording(&mut self) {
         if !self.cfg.flows.record || self.recorded.len() < 2 || !self.recorded.iter().any(|(_, m)| *m) {
             return;
@@ -1174,9 +1221,19 @@ impl Session {
         // A test that failed is no test to keep: it would fail in every `graphene run all` after it, and as a failed
         // tap is left out of the recording, it would not even be the same test. It is saved once it passes.
         if !self.meta.errors.is_empty() || self.steps.iter().any(|s| s.status == StepStatus::Failed) {
+            if !self.keep_flow {
+                return;
+            }
             self.meta.notes.push(format!(
                 "Not saved to {}: a step failed. Its steps are in {}; once the test passes, it is saved.",
                 dir.strip_prefix(&self.cfg.root).unwrap_or(&dir).display(),
+                self.dir.join("recorded-flow.yaml").display()
+            ));
+            return;
+        }
+        if !self.keep_flow {
+            self.meta.notes.push(format!(
+                "To keep this test and run it again: add --save to the command. (Its steps: {})",
                 self.dir.join("recorded-flow.yaml").display()
             ));
             return;
@@ -1280,7 +1337,7 @@ impl Session {
         let screen = self.screen_size()?;
         let els = self.hierarchy()?;
         if keyboard_top(&els).is_none() && el.as_ref().is_some_and(|e| ui::under_footer(e, &els, screen)) {
-            self.log("       (scrolling it out from under what covers it at the bottom of the screen)");
+            self.log("       (it is covered at the bottom of the screen: scrolling it into reach)");
             self.drag_list(screen.1 * 30 / 100)?;
             self.settle(None)?;
             (el, at) = self.resolve(sel, timeout_ms, true)?;
@@ -1515,6 +1572,7 @@ impl Session {
                     }
                 }
                 self.before_tap = self.cache.as_ref().map(|(_, els)| ui::fingerprint(els));
+                self.state_before = self.cache.as_ref().map(|(_, els)| ui::state(els));
                 if el.as_ref().is_some_and(Element::is_ios_switch) {
                     // A switch can miss a touch that lasts no time at all.
                     self.device.long_press(x, y, 100)?;
@@ -1671,6 +1729,14 @@ impl Session {
                         }
                         continue;
                     }
+                    // (Before anything is scrolled: what the tap before was to open may not have come, and never will.)
+                    if swipes == 0 && self.unanswered.as_ref().is_some_and(|u| !u.again) {
+                        if !self.tap_once_more(&els)? {
+                            std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
+                            self.invalidate();
+                        }
+                        continue;
+                    }
                     // Its place further down or up is known: go there in one go.
                     if let Some(e) = ui::find_beyond(&els, target, screen).filter(|_| vertical && glides) {
                         let y = e.bounds.center().1;
@@ -1722,11 +1788,15 @@ impl Session {
                 if let Some(e) = ui::find(&els, target, screen) {
                     return Ok(Some(e.bounds));
                 }
-                bail!("scrolled but {} never appeared", target.describe())
+                let there = self.on_screen(&els, screen);
+                bail!("scrolled but {}{NEVER_APPEARED}{there}{}", target.describe(), self.after_unanswered())
             }
             Action::Press(k) => self.device.press(*k).map(|_| None),
             Action::Wait(ms) => {
-                std::thread::sleep(Duration::from_millis(*ms));
+                let until = Instant::now() + Duration::from_millis(*ms);
+                while !util::stopping() && Instant::now() < until {
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(200)));
+                }
                 self.invalidate();
                 Ok(None)
             }
@@ -1950,9 +2020,17 @@ impl Session {
         self.perform_labeled(action, None)
     }
 
+    fn stopped_at(&self, action: String) -> StepOutcome {
+        let error = Some(util::STOPPED.to_string());
+        StepOutcome { index: self.steps.len(), ok: false, action, error, screenshot: None, new_findings: vec![] }
+    }
+
     pub fn perform_labeled(&mut self, action: &Action, label: Option<String>) -> StepOutcome {
         let index = self.steps.len() + 1;
         let desc = label.unwrap_or_else(|| action.describe());
+        if util::stopping() {
+            return self.stopped_at(desc);
+        }
         let started_ms = util::now_ms();
         let t0 = Instant::now();
         self.log(&format!("  {index:>3}. {}", ui::plain_step(&desc)));
@@ -1967,6 +2045,7 @@ impl Session {
         }
         let calls_before = self.net.all().len();
         self.before_tap = None;
+        self.state_before = None;
         self.last_target = None;
         self.touched.clear();
         self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
@@ -1977,6 +2056,10 @@ impl Session {
         let mut marks: Vec<(&str, Instant)> = vec![("start", t0)];
         self.own_shot = None;
         let mut res = self.exec(action);
+        // (What came of a step that was cut off says nothing about the app.)
+        if util::stopping() {
+            return self.stopped_at(desc);
+        }
         marks.push(("action", Instant::now()));
         match action {
             Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. } => {
@@ -2058,6 +2141,23 @@ impl Session {
                 self.quiet_tap = Some(QuietTap { step: index, label: e.label(), screen: sig, calls: calls_before, at: Instant::now() });
             }
         }
+        if action.mutates() {
+            self.unanswered = None;
+        }
+        if let (Action::Tap(_), false, Some(state), Some((e, _))) = (action, failed, self.state_before, &self.last_target) {
+            if !self.is_web() && ui::state(&els) == state && self.net.all().len() == calls_before {
+                self.unanswered = Some(Unanswered {
+                    step: index,
+                    label: e.label(),
+                    at: e.touch_point(),
+                    menu: e.class.contains("PopUp") || e.class.contains("Spinner") || e.class.contains("DropDown"),
+                    state,
+                    calls: calls_before,
+                    when: Instant::now(),
+                    again: false,
+                });
+            }
+        }
         marks.push(("network", Instant::now()));
         // Crashes / ANRs.
         let mut gone = false;
@@ -2071,7 +2171,7 @@ impl Session {
             new_findings.extend(ids);
             gone = state != AppState::Open;
             // The action itself went through, but the app did not survive it: that is no pass.
-            if state == AppState::Dead && res.is_ok() {
+            if state == AppState::Dead && res.is_ok() && !util::stopping() {
                 let why = "the app crashed or closed during this step";
                 if let Some(s) = self.steps.last_mut() {
                     s.status = StepStatus::Failed;
@@ -2191,7 +2291,7 @@ impl Session {
     }
 
     fn repro(&self, upto: usize) -> Vec<String> {
-        let from = self.flow_step_start.max(upto.saturating_sub(12));
+        let from = self.flow_step_start.max(upto.saturating_sub(60));
         self.steps
             .iter()
             .filter(|s| s.index > from && s.index <= upto && s.status != StepStatus::Skipped)
@@ -2246,6 +2346,9 @@ impl Session {
                 f.repro = self.repro(i);
             }
         }
+        if util::stopping() {
+            return None;
+        }
         let id = self.findings.add(f)?;
         if let Some(shot) = self.step_screenshot(step) {
             if let Some(f) = self.findings.get_mut(&id) {
@@ -2275,23 +2378,24 @@ impl Session {
         if f.description.contains(DESIGN_UNREAD) {
             return; // nothing in the app to fix
         }
-        let mut needles = vec![];
+        let near = [&f.feature, &f.flow, &f.screen].into_iter().flatten().cloned().collect();
+        let mut needles = findings::Needles { near, ..Default::default() };
         if let Some(st) = &f.stack_trace {
-            needles.extend(findings::stack_needles(st, &self.app));
+            needles.names.extend(findings::stack_needles(st, &self.app));
         }
         if let Some(el) = &f.element {
             if let Some(idpart) = el.split(" id=").nth(1).and_then(|s| s.split_whitespace().next()) {
-                needles.push(idpart.to_string());
+                needles.names.push(idpart.to_string());
             }
             if let Some(q) = el.split('"').nth(1) {
                 if q.len() >= 4 && q.len() <= 40 {
-                    needles.push(q.to_string());
+                    needles.texts.push(q.to_string());
                 }
             }
         }
         if let Some(b) = &f.backend {
             if let Some(seg) = b.url.split('?').next().and_then(|u| u.rsplit('/').find(|s| s.len() >= 4)) {
-                needles.push(format!("/{seg}"));
+                needles.names.push(seg.to_string());
             }
         }
         let dirs: Vec<PathBuf> = self.cfg.source_dirs.iter().map(|d| self.cfg.resolve(d)).collect();
@@ -3276,6 +3380,44 @@ impl Session {
         }
     }
 
+    /// What comes next is not there, and nothing at all has come of the tap before it: no element changed, no API call was
+    /// made. An app that is still busy (just after it opened) loses a tap now and then, so graphene taps once more, as a
+    /// person would. Not what pays, sends or deletes, and nothing that may have sent a call graphene could not see.
+    fn tap_once_more(&mut self, els: &[Element]) -> Result<bool> {
+        let Some(u) = self.unanswered.as_ref().filter(|u| !u.again && u.when.elapsed() >= UNANSWERED) else { return Ok(false) };
+        let (step, at, state, calls) = (u.step, u.at, u.state, u.calls);
+        let sees_calls = self.net.proxy_port().is_some() && self.uncaptured.is_empty();
+        let safe = (u.menu || sees_calls) && !crate::known::is_final(&u.label, &self.cfg.explore.avoid);
+        let label = util::short(&u.label, 40);
+        self.poll_network(Some(step));
+        if ui::state(els) != state || self.net.all().len() != calls {
+            self.unanswered = None;
+            return Ok(false);
+        }
+        if let Some(u) = &mut self.unanswered {
+            u.again = true;
+        }
+        if !safe {
+            return Ok(false);
+        }
+        self.log(&format!("       (nothing came of the tap on \"{label}\": tapping it once more)"));
+        self.device.tap(at.0, at.1)?;
+        self.settle(None)?;
+        Ok(true)
+    }
+
+    /// For the error of a step whose element is not there: the tap before it did nothing, which is what to look at first.
+    fn after_unanswered(&self) -> String {
+        let same = |u: &&Unanswered| self.cache.as_ref().is_some_and(|(_, els)| ui::state(els) == u.state);
+        self.unanswered.as_ref().filter(same).map_or(String::new(), |u| {
+            format!(
+                ". Nothing on the screen changed after step {}, the tap on \"{}\": look at that step first",
+                u.step,
+                util::short(&u.label, 40)
+            )
+        })
+    }
+
     /// Remember servers the app talks to directly, so that a run says which calls it could not see.
     fn note_uncaptured(&mut self) {
         if let Some(port) = self.net.proxy_port() {
@@ -3502,10 +3644,27 @@ impl Session {
         self.meta.notes.push(changes.headline());
     }
 
+    /// A run that did not come to its end has not passed, whatever its steps so far: it was stopped, or graphene broke off.
+    fn note_cut_off(&mut self) {
+        let why = if util::stopping() {
+            "the run was stopped before its end"
+        } else if std::thread::panicking() {
+            "graphene broke off because of a fault of its own, before the end of the run"
+        } else {
+            return;
+        };
+        let last = self.steps.last().map(|s| s.index).unwrap_or(0);
+        let at = self.steps.last().and_then(|s| s.flow.clone()).unwrap_or_else(|| self.meta.name.clone());
+        let done = last > 0 && self.meta.flow_runs.iter().any(|r| r.last_step == last);
+        self.meta.errors.push(if done { why.to_string() } else { format!("{why}, while running \"{at}\"") });
+        self.meta.unfinished = (!done).then_some(at).into_iter().collect();
+    }
+
     pub fn finish(&mut self) -> Result<RunData> {
         if self.finished {
             return self.data();
         }
+        self.note_cut_off();
         self.end_flow();
         self.poll_network(None);
         self.await_crash_report();
@@ -3515,7 +3674,9 @@ impl Session {
             self.meta.metrics.memory_mb.push(mb);
         }
         self.restore_device();
-        self.final_checks();
+        if self.meta.unfinished.is_empty() {
+            self.final_checks();
+        }
         let api =
             compare::api_calls(&self.net.all().into_iter().filter(|e| network::is_relevant(e, &self.cfg.network)).collect::<Vec<_>>());
         if !api.is_empty() {
@@ -3641,10 +3802,16 @@ pub const NOT_FOUND_WITHIN: &str = " not found within ";
 /// Says in an error that a step typed without naming a field, and no field had the focus.
 pub const NO_FIELD: &str = "no field has the focus";
 
+/// How long an app gets to react to a tap before it counts as lost.
+const UNANSWERED: Duration = Duration::from_millis(1500);
+
+/// Says that a list was scrolled to its end without the element.
+const NEVER_APPEARED: &str = " never appeared. ";
+
 /// Is this a step's error that a mistake in the test explains as well as one in the app (an element it names that is
 /// not on the screen, a field it does not name)?
 pub fn test_may_be_wrong(err: &str) -> bool {
-    err.contains(NOT_FOUND_WITHIN) || err.contains(NO_FIELD)
+    err.contains(NOT_FOUND_WITHIN) || err.contains(NO_FIELD) || err.contains(NEVER_APPEARED)
 }
 
 /// Starts the error of a design that could not be read (from Figma or its cache).
@@ -3666,6 +3833,18 @@ const OCR_LOAD: Duration = Duration::from_secs(90);
 const FROZEN: Duration = Duration::from_secs(5);
 
 /// A tap on a button that has had no effect yet.
+struct Unanswered {
+    step: usize,
+    label: String,
+    at: (i32, i32),
+    /// It opens a menu: tapped twice, nothing else can have come of it.
+    menu: bool,
+    state: u64,
+    calls: usize,
+    when: Instant,
+    again: bool,
+}
+
 struct QuietTap {
     step: usize,
     label: String,

@@ -253,6 +253,9 @@ pub fn run(s: &mut Session, scenario: &str, plan_hint: Option<&str>) -> Result<A
     let mut last_key = String::new();
 
     for turn in 1..=cfg.max_steps {
+        if crate::util::stopping() {
+            anyhow::bail!(crate::util::STOPPED);
+        }
         let screen = s.describe_screen().unwrap_or_else(|e| format!("(could not read screen: {e})"));
         let jpeg = if cfg.screenshots { s.screenshot_png().ok().and_then(|p| crate::evidence::jpeg_for_llm(&p).ok()) } else { None };
         let new_f: Vec<String> = s.findings.items[last_findings..]

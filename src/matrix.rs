@@ -139,6 +139,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
     }
     let _server = if devices.iter().any(|d| d.platform == Platform::Web) { device::web::shared_server(cfg)? } else { None };
     let mut handles = vec![];
+    let mut pids = vec![];
     for (i, d) in devices.iter().enumerate() {
         let mut args = base_args.clone();
         args.extend(["-d".into(), d.id.clone(), "-p".into(), d.platform.to_string()]);
@@ -152,9 +153,14 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
         cmd.args(&args)
             .env("GRAPHENE_DEVICE_LABEL", &d.name)
             .env("GRAPHENE_PROXY_PORT", (cfg.network.proxy_port + i as u16).to_string())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // (Its own group: a Ctrl-C reaches it once, passed on below.)
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn()?;
+        pids.push(child.id());
         let label = d.name.clone();
         let quiet = json_out;
         let err = child.stderr.take();
@@ -183,6 +189,17 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             Child { info, status, summary: serde_json::from_str::<Value>(&out).ok() }
         }));
     }
+    // Asked to stop: every device's run ends in order, and what they did is combined. (On Windows Ctrl-C reaches them all.)
+    #[cfg(unix)]
+    while handles.iter().any(|h| !h.is_finished()) {
+        if util::stopping() {
+            let _ = Command::new("kill").arg("-TERM").args(pids.iter().map(u32::to_string)).stderr(Stdio::null()).status();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    #[cfg(not(unix))]
+    drop(pids);
     let children: Vec<Child> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
     if let Some(q) = &queue_dir {
         let _ = std::fs::remove_dir_all(q);
@@ -213,7 +230,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "status": data.meta.status, "run_dir": dir, "workbook": crate::workbook::path(cfg),
+                "status": data.meta.status, "errors": data.meta.errors, "run_dir": dir, "workbook": crate::workbook::path(cfg),
                 "analysis": crate::analysis::run_text(&dir).ok(), "stuck": data.meta.stuck, "flaky": data.meta.flaky,
                 "changes_since_last_run": data.meta.compared_with.as_ref().and_then(|_| crate::compare::load(&dir)).map(|c| c.headline()),
                 "not_confirmed": crate::rules::details(&data), "pdf": pdf_path, "devices": rows,
@@ -229,6 +246,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
                 "failed" => "❌",
                 _ => "⚠️",
             };
+            let status = if status == "error" && util::stopping() { "stopped" } else { status };
             eprintln!("{icon} {:<28} {:<20} {} findings", r["device"].as_str().unwrap_or(""), status, r["findings"]);
         }
         if split {
@@ -238,6 +256,9 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
                 _ => "❌",
             };
             eprintln!("\n{icon} whole suite: {}", data.meta.status.to_uppercase());
+        }
+        for e in &data.meta.errors {
+            eprintln!("  ✗ {e}");
         }
         for f in &data.meta.flaky {
             eprintln!("  ↻ flaky: {} failed on {}, passed on {}", f.flow, f.failed_on, f.passed_on);
@@ -333,13 +354,17 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         if split { "split across" } else { "on" },
         runs.len()
     );
+    let (mut errors, mut unfinished) = (vec![], vec![]);
     for (dev, (d, r)) in runs.iter().enumerate() {
         let Some((rdir, r)) = r else {
             statuses.push("error".to_string());
+            errors.push(format!("{}: the run did not finish", d.name));
             md.push_str(&format!("| {} | {} | error (did not finish) | - | - | - |\n", d.name, d.platform));
             continue;
         };
         statuses.push(r.meta.status.clone());
+        errors.extend(r.meta.errors.iter().map(|e| format!("{}: {e}", d.name)));
+        unfinished.extend(r.meta.unfinished.iter().map(|f| if split { f.clone() } else { format!("{} · {f}", d.name) }));
         let failed = r.steps.iter().filter(|s| s.status == StepStatus::Failed).count();
         md.push_str(&format!(
             "| {} | {} {} | {} | {failed} | {} | {} |\n",
@@ -491,6 +516,8 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         stuck,
         flow_runs,
         flaky,
+        errors,
+        unfinished,
         network_capture: unique(runs.iter().filter_map(|(_, r)| r.as_ref().map(|(_, r)| r.meta.network_capture.clone()))),
         notes,
         tool_version: env!("CARGO_PKG_VERSION").into(),

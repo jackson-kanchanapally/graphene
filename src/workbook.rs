@@ -412,13 +412,17 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
         let idx: std::collections::BTreeSet<usize> = st.iter().map(|s| s.index).collect();
         let found: Vec<&Finding> = run.data.findings.iter().filter(|f| f.step.is_some_and(|i| idx.contains(&i))).collect();
         let failed = st.iter().position(|s| s.status == StepStatus::Failed).map(|i| (i + 1, st[i]));
+        // (A session's name also stands for the steps without a flow.)
+        let cut_off = file.is_empty() && m.unfinished.contains(&name);
         let mut status = match failed {
             Some(_) => "Fail",
             None if !st.is_empty() && st.iter().all(|s| s.status == StepStatus::Skipped) => "Blocked",
+            None if cut_off => "Blocked",
             None => "Pass",
         };
         let mut actual = match failed {
             Some((n, f)) => format!("Step {n} failed: {}", plain_failure(&f.action, f.error.as_deref().unwrap_or_default())),
+            None if cut_off => "Not finished: the run was stopped before its end.".into(),
             None if status == "Blocked" => "Not run: an earlier step or its setup failed.".into(),
             None => "As expected.".into(),
         };
@@ -1042,6 +1046,20 @@ mod tests {
             Some(("screenshots/003-balance.jpg".into(), "Screenshot of step 3".into())),
             "the end screen, not the issue's"
         );
+    }
+
+    #[test]
+    fn a_test_that_was_cut_off_has_not_passed() {
+        let step = |index: usize, flow: &str| -> StepRecord {
+            let s = serde_json::json!({"index": index, "flow": flow, "action": "Tap \"Cart\"", "status": "passed", "duration_ms": 1, "findings": [], "started_ms": 1});
+            serde_json::from_value(s).unwrap()
+        };
+        let steps = vec![step(1, "Search"), step(2, "Check out")];
+        let meta = RunMeta { status: "error".into(), unfinished: vec!["Check out".into()], ..RunMeta::default() };
+        let run = Run { dir: PathBuf::from("/p/runs/r"), data: RunData { meta, steps, findings: vec![] }, changes: None };
+        let ex = executions(&run);
+        assert_eq!((ex[0].status, ex[1].status), ("Pass", "Blocked"));
+        assert!(ex[1].actual.contains("Not finished"), "{}", ex[1].actual);
     }
 
     #[test]

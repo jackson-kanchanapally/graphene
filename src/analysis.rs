@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::compare::{self, Changes};
 use crate::findings::{Category, Finding, Owner};
 use crate::session::{RunData, StepStatus};
+use crate::ui::plain_step;
 use crate::util;
 
 pub const FILE: &str = "analysis.md";
@@ -139,16 +140,12 @@ pub fn finding_text(dir: &Path, id: &str) -> anyhow::Result<String> {
         s,
         "# {} {}
 ",
-        f.id, f.title
+        f.id,
+        plain_step(&f.title)
     );
     let (state, _) = crate::workbook::issue_status(f);
-    let _ = writeln!(
-        s,
-        "Severity: {} · Category: {} · Owner: {} · Status: {state}",
-        f.severity.as_str(),
-        f.category.as_str(),
-        f.owner.as_str()
-    );
+    let _ =
+        writeln!(s, "Severity: {} · Category: {} · Owner: {} · Status: {state}", f.severity.as_str(), f.category.as_str(), f.owner.who());
     for (k, v) in [("Feature", &f.feature), ("Flow", &f.flow), ("Screen", &f.screen), ("Element", &f.element)] {
         if let Some(v) = v {
             let _ = writeln!(s, "{k}: {v}");
@@ -173,12 +170,12 @@ pub fn finding_text(dir: &Path, id: &str) -> anyhow::Result<String> {
         s,
         "{}
 ",
-        f.description.trim()
+        plain_step(f.description.trim())
     );
     if !f.repro.is_empty() {
         s.push_str("Steps to reproduce:\n");
         for (i, r) in f.repro.iter().enumerate() {
-            let _ = writeln!(s, "{}. {r}", i + 1);
+            let _ = writeln!(s, "{}. {}", i + 1, plain_step(r));
         }
         s.push('\n');
     }
@@ -321,7 +318,7 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
         let shared = Some(why(fs[0])).filter(|w| fs.len() > 1 && !w.is_empty() && fs.iter().all(|f| why(f) == *w));
         let mut last_shot: Option<&String> = None;
         let worst = fs.iter().map(|f| f.severity).min().map(|x| x.as_str()).unwrap_or("-");
-        let owners: BTreeSet<&str> = fs.iter().map(|f| f.owner.as_str()).collect();
+        let owners: BTreeSet<&str> = fs.iter().map(|f| f.owner.who()).collect();
         let fresh = fs.iter().any(|f| new.contains(f.id.as_str()) || f.regression);
         let _ = writeln!(
             s,
@@ -346,8 +343,15 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
         }
         for f in fs {
             let step = f.step.and_then(|i| data.steps.get(i.wrapping_sub(1)));
-            let _ =
-                writeln!(s, "- **{}** [{}|{}|{}] {}", f.id, f.severity.as_str(), f.owner.as_str(), f.category.as_str(), one_line(&f.title));
+            let _ = writeln!(
+                s,
+                "- **{}** [{}|{}|{}] {}",
+                f.id,
+                f.severity.as_str(),
+                f.owner.who(),
+                f.category.as_str(),
+                one_line(&plain_step(&f.title))
+            );
             if let Some(st) = step {
                 let _ = writeln!(
                     s,
@@ -614,10 +618,10 @@ mod tests {
         let md = render(&data, None);
         // The 500, the error it put on screen, and the same endpoint with another id are one cause.
         assert!(md.contains("### 1. API GET api.example.com/v1/feed"), "{md}");
-        assert!(md.contains("(3 findings, high, backend)"), "{md}");
+        assert!(md.contains("(3 findings, high, server)"), "{md}");
         // Same worst severity: the bigger group first.
         assert!(
-            md.contains("### 2. Small touch target (2 findings, low, client)\n\nMinimum recommended size is 44pt.\n\n- **GF-005**"),
+            md.contains("### 2. Small touch target (2 findings, low, app)\n\nMinimum recommended size is 44pt.\n\n- **GF-005**"),
             "{md}"
         );
         assert_eq!(md.matches("Minimum recommended size").count(), 1, "{md}");

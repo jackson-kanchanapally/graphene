@@ -130,9 +130,36 @@ graphene setup-capture
 
 ## Using graphene without AI
 
-There are four ways to test without AI. graphene needs no account, API key or internet connection for any of them.
+There are five ways to test without AI. graphene needs no account, API key or internet connection for any of them.
 
-### 1. Describe the test in plain English
+### 1. Step by step, with graphene's help
+
+The easiest way to start. You need no AI, no code and no names of buttons:
+
+```sh
+graphene new
+```
+
+graphene opens your app and lists what is on the screen with numbers. Type a number to use it, and `check` with a number for what the test must see:
+
+```text
+    1  Our products
+    2  Search        field
+    3  Desk lamp
+    4  Add to cart   button
+
+> 4
+✓ Tap "Add to cart"
+...
+> check 5
+✓ Check that "Cart (1)" is shown
+
+> done
+```
+
+It saves the test in `.graphene/flows/` and offers to run it. Steps in plain words (below) work there too. `undo` takes the last step back, `help` shows the rest. A step that fails is not added, and a password is kept by name only, never its value.
+
+### 2. Describe the test in plain English
 
 Write the steps in quotes:
 
@@ -167,9 +194,9 @@ Feature: Checkout
 5. Verify "Added" is shown
 ```
 
-A plain-English test that passes is also saved as a YAML flow in `.graphene/flows/`, ready to run again.
+To keep a plain-English test, add `--save`: when it passes, it is saved as a YAML flow in `.graphene/flows/`, ready to run again.
 
-### 2. Write a YAML flow
+### 3. Write a YAML flow
 
 Use flows for tests you keep. They give you more control and run the same way every time. Save this as `.graphene/flows/login.yaml`:
 
@@ -225,7 +252,7 @@ graphene shows such values as `••••••` in its output, logs and repor
 
 All steps, including conditions, loops, offline mode, video and screenshot comparison: [docs/flows.md](docs/flows.md).
 
-### 3. Run the tests you already have
+### 4. Run the tests you already have
 
 Tests written for [Maestro](https://maestro.dev) run as they are. Point graphene at their folder:
 
@@ -235,7 +262,7 @@ graphene run tests/
 
 You do not convert or change the files, and Maestro does not have to be installed. [What is supported](docs/compatible-flows.md).
 
-### 4. Let graphene explore
+### 5. Let graphene explore
 
 No tests yet? graphene can tap through the app on its own and report what it finds:
 
@@ -268,7 +295,7 @@ graphene needs no AI in CI either. For a web app on GitHub, this is all:
 
 It runs your saved tests, writes the results on the job's page and keeps the reports ([options](docs/integrations.md#github-action)). Your tests must be in git: `git add -f .graphene/graphene.yaml .graphene/flows`.
 
-Anywhere else, graphene writes `junit.xml` for your CI's test page, and its exit code says how the run went: `0` passed, `1` problems found, `2` the test could not run.
+Anywhere else, graphene writes `junit.xml` for your CI's test page, and its exit code says how the run went: `0` passed, `1` problems found, `2` the test could not run, `130` it was stopped (Ctrl-C).
 
 ```yaml
 # GitHub Actions, on a runner with an emulator or simulator started
@@ -353,7 +380,7 @@ graphene uses the AI only when it cannot work out every step itself. Add `--ai` 
 - **The built-in AI** gets your test, the text of the elements on the screen, the issues found and screenshots. Turn screenshots off with `ai.screenshots: false`.
 - **A coding agent** gets the results graphene gives it, including screen text and some screenshots, and whatever else you let that agent read.
 
-Use test accounts and test data. Never paste a PIN or password into a chat: store it as shown in [Passwords and PINs](#2-write-a-yaml-flow) and tell the AI its name, for example `${APP_PIN}`. graphene fills in the value without showing it to the AI.
+Use test accounts and test data. Never paste a PIN or password into a chat: store it as shown in [Passwords and PINs](#3-write-a-yaml-flow) and tell the AI its name, for example `${APP_PIN}`. graphene fills in the value without showing it to the AI.
 
 ---
 
@@ -466,7 +493,8 @@ This is our own measurement, and your app and computer will give other numbers. 
 | `graphene doctor` | Checks that everything is installed | No |
 | `graphene devices` | Lists devices | No |
 | `graphene smoke` | Opens the app and checks the first screen | No |
-| `graphene test "…"` | Runs a test written in plain English | Only if a step is unclear and you set up a model, or with `--ai` |
+| `graphene test "…"` | Runs a test written in plain English (`--save` keeps it) | Only if a step is unclear and you set up a model, or with `--ai` |
+| `graphene new` | Helps you write a test step by step | No |
 | `graphene list` | Lists your saved tests | No |
 | `graphene run <name>` | Runs saved tests by name, feature or tag, `all` of them, or files and folders | Only for unclear plain-English files with a model set up, or with `--ai` |
 | `graphene explore` | Taps through the app by itself | No |
@@ -491,7 +519,7 @@ This is our own measurement, and your app and computer will give other numbers. 
 | `could not launch …: is it installed …?` | Install the app on that device and check its id in `.graphene/graphene.yaml` |
 | An element was `not found` | The message lists what was on the screen. Use that text, or run `graphene inspect` |
 | `these scenario lines need AI interpretation` | Write those steps more clearly (`tap 'Save'`), or [set up AI](#using-graphene-with-ai) |
-| `… has no value`, or `not set for graphene` | The test needs a variable: see [Passwords and PINs](#2-write-a-yaml-flow) |
+| `… has no value`, or `not set for graphene` | The test needs a variable: see [Passwords and PINs](#3-write-a-yaml-flow) |
 | No API calls in the results (iOS) | Run `graphene setup-capture` once for that simulator |
 | The device is in use by another run | Wait for that run, or choose another device with `-d` |
 | The agent does not know `/graphene` | Run `graphene init` in that project and restart the agent |

@@ -37,11 +37,16 @@ pub fn junit(data: &RunData) -> String {
     let secs = |ms: u64| format!("{:.3}", ms as f64 / 1000.0);
     let suite_name = xml(&format!("{} ({} {})", data.meta.name, data.meta.device, data.meta.os_version));
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"graphene\">\n");
+    // A run that was stopped, or a test that could not be run: an error in the words of JUnit, and never a pass.
+    let cut_off = |name: &String, steps: &[&crate::session::StepRecord]| {
+        data.meta.unfinished.contains(name) && !steps.iter().any(|s| s.status == StepStatus::Failed)
+    };
+    let errors = data.meta.errors.len() + flows.iter().filter(|(n, v)| cut_off(n, v)).count();
     let failed_flows = flows.iter().filter(|(_, v)| v.iter().any(|s| s.status == StepStatus::Failed)).count();
     let _ = writeln!(
         out,
-        "  <testsuite name=\"{suite_name}\" tests=\"{}\" failures=\"{failed_flows}\" time=\"{}\">",
-        flows.len(),
+        "  <testsuite name=\"{suite_name}\" tests=\"{}\" failures=\"{failed_flows}\" errors=\"{errors}\" time=\"{}\">",
+        flows.len() + data.meta.errors.len(),
         secs(data.meta.duration_ms)
     );
     for (name, steps) in &flows {
@@ -63,10 +68,21 @@ pub fn junit(data: &RunData) -> String {
                     xml(&log)
                 );
             }
+            None if cut_off(name, steps) => {
+                let _ = write!(
+                    out,
+                    ">\n      <error message=\"not finished: the run was stopped\"/>\n      <system-out>{}</system-out>\n    </testcase>\n",
+                    xml(&log)
+                );
+            }
             None => {
                 let _ = write!(out, ">\n      <system-out>{}</system-out>\n    </testcase>\n", xml(&log));
             }
         }
+    }
+    for e in &data.meta.errors {
+        let e = xml(e);
+        let _ = writeln!(out, "    <testcase classname=\"run\" name=\"{e}\"><error message=\"{e}\"/></testcase>");
     }
     out.push_str("  </testsuite>\n");
     let serious = data.findings.iter().filter(|f| f.severity <= Severity::High).count();
@@ -458,6 +474,27 @@ mod tests {
         assert!(x.contains("<failure message=\"Verify &quot;Welcome&quot; is visible"));
         assert!(x.contains("findings\" tests=\"2\" failures=\"1\""));
         assert!(x.contains("GF-001 Crash: &lt;NullPointer&gt; &amp; more"));
+    }
+
+    #[test]
+    fn a_run_that_was_stopped_is_an_error_for_ci() {
+        let step = |index: usize, flow: &str| -> crate::session::StepRecord {
+            let s = serde_json::json!({"index": index, "flow": flow, "action": "Tap", "status": "passed", "duration_ms": 1, "findings": [], "started_ms": 1});
+            serde_json::from_value(s).unwrap()
+        };
+        let meta = crate::session::RunMeta {
+            status: "error".into(),
+            errors: vec!["stopped <early>".into()],
+            unfinished: vec!["Check out".into()],
+            ..Default::default()
+        };
+        let x = junit(&RunData { meta, steps: vec![step(1, "Search"), step(2, "Check out")], findings: vec![] });
+        assert!(x.contains("tests=\"3\" failures=\"0\" errors=\"2\""), "{x}");
+        let of = |name: &str| x.split("<testcase").find(|t| t.contains(&format!("name=\"{name}\""))).unwrap().to_string();
+        assert!(
+            !of("Search").contains("<error") && of("Check out").contains("<error") && of("stopped &lt;early&gt;").contains("<error"),
+            "{x}"
+        );
     }
 
     #[test]

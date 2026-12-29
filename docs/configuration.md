@@ -54,7 +54,7 @@ graphene keeps everything it writes in a project in the hidden `.graphene/` fold
 | `checks.slow_screen_ms` | 5000 | A `wait_for` or `assert_visible` whose element takes longer than this to appear is reported as a slow screen, and so is a spinner that keeps turning that long (0 turns both off). A launch slower than 5 s is always reported |
 | `checks.memory_growth_mb` | 150 | Memory growth over a run above this is reported |
 | `flows.dir` | `.graphene/flows` | Where recorded flows are saved |
-| `flows.record` | true | Save AI-driven and plain-English sessions whose steps all passed as replayable flows |
+| `flows.record` | true | Save AI-driven sessions, and plain-English ones run with `--save`, as replayable flows once every step has passed |
 | `flows.heal` | true | Heal replayed steps whose element changed, and update the flow file |
 | `flows.setup_dir` | `.graphene/setup` | Where setup flows named by `setup:` are found (also a `setup/` folder next to the flow) |
 | `flows.retry` | true | In a split run (`run --split`), run a failed flow once more, on another device when one is free; if it passes, report it as flaky instead of failed |

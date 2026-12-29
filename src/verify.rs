@@ -84,6 +84,9 @@ pub fn verify(cfg: &Config, run_dir: &Path, id: &str, opts: StartOptions) -> Res
     let new_dir = s.dir.clone();
     drop(s);
     ran?;
+    if crate::util::stopping() {
+        bail!("{id} was not checked: the run was {}. See {}", crate::util::STOPPED, new_dir.display());
+    }
 
     let (status, again) = verdict(&f, &data, &new);
     let message = match (status, again) {

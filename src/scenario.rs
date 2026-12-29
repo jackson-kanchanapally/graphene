@@ -534,7 +534,7 @@ mod tests {
         }
         let file = compile(&meta(&block("use a text file such as", "markdown")).3);
         assert!(file.complete(), "{}", file.plan());
-        assert_eq!(crate::flow::parse_flow(&block("### 2. Write a YAML flow", "yaml"), None).unwrap().steps.len(), 6);
+        assert_eq!(crate::flow::parse_flow(&block("### 3. Write a YAML flow", "yaml"), None).unwrap().steps.len(), 6);
         let taps = format!("steps:\n{}", block("**Choosing an element.**", "yaml"));
         assert_eq!(crate::flow::parse_flow(&taps, None).unwrap().steps.len(), 3);
     }

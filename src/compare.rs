@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::findings::{Finding, issue_key};
+use crate::findings::{Finding, issue_parts};
 use crate::network::Exchange;
 use crate::session::{RunData, RunMeta, StepStatus};
+use crate::ui::plain_step;
 
 /// One API call, without bodies: enough to notice a changed status, timing or response shape.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -214,11 +215,15 @@ impl Changes {
         };
         let step = |c: &StepChange| {
             let flow = c.flow.as_deref().map(|f| format!("[{f}] ")).unwrap_or_default();
-            format!("{flow}{}{}", c.action, c.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())
+            format!("{flow}{}", plain_step(&format!("{}{}", c.action, c.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())))
         };
         section(&mut s, "Broken since the last run", self.now_failing.iter().map(step).collect());
-        section(&mut s, "New issues", self.new_findings.iter().map(|f| format!("{} [{}] {}", f.id, f.severity, f.title)).collect());
-        section(&mut s, "Fixed", self.fixed_findings.iter().map(|f| format!("[{}] {}", f.severity, f.title)).collect());
+        section(
+            &mut s,
+            "New issues",
+            self.new_findings.iter().map(|f| format!("{} [{}] {}", f.id, f.severity, plain_step(&f.title))).collect(),
+        );
+        section(&mut s, "Fixed", self.fixed_findings.iter().map(|f| format!("[{}] {}", f.severity, plain_step(&f.title))).collect());
         section(&mut s, "Passing again", self.now_passing.iter().map(step).collect());
         section(
             &mut s,
@@ -226,7 +231,7 @@ impl Changes {
             self.screens
                 .iter()
                 .map(|c| {
-                    let mut l = format!("after \"{}\"", c.after_step);
+                    let mut l = format!("after {}", plain_step(&c.after_step));
                     if !c.added.is_empty() {
                         l.push_str(&format!(" · new: {}", c.added.join(", ")));
                     }
@@ -238,8 +243,11 @@ impl Changes {
                 .collect(),
         );
         section(&mut s, "API changes", self.api.iter().map(|a| format!("`{}` {}: {}", a.endpoint, a.kind, a.detail)).collect());
-        let mut slow: Vec<String> =
-            self.slower.iter().map(|t| format!("{}: {:.1}s → {:.1}s", t.what, t.before_ms as f64 / 1e3, t.after_ms as f64 / 1e3)).collect();
+        let mut slow: Vec<String> = self
+            .slower
+            .iter()
+            .map(|t| format!("{}: {:.1}s → {:.1}s", plain_step(&t.what), t.before_ms as f64 / 1e3, t.after_ms as f64 / 1e3))
+            .collect();
         if let Some((a, b)) = self.memory_mb {
             slow.push(format!("memory at the end of the run: {a:.0} MB → {b:.0} MB"));
         }
@@ -317,25 +325,38 @@ fn keyed(data: &RunData) -> Vec<(StepKey, &crate::session::StepRecord)> {
 pub fn compare(base: &RunData, base_dir: &Path, cur: &RunData, base_api: &[ApiCall], cur_api: &[ApiCall]) -> Changes {
     let mut c = Changes { baseline_run: base.meta.run_id.clone(), baseline_dir: base_dir.display().to_string(), ..Default::default() };
 
-    let base_fp: BTreeSet<String> = base.findings.iter().map(issue_key).collect();
-    let cur_fp: BTreeSet<String> = cur.findings.iter().map(issue_key).collect();
+    let all = |d: &RunData| d.findings.iter().flat_map(issue_parts).map(|(k, _)| k).collect::<BTreeSet<String>>();
+    let (base_fp, cur_fp) = (all(base), all(cur));
+    // What of a finding the other run does not have: all of it, or some of the elements it is about.
+    let only = |f: &Finding, other: &BTreeSet<String>| -> Option<FindingRef> {
+        let parts = issue_parts(f);
+        let (all, mut left) = (parts.len(), parts);
+        left.retain(|(k, _)| !other.contains(k));
+        let title = match left.as_slice() {
+            [] => return None,
+            l if l.len() == all => f.title.clone(),
+            [(_, one)] => one.clone(),
+            many => {
+                let names: Vec<&str> = many.iter().map(|(_, t)| t.trim_start_matches("Small touch target: ")).collect();
+                format!("Small touch targets: {}", names.join(", "))
+            }
+        };
+        Some(FindingRef { title, ..fref(f) })
+    };
     for f in &cur.findings {
-        if base_fp.contains(&issue_key(f)) {
-            c.unchanged_findings += 1;
-        } else {
-            c.new_findings.push(fref(f));
+        match only(f, &base_fp) {
+            Some(new) => c.new_findings.push(new),
+            None => c.unchanged_findings += 1,
         }
     }
     // A finding counts as fixed only if this run got as far as the step it was on.
     let ran: BTreeSet<(Option<String>, String)> =
         cur.steps.iter().filter(|s| s.status != StepStatus::Skipped).map(|s| (s.flow.clone(), s.action.clone())).collect();
     for f in &base.findings {
-        if cur_fp.contains(&issue_key(f)) {
-            continue;
-        }
+        let Some(gone) = only(f, &cur_fp) else { continue };
         let reached = f.step.and_then(|i| base.steps.get(i - 1)).is_none_or(|s| ran.contains(&(s.flow.clone(), s.action.clone())));
         if reached {
-            c.fixed_findings.push(fref(f));
+            c.fixed_findings.push(gone);
         }
     }
 
@@ -598,6 +619,27 @@ mod tests {
         assert!(kinds.contains(&("GET api.x/v1/me".into(), "response".into())));
         assert!(kinds.contains(&("GET api.x/v1/new".into(), "new".into())));
         assert!(kinds.contains(&("GET api.x/v1/old".into(), "gone".into())));
+    }
+
+    #[test]
+    fn one_more_small_button_is_not_all_of_them_gone_and_come_back() {
+        let small = |list: &str, title: &str| {
+            let mut f = finding("GF-001", title, 1);
+            f.category = crate::findings::Category::Accessibility;
+            f.description = format!("{list}\n\nMinimum recommended size is 44pt.");
+            f
+        };
+        let before = small("\"Back\" (16x32pt), \"Add\" (52x20pt)", "Small touch targets: \"Back\" (16x32pt), \"Add\" (52x20pt)");
+        let now = small(
+            "\"Back\" (16x31pt), \"Add\" (52x20pt), \"Help\" (20x20pt), \"None\" (PopUpButton, 90x20pt) ×2",
+            "Small touch targets: \"Back\" (16x31pt), \"Add\" (52x20pt), \"Help\" (20x20pt) and 1 more",
+        );
+        let run = |f: &Finding| RunData { meta: RunMeta::default(), steps: vec![], findings: vec![f.clone()] };
+        let c = compare(&run(&before), Path::new("/b"), &run(&now), &[], &[]);
+        assert_eq!(c.new_findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["Small touch targets: \"Help\", \"None\""]);
+        assert!(c.fixed_findings.is_empty(), "{:?}", c.fixed_findings.iter().map(|f| &f.title).collect::<Vec<_>>());
+        let back = compare(&run(&now), Path::new("/b"), &run(&before), &[], &[]);
+        assert!(back.new_findings.is_empty() && back.unchanged_findings == 1 && back.fixed_findings.len() == 1);
     }
 
     #[test]

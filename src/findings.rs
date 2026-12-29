@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::ui::plain_step;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -240,6 +242,29 @@ pub fn issue_key(f: &Finding) -> String {
     }
 }
 
+/// The single issues in a finding, by key, with what to call each: a finding about several elements ("Small touch
+/// targets: …") is one for each of them, so that one more of them is not all of them gone and come back.
+pub fn issue_parts(f: &Finding) -> Vec<(String, String)> {
+    static EACH: std::sync::LazyLock<regex_lite::Regex> =
+        std::sync::LazyLock::new(|| regex_lite::Regex::new(r#""([^"]+)" \([^()]*\d+x\d+[^()]*\)"#).unwrap());
+    let whole = || vec![(issue_key(f), f.title.clone())];
+    if !f.title.starts_with("Small touch target") {
+        return whole();
+    }
+    // (The title of many names only the first of them; the first line of the description has them all.)
+    let first = f.description.lines().next().unwrap_or_default();
+    let list = if EACH.is_match(first) { first } else { f.title.as_str() };
+    let mut out: Vec<(String, String)> = vec![];
+    for c in EACH.captures_iter(list) {
+        let one = Finding { title: format!("Small touch target: \"{}\"", &c[1]), ..f.clone() };
+        let part = (issue_key(&one), one.title);
+        if !out.contains(&part) {
+            out.push(part);
+        }
+    }
+    if out.is_empty() { whole() } else { out }
+}
+
 fn default_source() -> String {
     "graphene".into()
 }
@@ -362,12 +387,12 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
         "You are fixing a bug in an app ({} app `{}`). It was found by automated testing (graphene) on {}.\n",
         ctx.platform, ctx.app_id, ctx.device
     );
-    let _ = writeln!(p, "## Issue\n{} — {} / severity {}\n", f.title, f.category.as_str(), f.severity.as_str());
-    let _ = writeln!(p, "## What happened\n{}\n", f.description.trim());
+    let _ = writeln!(p, "## Issue\n{} — {} / severity {}\n", plain_step(&f.title), f.category.as_str(), f.severity.as_str());
+    let _ = writeln!(p, "## What happened\n{}\n", plain_step(f.description.trim()));
     if !f.repro.is_empty() {
         let _ = writeln!(p, "## Steps to reproduce");
         for (i, s) in f.repro.iter().enumerate() {
-            let _ = writeln!(p, "{}. {}", i + 1, s);
+            let _ = writeln!(p, "{}. {}", i + 1, plain_step(s));
         }
         p.push('\n');
     }
@@ -409,6 +434,14 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
         );
         return p;
     }
+    if f.description.contains(crate::session::NOT_THE_DESIGN) {
+        p.push_str(
+            "\n## Task\nThe screen was compared with designs that do not show it, so nothing is known to be wrong with the app: do not change its \
+             code. Check the test: is it on the screen it means to be on at this step, and was the design of this screen sent from Figma (or \
+             linked)? Correct the step, or send the right design, and run the test again.\n",
+        );
+        return p;
+    }
     let task = match f.category {
         Category::Crash | Category::Anr => {
             "Find the root cause of the crash in the client code and fix it. Guard against the failing state rather than swallowing the exception."
@@ -434,26 +467,73 @@ pub fn fix_prompt(f: &Finding, ctx: &PromptContext) -> String {
     p
 }
 
-/// Search source folders for identifiers (file names from stack traces,
-/// resource ids, visible strings). Bounded so it stays fast on big repos.
-pub fn locate_sources(dirs: &[std::path::PathBuf], needles: &[String]) -> Vec<String> {
-    let needles: Vec<&String> = needles.iter().filter(|n| n.len() >= 3).collect();
-    let mut hits = vec![];
-    if needles.is_empty() {
-        return hits;
+/// What to look for in the app's code: `names` (file names of a stack trace, resource ids, ends of an address), `texts`
+/// (what is on the screen), and `near`, the words of the feature and the test, which tell a common text's place.
+#[derive(Default)]
+pub struct Needles {
+    pub names: Vec<String>,
+    pub texts: Vec<String>,
+    pub near: Vec<String>,
+}
+
+/// Where in the source folders those are, the likeliest first. Bounded so it stays fast on big repos. A text that is all
+/// over the code ("Back") says nothing: only its places in files named like the feature are given, or none.
+pub fn locate_sources(dirs: &[std::path::PathBuf], n: &Needles) -> Vec<String> {
+    const MOST: usize = 6;
+    // (Words that name no feature.)
+    const VAGUE: &[&str] =
+        &["test", "tests", "smoke", "screen", "page", "view", "opens", "open", "shows", "show", "every", "with", "without"];
+    let names: Vec<&String> = n.names.iter().filter(|x| x.len() >= 3).collect();
+    let texts: Vec<&String> = n.texts.iter().filter(|x| x.len() >= 3).collect();
+    if names.is_empty() && texts.is_empty() {
+        return vec![];
     }
+    let near: Vec<String> = n
+        .near
+        .iter()
+        .flat_map(|x| x.split(|c: char| !c.is_alphanumeric()))
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() >= 4 && !VAGUE.contains(&w.as_str()))
+        .collect();
+    // Found on its own, not as a part of a longer name ("Back" in "Background"); a text only as one the app shows.
+    let says = |line: &str, what: &str, text: bool| {
+        line.match_indices(what).any(|(at, _)| {
+            let (before, after) = (line[..at].chars().next_back(), line[at + what.len()..].chars().next());
+            if text {
+                before.is_some_and(|c| "\"'`>".contains(c)) && after.is_some_and(|c| "\"'`<".contains(c))
+            } else {
+                let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                !word(before) && !word(after)
+            }
+        })
+    };
+    let (mut sure, mut by_text) = (vec![], vec![]);
     each_source(dirs, &mut |p| {
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let file = p.file_name().unwrap_or_default().to_string_lossy();
         // File-name match (from stack frames like LoginViewModel.kt).
-        if needles.iter().any(|n| n.as_str() == name) {
-            hits.push(p.display().to_string());
+        if names.iter().any(|n| n.as_str() == file) {
+            sure.push(p.display().to_string());
         } else if let Ok(text) = std::fs::read_to_string(p) {
-            let at = text.lines().position(|line| needles.iter().any(|n| !n.contains('.') && line.contains(n.as_str())));
-            hits.extend(at.map(|ln| format!("{}:{}", p.display(), ln + 1)));
+            let line = |what: &[&String], as_text: bool| {
+                text.lines().position(|l| what.iter().any(|n| (as_text || !n.contains('.')) && says(l, n, as_text))).map(|l| l + 1)
+            };
+            if let Some(l) = line(&names, false) {
+                sure.push(format!("{}:{l}", p.display()));
+            } else if let Some(l) = line(&texts, true) {
+                let path = p.display().to_string();
+                let of_feature = near.iter().any(|w| path.to_lowercase().contains(w.as_str()));
+                by_text.push((!of_feature, format!("{path}:{l}")));
+            }
         }
-        hits.len() < 12
+        sure.len() < 12 && by_text.len() < 200
     });
-    hits
+    if by_text.len() > MOST {
+        by_text.retain(|(elsewhere, _)| !elsewhere);
+    }
+    by_text.sort();
+    sure.extend(by_text.into_iter().take(MOST).map(|(_, at)| at));
+    sure.truncate(12);
+    sure
 }
 
 /// The app's own source files under `dirs`, until `f` says to stop. Bounded, and without what is built or fetched.
@@ -504,12 +584,18 @@ pub fn each_source(dirs: &[std::path::PathBuf], f: &mut dyn FnMut(&Path) -> bool
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
             if p.is_dir() {
-                if !SKIP.contains(&name.as_str()) && !name.starts_with('.') {
+                // (A library that comes built is nobody's code to fix.)
+                let built = [".framework", ".xcframework", ".bundle", ".xcassets"].iter().any(|x| name.ends_with(x));
+                if !SKIP.contains(&name.as_str()) && !name.starts_with('.') && !built {
                     stack.push(p);
                 }
                 continue;
             }
             let ext = p.extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let made = [".abi.json", ".min.js", ".pb.swift", ".generated.swift", ".g.dart", ".freezed.dart", "package-lock.json"];
+            if made.iter().any(|x| name.ends_with(x)) {
+                continue;
+            }
             if !EXT.contains(&ext.as_str()) || e.metadata().map(|m| m.len() > 1_000_000).unwrap_or(true) {
                 continue;
             }
@@ -587,7 +673,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
     );
     let _ = writeln!(s, "| ID | Severity | Category | Owner | Title |\n|---|---|---|---|---|");
     for f in &items {
-        let owner = if f.owner == Owner::Backend { "**⚠ BACKEND**" } else { f.owner.as_str() };
+        let owner = if f.owner == Owner::Backend { "**⚠ SERVER**" } else { f.owner.who() };
         let mut title = f.title.replace('|', "\\|");
         if f.regression {
             title.push_str(" 🆕 *regression*");
@@ -625,7 +711,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
             "- **Severity:** {}  **Category:** {}  **Owner:** {}  **Source:** {}",
             f.severity.as_str(),
             f.category.as_str(),
-            f.owner.as_str(),
+            f.owner.who(),
             f.source
         );
         if let Some(x) = &f.feature {
@@ -650,7 +736,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
         if !f.repro.is_empty() {
             let _ = writeln!(s, "**Steps to reproduce**\n");
             for (i, r) in f.repro.iter().enumerate() {
-                let _ = writeln!(s, "{}. {}", i + 1, r);
+                let _ = writeln!(s, "{}. {}", i + 1, plain_step(r));
             }
             s.push('\n');
         }
@@ -827,6 +913,42 @@ mod tests {
     fn needles_from_trace() {
         let t = "java.lang.NullPointerException\n\tat com.x.login.LoginViewModel.submit(LoginViewModel.kt:42)\n\tat android.os.Handler.dispatch(Handler.java:1)";
         assert_eq!(stack_needles(t, "com.x"), vec!["LoginViewModel.kt"]);
+    }
+
+    #[test]
+    fn places_in_the_code_are_the_likely_ones_or_none() {
+        let dir = std::env::temp_dir().join(format!("graphene-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |p: &str, text: &str| {
+            let p = dir.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        for i in 0..9 {
+            put(&format!("ui/Screen{i}.swift"), "// Back to the list\nbutton(\"Back\")");
+        }
+        put("cart/CartView.swift", "Text(\"Cart\")\nbutton(\"Back\")");
+        put("Shop.xcframework/Shop.framework/arm64.abi.json", "{\"name\": \"Back\"}");
+        put("ui/Background.swift", "let Backdrop = \"Backdrop\"\nlet coupon_field = 1");
+        let look = |names: &[&str], texts: &[&str], near: &[&str]| {
+            let l = |x: &[&str]| x.iter().map(|s| s.to_string()).collect();
+            let hits = locate_sources(std::slice::from_ref(&dir), &Needles { names: l(names), texts: l(texts), near: l(near) });
+            hits.iter().map(|h| h.rsplit(['/', '\\']).next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(look(&[], &["Back"], &["Cart", "Cart opens"]), ["CartView.swift:2"], "the feature's, by the text itself");
+        assert!(look(&[], &["Back"], &["Smoke test"]).is_empty(), "all over the code: it says nothing");
+        assert_eq!(look(&[], &["Backdrop"], &[]), ["Background.swift:1"]);
+        assert_eq!(look(&["coupon_field"], &[], &[]), ["Background.swift:2"]);
+        assert_eq!(look(&["Screen3.swift"], &[], &[]), ["Screen3.swift"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_screen_that_is_not_the_designs_is_no_task_for_the_apps_code() {
+        let ctx = PromptContext { platform: "ios", device: "iPhone", app_id: "com.example.shop", source_hits: vec![] };
+        let err = format!("Step failed: {}: none of the frames is this screen", crate::session::NOT_THE_DESIGN);
+        let p = fix_prompt(&Finding::new("Step failed: Verify", Severity::High, Category::Functional, Owner::Unknown, err), &ctx);
+        assert!(p.contains("do not change its") && !p.contains("root cause in the client code"), "{p}");
     }
 
     #[test]

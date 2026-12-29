@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{Config, PdfConfig};
 use crate::findings::{Finding, Owner, Severity};
 use crate::session::{FlowRun, RunData, StepRecord, StepStatus};
+use crate::ui::plain_step;
 use crate::util;
 use brand::{INK, MUTED, PANEL, RULE, WHITE};
 use pdf::{Font, Pdf, Place, Rgb};
@@ -413,7 +414,10 @@ fn subject(data: &RunData, feature: Option<&str>, parts: &[Part]) -> String {
     }
     let files: std::collections::HashSet<&str> = data.meta.flow_runs.iter().map(|r| r.file.as_str()).collect();
     if files.len() < 2 {
-        return data.meta.name.clone();
+        // (One test: by the name written in it, unless the run was given a name of its own.)
+        let file = data.meta.flow_runs.first().and_then(|r| Path::new(&r.file).file_stem()).map(|s| s.to_string_lossy().into_owned());
+        let written = parts.first().filter(|_| file.as_deref() == Some(data.meta.name.as_str())).map(|p| p.name.clone());
+        return written.unwrap_or_else(|| data.meta.name.clone());
     }
     let name = &data.meta.name;
     // (Runs of several flows were once named after the first one.)
@@ -433,6 +437,11 @@ fn result_color(result: &str) -> Rgb {
         "SKIPPED" => MUTED,
         _ => ORANGE,
     }
+}
+
+/// "29 Dec 2026, 15:02", where the run was.
+fn when(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at).map_or(at.to_string(), |t| t.format("%-d %b %Y, %H:%M").to_string())
 }
 
 fn plural(n: usize, one: &str) -> String {
@@ -471,6 +480,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
     let several_devices = data.meta.flow_runs.iter().any(|r| r.device != data.meta.flow_runs[0].device);
     let feature = subject(data, input.feature, &parts);
     let date = data.meta.started_at.split('T').next().unwrap_or("").to_string();
+    let started = when(&data.meta.started_at);
     let vars = [
         ("feature", feature.as_str()),
         ("project", data.meta.project.as_str()),
@@ -566,7 +576,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                         let areas = if areas.len() > 1 { format!(" of {}", plural(areas.len(), "feature")) } else { String::new() };
                         ("Tested".into(), format!("{}{areas}", plural(total, "test")))
                     } else {
-                        ("Feature".into(), feature.clone())
+                        ("Feature".into(), parts.first().and_then(|p| p.feature.clone()).unwrap_or_else(|| feature.clone()))
                     },
                     ("Platform".into(), format!("{} · {}", data.meta.platform, data.meta.os_version)),
                     ("Device".into(), format!("{} ({})", data.meta.device, data.meta.device_id)),
@@ -574,7 +584,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                         "App".into(),
                         format!("{}{}", data.meta.app_id, data.meta.app_version.as_ref().map(|v| format!(" v{v}")).unwrap_or_default()),
                     ),
-                    ("Date".into(), data.meta.started_at.clone()),
+                    ("Date".into(), started.clone()),
                     ("Run".into(), data.meta.run_id.clone()),
                 ];
                 if let Some(a) = &pc.author {
@@ -596,7 +606,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                             (format!("{failed}"), "steps failed", if failed > 0 { RED } else { MUTED })
                         },
                         (format!("{}", findings.len()), "issues found", if findings.is_empty() { GREEN } else { ORANGE }),
-                        (format!("{}", findings.iter().filter(|f| f.owner == Owner::Backend).count()), "backend issues", INK),
+                        (format!("{}", findings.iter().filter(|f| f.owner == Owner::Backend).count()), "server issues", INK),
                     ],
                 );
             }
@@ -629,10 +639,19 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                 } else {
                     let c = findings.iter().filter(|f| f.owner == Owner::Client).count();
                     let b = findings.iter().filter(|f| f.owner == Owner::Backend).count();
-                    text.push_str(&format!(
-                        "{} issues were found: {c} in the app (with fix prompts) and {b} on the backend (request/response logs attached).",
-                        findings.len()
-                    ));
+                    let unclear = findings.len() - c - b;
+                    let mut of = vec![];
+                    if c > 0 {
+                        of.push(format!("{c} in the app (with fix prompts)"));
+                    }
+                    if b > 0 {
+                        of.push(format!("{b} on the server (request and response attached)"));
+                    }
+                    if unclear > 0 {
+                        of.push(format!("{unclear} unclear (the test or the app: check the test first)"));
+                    }
+                    let were = if findings.len() == 1 { "was" } else { "were" };
+                    text.push_str(&format!("{} {were} found: {}.", plural(findings.len(), "issue"), of.join(", ")));
                 }
                 l.para(&text, 10.5, Font::Regular, INK);
                 l.y += 10.0;
@@ -684,7 +703,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                     let rows: Vec<Vec<String>> = findings
                         .iter()
                         .map(|f| {
-                            let mut row = vec![f.id.clone(), f.severity.as_str().into(), f.owner.as_str().into(), f.title.clone()];
+                            let mut row = vec![f.id.clone(), f.severity.as_str().into(), f.owner.who().into(), plain_step(&f.title)];
                             if several {
                                 row.push(of(f).map(|i| (i + 1).to_string()).unwrap_or_default());
                             }
@@ -716,20 +735,20 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                     for s in &c.now_failing {
                         rows.push(vec![
                             "Broken".into(),
-                            t(&format!("{}{}", s.action, s.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())),
+                            t(&format!("{}{}", plain_step(&s.action), s.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())),
                         ]);
                     }
                     for f in &c.new_findings {
-                        rows.push(vec!["New issue".into(), t(&format!("{} {}", f.id, f.title))]);
+                        rows.push(vec!["New issue".into(), t(&format!("{} {}", f.id, plain_step(&f.title)))]);
                     }
                     for f in &c.fixed_findings {
-                        rows.push(vec!["Fixed".into(), t(&f.title)]);
+                        rows.push(vec!["Fixed".into(), t(&plain_step(&f.title))]);
                     }
                     for s in &c.now_passing {
-                        rows.push(vec!["Passing again".into(), t(&s.action)]);
+                        rows.push(vec!["Passing again".into(), t(&plain_step(&s.action))]);
                     }
                     for s in &c.screens {
-                        let mut d = format!("after {}", s.after_step);
+                        let mut d = format!("after {}", plain_step(&s.after_step));
                         if !s.added.is_empty() {
                             d.push_str(&format!("; new: {}", s.added.join(", ")));
                         }
@@ -770,7 +789,7 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                         },
                     ),
                     ("API capture".into(), data.meta.network_capture.clone()),
-                    ("Started".into(), data.meta.started_at.clone()),
+                    ("Started".into(), started.clone()),
                     ("Duration".into(), took(data.meta.duration_ms)),
                     ("Tool".into(), format!("graphene {}", data.meta.tool_version)),
                 ];
@@ -871,8 +890,10 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                 }
             }
             "screenshots" => {
-                let shots: Vec<(String, String)> =
-                    steps.iter().filter_map(|s| s.screenshot.clone().map(|p| (p, format!("#{} {}", s.index, s.action)))).collect();
+                let shots: Vec<(String, String)> = steps
+                    .iter()
+                    .filter_map(|s| s.screenshot.clone().map(|p| (p, format!("#{} {}", s.index, plain_step(&s.action)))))
+                    .collect();
                 if shots.is_empty() {
                     continue;
                 }
@@ -976,7 +997,7 @@ fn step_with_shot(l: &mut Layout, s: &StepRecord, number: usize, flow: Option<&s
     );
     l.pdf.text(MARGIN + 62.0, l.y + 10.0, 9.0, Font::Regular, MUTED, &meta);
     l.y += 18.0;
-    l.para_at(MARGIN, text_w, &s.action, 10.5, Font::Bold, INK);
+    l.para_at(MARGIN, text_w, &plain_step(&s.action), 10.5, Font::Bold, INK);
     if let Some(e) = &s.error {
         l.para_at(MARGIN, text_w, e, 9.0, Font::Regular, RED);
     }
@@ -996,9 +1017,9 @@ fn step_with_shot(l: &mut Layout, s: &StepRecord, number: usize, flow: Option<&s
 fn step_table<'s>(l: &mut Layout, steps: impl Iterator<Item = (usize, &'s StepRecord)>) {
     let rows: Vec<Vec<String>> = steps
         .map(|(n, s)| {
-            let mut a = s.action.clone();
+            let mut a = plain_step(&s.action);
             if let Some(e) = &s.error {
-                a.push_str(&format!("\n{}", util::truncate(e, 200)));
+                a.push_str(&format!("\n{}", util::truncate(&plain_step(e), 200)));
             }
             vec![n.to_string(), a, step_status(s.status).0.to_string(), took(s.duration_ms), s.findings.join(", ")]
         })
@@ -1075,12 +1096,14 @@ fn render_part(l: &mut Layout, p: &Part, i: usize, several: Option<bool>, pc: &P
     row("Steps", Some(format!("{passed} of {} passed in {}", p.steps.len(), took(p.duration_ms()))));
     l.kv(&rows);
     if let Some((n, s)) = p.steps.iter().enumerate().find(|(_, s)| s.error.is_some() && p.result != "PASSED") {
-        let why = format!("Step {}: {}\n{}", n + 1, s.action, util::truncate(s.error.as_deref().unwrap_or(""), 320));
+        let why =
+            format!("Step {}: {}\n{}", n + 1, plain_step(&s.action), util::truncate(&plain_step(s.error.as_deref().unwrap_or("")), 320));
         l.note(if p.result == "FLAKY" { "Failed once, then passed" } else { "Why it failed" }, &why, color);
     }
 
     l.y += 10.0;
-    l.ensure(80.0);
+    // (Not the title and one row at the end of a page: with the first few steps.)
+    l.ensure(150.0);
     l.subheading("Steps", INK);
     if pc.step_screenshots {
         for (n, s) in p.steps.iter().enumerate() {
@@ -1106,7 +1129,7 @@ fn render_part(l: &mut Layout, p: &Part, i: usize, several: Option<bool>, pc: &P
         .steps
         .iter()
         .enumerate()
-        .filter_map(|(n, s)| s.screenshot.clone().map(|f| (f, format!("Step {} · {}", n + 1, s.action))))
+        .filter_map(|(n, s)| s.screenshot.clone().map(|f| (f, format!("Step {} · {}", n + 1, plain_step(&s.action)))))
         .filter(|(f, _)| !pc.step_screenshots && !shown.contains_key(f))
         .collect();
     if !shots.is_empty() {
@@ -1225,9 +1248,20 @@ fn render_finding(l: &mut Layout, f: &Finding, pc: &PdfConfig, of: Option<&Part>
         Owner::Client => l.primary,
         Owner::Unknown => MUTED,
     };
-    l.badge(x, l.y, &format!("{} ISSUE", f.owner.as_str().to_uppercase()), owner_color);
+    l.badge(
+        x,
+        l.y,
+        if f.owner == Owner::Unknown {
+            "TEST OR APP?"
+        } else if f.owner == Owner::Backend {
+            "SERVER ISSUE"
+        } else {
+            "APP ISSUE"
+        },
+        owner_color,
+    );
     l.y += 18.0;
-    for line in pdf::wrap(&format!("{} · {}", f.id, f.title), 11.5, Font::Bold, iw) {
+    for line in pdf::wrap(&format!("{} · {}", f.id, plain_step(&f.title)), 11.5, Font::Bold, iw) {
         l.ensure(15.0);
         l.pdf.text(MARGIN + 10.0, l.y + 11.5, 11.5, Font::Bold, INK, &line);
         l.y += 15.0;
@@ -1235,18 +1269,18 @@ fn render_finding(l: &mut Layout, f: &Finding, pc: &PdfConfig, of: Option<&Part>
     l.y += 2.0;
     let indent = MARGIN + 10.0;
     if let Some((n, s)) = of.and_then(|p| f.step.and_then(|s| p.number(s)).map(|n| (n, p.steps[n - 1]))) {
-        l.para_at(indent, iw, &format!("At step {n}: {}", s.action), 9.0, Font::Regular, MUTED);
+        l.para_at(indent, iw, &format!("At step {n}: {}", plain_step(&s.action)), 9.0, Font::Regular, MUTED);
         l.y += 2.0;
     }
     for field in &pc.finding_fields {
         match field.as_str() {
-            "description" => l.para_at(indent, iw, &f.description, 9.5, Font::Regular, INK),
+            "description" => l.para_at(indent, iw, &plain_step(&f.description), 9.5, Font::Regular, INK),
             // (Listed in full just above.)
             "steps" if of.is_some() => {}
             "steps" if !f.repro.is_empty() => {
                 l.para_at(indent, iw, "Steps to reproduce", 9.0, Font::Bold, MUTED);
                 for (i, s) in f.repro.iter().enumerate() {
-                    l.para_at(indent + 8.0, iw - 8.0, &format!("{}. {s}", i + 1), 9.0, Font::Regular, INK);
+                    l.para_at(indent + 8.0, iw - 8.0, &format!("{}. {}", i + 1, plain_step(s)), 9.0, Font::Regular, INK);
                 }
             }
             "screen" => {
@@ -1315,7 +1349,8 @@ fn render_finding(l: &mut Layout, f: &Finding, pc: &PdfConfig, of: Option<&Part>
                     l.ensure(60.0);
                     l.para_at(indent, iw, "Suggested fix prompt", 9.0, Font::Bold, INK);
                     l.y += 2.0;
-                    l.code_at(indent, iw, p, pc.max_log_chars.max(1500));
+                    // (Whole: half a prompt is of no use to whoever pastes it.)
+                    l.code_at(indent, iw, p, pc.max_log_chars.max(12_000));
                 }
             }
             "id" | "severity" | "category" | "owner" | "title" | "steps" => {}
@@ -1438,7 +1473,9 @@ mod tests {
         assert_eq!(subject(&data, Some("Login"), &split(&data).0), "Login");
         data.meta.flow_runs.truncate(1);
         data.meta.name = "sign-in".into();
-        assert_eq!(about(&data), "sign-in", "one test");
+        assert_eq!(about(&data), "Sign in", "one test, by its written name and not its file's");
+        data.meta.name = "nightly".into();
+        assert_eq!(about(&data), "nightly");
     }
 
     #[test]

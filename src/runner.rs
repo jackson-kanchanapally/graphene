@@ -25,7 +25,7 @@ pub fn run_flow(s: &mut Session, f: &Flow) -> FlowResult {
 }
 
 /// Run one step of a flow, which may be made of others.
-fn run_step(s: &mut Session, a: &Action, label: Option<&str>) -> StepOutcome {
+pub fn run_step(s: &mut Session, a: &Action, label: Option<&str>) -> StepOutcome {
     match a {
         Action::Block(b) => run_block(s, b),
         Action::Late(l) => match l.resolve(&s.live) {
@@ -444,7 +444,8 @@ pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize)
     let ran = run_file_inner(s, path, force_ai, start);
     s.feature = feature;
     let (r, case) = ran?;
-    if start == 0 {
+    // (One that was cut off has neither passed nor failed: see `RunMeta::unfinished`.)
+    if start == 0 && (r.passed || !crate::util::stopping()) {
         s.meta.flow_runs.push(FlowRun {
             case,
             name: r.name.clone(),
@@ -508,7 +509,14 @@ pub fn smoke(s: &mut Session) -> FlowResult {
     let f = Flow {
         name: "Smoke test".into(),
         feature: s.feature.clone(),
-        steps: vec![Action::Launch { clear_state: false }, Action::Wait(2000), Action::CheckUi, Action::Screenshot(Some("home".into()))],
+        // (From its start, not from the screen it was left on: the runs are compared with each other.)
+        steps: vec![
+            Action::Stop,
+            Action::Launch { clear_state: false },
+            Action::Wait(2000),
+            Action::CheckUi,
+            Action::Screenshot(Some("home".into())),
+        ],
         ..Default::default()
     };
     run_flow(s, &f)

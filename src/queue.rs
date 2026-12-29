@@ -119,6 +119,9 @@ impl Queue {
     /// elsewhere) from one that fails on this device; this device takes other flows meanwhile.
     pub fn next(&self) -> Option<Item> {
         loop {
+            if crate::util::stopping() {
+                return None;
+            }
             let todo = self.todo();
             if todo.is_empty() && !self.others_busy() {
                 return None;

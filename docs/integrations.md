@@ -149,7 +149,7 @@ Each issue carries the finding's description, steps, owner, the paths of its evi
 
 ## CI
 
-Every run writes `junit.xml` (one test case per flow, failing at its first failed step, and one per finding, failing for critical and high ones), which GitHub Actions, GitLab, Jenkins and others show as test results. Use `--json` for a machine-readable summary on stdout. Exit codes: `0` passed, `1` issues found, `2` tool or setup error.
+Every run writes `junit.xml` (one test case per flow, failing at its first failed step, and one per finding, failing for critical and high ones), which GitHub Actions, GitLab, Jenkins and others show as test results. Use `--json` for a machine-readable summary on stdout. Exit codes: `0` passed, `1` issues found, `2` tool or setup error, `130` stopped before the end (Ctrl-C).
 
 ```yaml
 # GitHub Actions (on a macOS runner with an emulator or simulator started)

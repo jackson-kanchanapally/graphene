@@ -422,15 +422,30 @@ pub fn fingerprint(els: &[Element]) -> u64 {
     h.finish()
 }
 
-/// Is the place where `e` is touched, at the bottom of the screen, under something drawn over it: a list's row behind a
-/// fixed footer? What is drawn later lies on top; what is inside the other belongs to it.
+/// The same, with what a control is set to and which has the focus: whether anything at all came of a tap.
+pub fn state(els: &[Element]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fingerprint(els).hash(&mut h);
+    for e in els {
+        (e.checked, e.selected, e.enabled, e.focused).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Is the place where `e` is touched out of a finger's reach at the bottom of the screen: past its edge, or under something
+/// drawn over it, as a list's row is behind a fixed footer? What is drawn later lies on top. What lies inside `e` and is
+/// listed right after it belongs to it, except for an iOS button, which has no elements of its own: that is a footer's logo.
 pub fn under_footer(e: &Element, els: &[Element], screen: (i32, i32)) -> bool {
     let Some(i) = els.iter().position(|x| x.bounds == e.bounds && x.class == e.class && x.text == e.text) else { return false };
-    e.touch_point().1 * 100 > screen.1 * 85
-        && els[i + 1..].iter().filter(|o| visible(o, screen) && o.class != "Key").any(|o| {
-            let apart = !o.bounds.contains(&e.bounds) && !e.bounds.contains(&o.bounds);
-            apart && o.bounds.y2 < screen.1 && e.bounds.intersection(&o.bounds) * 10 > o.bounds.area()
-        })
+    let y = e.touch_point().1;
+    let own = els[i + 1..].iter().take_while(|o| e.class != "Button" && e.bounds.contains(&o.bounds)).count();
+    y * 100 >= screen.1 * 99
+        || y * 100 > screen.1 * 85
+            && els[i + 1 + own..]
+                .iter()
+                .filter(|o| visible(o, screen) && o.class != "Key")
+                .any(|o| !o.bounds.contains(&e.bounds) && o.bounds.y2 < screen.1 && e.bounds.intersection(&o.bounds) * 10 > o.bounds.area())
 }
 
 pub fn find<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Option<&'a Element> {
@@ -683,6 +698,17 @@ mod tests {
         assert!(!under_footer(&els[1], &els, screen));
         let els = [at("Orders", 20, 850, 380, 890), at("New", 300, 860, 340, 880)];
         assert!(!under_footer(&els[0], &els, screen));
+        // A logo of the footer lies within the card's outline, and is no part of it: other rows come between, or it is a
+        // button of iOS, whose parts are not listed.
+        let mut els = vec![at("Offers", 16, 840, 380, 895), at("Orders", 20, 700, 380, 760), at("logo", 100, 850, 160, 870)];
+        assert!(under_footer(&els[0], &els, screen));
+        els.remove(1);
+        assert!(!under_footer(&els[0], &els, screen));
+        els[0].class = "Button".into();
+        assert!(under_footer(&els[0], &els, screen));
+        // Its upper edge is on the screen, and where it would be touched is not.
+        let els = [at("Offers", 16, 850, 380, 950)];
+        assert!(under_footer(&els[0], &els, screen));
     }
 
     #[test]

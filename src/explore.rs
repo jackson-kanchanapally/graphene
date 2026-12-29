@@ -88,6 +88,9 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
 
     s.perform(&Action::Launch { clear_state: false });
     let reason = loop {
+        if crate::util::stopping() {
+            break crate::util::STOPPED.to_string();
+        }
         if actions >= o.max_actions {
             break "max actions reached".to_string();
         }

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// List `files` (new, relative to `root`) in the repository's `.git/info/exclude`: git ignores them in this
 /// clone only, and nothing in the project's own `.gitignore` changes. Lines already there are not added again.
@@ -162,6 +162,72 @@ pub fn keep_output() {
     }
 }
 
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Why a step was not done, or a run has no end: Ctrl-C, or the terminal was closed.
+pub const STOPPED: &str = "stopped before its end";
+
+/// Whether graphene was asked to stop: no new step is begun, and what was done is saved.
+pub fn stopping() -> bool {
+    STOP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// From here on, Ctrl-C (or the end of the terminal, or a plain `kill`) ends the run in order: the device is put back and
+/// the results so far are saved, as those of a run that was stopped. A second Ctrl-C ends graphene at once.
+pub fn stop_on_signal() {
+    use std::sync::atomic::Ordering::SeqCst;
+    #[cfg(unix)]
+    {
+        const HUP: i32 = 1;
+        const INT: i32 = 2;
+        const TERM: i32 = 15;
+        const IGNORED: usize = 1;
+        unsafe extern "C" {
+            fn signal(which: i32, handler: usize) -> usize;
+            fn _exit(code: i32) -> !;
+        }
+        extern "C" fn asked(which: i32) {
+            if STOP.swap(true, SeqCst) && which == INT {
+                // SAFETY: made to be called from a signal handler.
+                unsafe { _exit(130) }
+            }
+        }
+        for which in [HUP, INT, TERM] {
+            // SAFETY: the handler only sets a flag, or ends the process. One that whoever started graphene had ignored
+            // (`nohup`, a job in the background) stays so.
+            unsafe {
+                if signal(which, asked as *const () as usize) == IGNORED {
+                    signal(which, IGNORED);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+        }
+        extern "system" fn asked(_: u32) -> i32 {
+            if STOP.swap(true, SeqCst) {
+                std::process::exit(130);
+            }
+            1
+        }
+        // SAFETY: the handler only sets a flag, or ends the process.
+        unsafe { SetConsoleCtrlHandler(asked, 1) };
+    }
+    std::thread::spawn(|| {
+        while !STOP.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        eprintln!("\nStopping… (Ctrl-C once more: at once)");
+        // (Something that does not answer must not keep it.)
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::process::exit(130);
+    });
+}
+
 /// Run a command and return its output, failing on non-zero exit.
 pub fn run(cmd: &str, args: &[&str]) -> Result<Output> {
     let out = Command::new(cmd).args(args).output().with_context(|| format!("failed to execute `{cmd}` (is it installed and on PATH?)"))?;
@@ -179,6 +245,61 @@ pub fn run(cmd: &str, args: &[&str]) -> Result<Output> {
 
 pub fn run_str(cmd: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&run(cmd, args)?.stdout).to_string())
+}
+
+/// How long a program may take that says which devices there are.
+const LOOKUP: Duration = Duration::from_secs(30);
+
+/// What a program says that lists devices. One that does not answer is ended and named: it must not hold up graphene.
+pub fn lookup(cmd: &mut Command) -> Result<String> {
+    let out = output_within(cmd, LOOKUP);
+    if let Err(e) = &out {
+        eprintln!("note: {e:#}. Its devices are not listed.");
+    }
+    let out = out?;
+    if !out.status.success() {
+        bail!("{} failed: {}", cmd.get_program().to_string_lossy(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// The output of a program that has `limit` to end. What it leaves running (as adb does its server) is not waited for.
+fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let name = cmd.get_program().to_string_lossy().to_string();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to execute `{name}` (is it installed and on PATH?)"))?;
+    fn read(from: Option<impl Read + Send + 'static>) -> impl Fn(Duration) -> Vec<u8> {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let (Some(mut from), mut buf) = (from, [0; 8192]) else { return };
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        move |quiet| std::iter::from_fn(|| rx.recv_timeout(quiet).ok()).flatten().collect()
+    }
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
+    let until = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let quiet = Duration::from_secs(1);
+            return Ok(Output { status, stdout: stdout(quiet), stderr: stderr(quiet) });
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("`{name}` did not answer within {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Substitute `{{key}}` placeholders.
@@ -299,6 +420,20 @@ pub fn expand_vars(s: &str, vars: &std::collections::HashMap<String, String>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_does_not_answer_is_not_waited_for() {
+        let sh = |script: &str, limit| output_within(Command::new("sh").args(["-c", script]), Duration::from_secs(limit));
+        let start = Instant::now();
+        assert!(sh("exec sleep 60", 1).unwrap_err().to_string().contains("did not answer within 1 s"));
+        // Nor is what it leaves running, which still holds its output.
+        let out = sh("echo one; sleep 60 & echo two; exit 3", 30).unwrap();
+        assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), out.status.code()), ("one\ntwo\n", Some(3)));
+        assert!(start.elapsed().as_secs() < 25);
+        // More than a pipe holds.
+        assert_eq!(sh("head -c 500000 /dev/zero", 30).unwrap().stdout.len(), 500_000);
+    }
 
     #[test]
     fn a_private_folder_is_new_and_only_ours() {

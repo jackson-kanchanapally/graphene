@@ -1,6 +1,6 @@
 # Flow steps
 
-A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. `graphene run login` runs the saved flow `login.yaml`, `graphene run all` every one, and `graphene list` lists them. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Tests in plain words take `${VAR}` and `graphene test -e VAR=value` the same way. Maestro flow files run too: see [Running Maestro flows](compatible-flows.md).
+A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. `graphene run login` runs the saved flow `login.yaml`, `graphene run all` every one, and `graphene list` lists them. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Tests in plain words take `${VAR}` and `graphene test -e VAR=value` the same way. `graphene new` writes a flow with you, step by step and without AI. Maestro flow files run too: see [Running Maestro flows](compatible-flows.md).
 
 ## Failures a test makes on purpose
 
@@ -157,7 +157,7 @@ On failure the remaining steps are skipped (marked `skipped`), unless `continue_
 
 ## Recorded flows
 
-When an AI drives graphene over MCP, or you run a plain-English scenario, the session is saved as a flow when it finishes with every step passed: `.graphene/flows/<feature>.yaml` (or the run name). A session with a failed step is kept only in its run folder, as `recorded-flow.yaml`. The next run is `graphene run .graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
+When an AI drives graphene over MCP, or you run a plain-English scenario with `graphene test … --save`, the session is saved as a flow when it finishes with every step passed: `.graphene/flows/<feature>.yaml` (or the run name). A session with a failed step is kept only in its run folder, as `recorded-flow.yaml`. The next run is `graphene run .graphene/flows/<feature>.yaml`: no AI, the same steps every time, and a few seconds instead of minutes.
 
 - Each tapped element is saved by a selector that finds it again: its id and text together when it has both, otherwise its text or description. One without a label is saved by the text beside it (`{ class: Button, left_of: { contains: "Remember me" } }`), and only where there is none by its position. Text with digits (amounts, counts, dates) is left out when there is an id.
 - Text typed from a variable is saved as the variable (`${APP_PIN}`), never its value. A secret typed without a variable is saved as `${APP_SECRET}`, and a keypad entry as `${APP_PIN}`. The file's header says which to set.

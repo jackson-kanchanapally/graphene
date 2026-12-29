@@ -3,8 +3,14 @@
 // Proxy plumbing is unused when the `proxy` feature is off.
 #![cfg_attr(not(feature = "proxy"), allow(dead_code))]
 
+// (First: the others use its macros. Tests keep the standard ones, whose output the test runner collects.)
+#[cfg(not(test))]
+#[macro_use]
+mod output;
+
 mod agent;
 mod analysis;
+mod author;
 mod checks;
 mod claim;
 mod compare;
@@ -165,6 +171,31 @@ enum Cmd {
         #[command(flatten)]
         opts: RunOpts,
     },
+    /// Write a test step by step, without AI: graphene lists what is on the screen, you say what to do and what must be
+    /// shown, and it saves the test
+    #[command(visible_alias = "record")]
+    New {
+        /// The test's name, such as "Add to the cart" (default: asked at the end)
+        name: Option<String>,
+        /// The feature it belongs to (default: asked at the end)
+        #[arg(long, short = 'f')]
+        feature: Option<String>,
+        /// Start with the app's data cleared, as after a new install, and have the test do the same
+        #[arg(long)]
+        fresh: bool,
+        /// android | ios | web
+        #[arg(long, short = 'p')]
+        platform: Option<Platform>,
+        /// Device serial / UDID / name, or a browser: chrome, chrome-phone, edge, brave…
+        #[arg(long, short = 'd')]
+        device: Option<String>,
+        /// App package / bundle id / address of a web app (overrides config)
+        #[arg(long)]
+        app: Option<String>,
+        /// Do not show the browser's window (web apps)
+        #[arg(long)]
+        headless: bool,
+    },
     /// Test a scenario described in plain English
     Test {
         /// e.g. "open the app, tap Sign in, enter \"qa@x.com\" into Email and verify \"Welcome\" is shown"
@@ -172,6 +203,9 @@ enum Cmd {
         /// Have the AI agent drive it, even when every step is plain
         #[arg(long)]
         ai: bool,
+        /// Keep it as a saved test when it passes, to run again with `graphene run`
+        #[arg(long)]
+        save: bool,
         /// A value for `${NAME}` in the scenario (repeatable)
         #[arg(long = "env", short = 'e', value_name = "NAME=VALUE")]
         env: Vec<String>,
@@ -436,6 +470,7 @@ fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Valu
         }
     }
     let code = match data.meta.status.as_str() {
+        _ if util::stopping() => return Ok(130),
         "error" => 2,
         "failed" => 1,
         _ => 0,
@@ -471,7 +506,7 @@ fn run_queue(
                 if let Some(fr) = s.meta.flow_runs.last_mut() {
                     fr.attempt = item.attempt;
                 }
-                if !r.passed && item.attempt == 1 && cfg.flows.retry {
+                if !r.passed && item.attempt == 1 && cfg.flows.retry && !util::stopping() {
                     eprintln!("  ↻ {} failed: it runs once more, on another device if one is free", r.name);
                     q.retry(&item);
                 }
@@ -509,6 +544,7 @@ fn print_summary(
             .collect();
         let out = json!({
             "status": data.meta.status,
+            "errors": data.meta.errors,
             "run_dir": dir,
             "workbook": book,
             "analysis": analysis::run_text(dir).ok(),
@@ -543,11 +579,14 @@ fn print_summary(
     let ran = if tests.is_empty() { String::new() } else { format!("{}, ", count(tests.len(), "test")) };
     eprintln!(
         "{icon} {} — {ran}{}, {} ({:.1}s)",
-        data.meta.status.to_uppercase(),
+        if util::stopping() { "STOPPED".into() } else { data.meta.status.to_uppercase() },
         count(data.steps.len(), "step"),
         count(data.findings.len(), "finding"),
         data.meta.duration_ms as f64 / 1000.0
     );
+    if util::stopping() {
+        eprintln!("Not a result: {}.", data.meta.errors.join("; "));
+    }
     for n in flow_notes(data) {
         eprintln!("{n}");
     }
@@ -665,6 +704,9 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             unsafe { std::env::set_var("GRAPHENE_HEADED", "1") };
         }
     }
+    if let Cmd::Run { .. } | Cmd::Test { .. } | Cmd::Smoke { .. } | Cmd::Explore { .. } | Cmd::Verify { .. } | Cmd::New { .. } = &cli.cmd {
+        util::stop_on_signal();
+    }
     let cfg = Config::load(cli.config.as_deref())?;
     // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
     if let Cmd::Run { env, .. } | Cmd::Test { env, .. } = &cli.cmd {
@@ -683,7 +725,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             let tests = flow::list_saved(&dir);
             if tests.is_empty() {
                 anyhow::bail!(
-                    "there are no saved tests in {} yet. Save one there as a YAML flow (an example: .graphene/examples/flows/login.yaml), or try `graphene test \"open the app and verify 'Welcome' is shown\"`. If there should be some, run graphene in the app's project folder",
+                    "there are no saved tests in {} yet. Write one step by step with `graphene new`, save one there as a YAML flow (an example: .graphene/examples/flows/login.yaml), or try `graphene test \"open the app and verify 'Welcome' is shown\"`. If there should be some, run graphene in the app's project folder",
                     dir.display()
                 );
             }
@@ -731,17 +773,69 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             println!(
                 "\ngraphene keeps its runs and recorded flows in the hidden .graphene/ folder, which git ignores.\n\
                  Config: {cfg_file} (`graphene init -v` lists every file written).\n\
-                 \nNext: start an emulator or simulator (a web app needs none), check `graphene doctor`, then try:\n  graphene smoke\n  graphene test \"open the app and verify 'Sign in' is shown\"\n\
+                 \nNext: start an emulator or simulator (a web app needs none), check `graphene doctor`, then try:\n  graphene smoke\n  graphene new      (write a test step by step, without AI)\n  graphene test \"open the app and verify 'Sign in' is shown\"\n\
                  In your AI harness, ask: \"test the login flow with graphene and give me the PDF\"."
             );
             Ok(0)
         }
         Cmd::Doctor => doctor(&cfg),
+        Cmd::New { name, feature, fresh, platform, device, app, headless } => {
+            use std::io::IsTerminal;
+            let mut own = cfg.clone();
+            // (The person writing the test looks at the app meanwhile.)
+            if let Some(w) = own.app.web.as_mut() {
+                w.headless = headless;
+            }
+            let start = StartOptions {
+                name: "new test".into(),
+                feature: None,
+                platform,
+                device: device.clone(),
+                app: app.clone(),
+                mode: "new".into(),
+                install: false,
+                no_network: true,
+            };
+            let terminal = std::io::stdin().is_terminal();
+            let o = author::Options { name, feature, fresh, start };
+            let mut typed = author::Typed::new();
+            let Some(w) = author::write(&own, o, &mut typed, &mut std::io::stdout(), terminal)? else {
+                println!("Nothing was saved.");
+                return Ok(0);
+            };
+            let stem = w.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            for (n, _) in &w.secrets {
+                println!("\nFor later runs: {}", util::missing_var_help(n));
+            }
+            print!("\nRun it now, to see that it passes? [Y]es, [n]o: ");
+            std::io::Write::flush(&mut std::io::stdout())?;
+            let mut l = String::new();
+            let answered = std::io::BufRead::read_line(&mut typed, &mut l)? > 0;
+            if !answered || matches!(l.trim().to_lowercase().as_str(), "n" | "no") {
+                println!("\nRun it any time: graphene run {stem}");
+                return Ok(0);
+            }
+            // A run like any other, with the passwords in its environment, not among its words.
+            let mut run = std::process::Command::new(std::env::current_exe()?);
+            if let Some(c) = &cli.config {
+                run.arg("--config").arg(c);
+            }
+            run.arg("run").arg(&w.file).envs(w.secrets);
+            let platform = platform.map(|p| p.to_string());
+            for (flag, v) in [("-p", platform), ("-d", device), ("--app", app)] {
+                if let Some(v) = v {
+                    run.arg(flag).arg(v);
+                }
+            }
+            let code = run.status()?.code().unwrap_or(2);
+            println!("\nRun it any time: graphene run {stem}");
+            Ok(code)
+        }
         Cmd::List => {
             let dir = cfg.resolve(&cfg.flows.dir);
             let tests = flow::list_saved(&dir);
             if tests.is_empty() {
-                println!("There are no saved tests in {} yet. Save one there as a YAML flow or a scenario in words (.md).", dir.display());
+                println!("There are no saved tests in {} yet. Write one step by step: graphene new", dir.display());
             } else {
                 print!("{}", saved_list(&tests));
             }
@@ -817,6 +911,9 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                     continue;
                 }
                 for f in &files {
+                    if util::stopping() {
+                        break;
+                    }
                     match runner::run_file(&mut s, f, ai) {
                         Ok(r) => results.push(serde_json::to_value(&r)?),
                         Err(e) => {
@@ -831,7 +928,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             s.variant = None;
             finish(&cfg, s, &opts, results)
         }
-        Cmd::Test { scenario, ai, opts, .. } => {
+        Cmd::Test { scenario, ai, save, opts, .. } => {
             if !ai {
                 if let Some(say) = names_saved_tests(&cfg, &scenario) {
                     anyhow::bail!("{say}");
@@ -841,6 +938,8 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             runner::check_scenario(&scenario, &cfg.ai, ai)?;
             let name = opts.name.clone().unwrap_or_else(|| util::short(&scenario, 48));
             let mut s = start(&cfg, &opts, &name, "scenario")?;
+            s.keep_flow = save;
+            s.cfg.flows.record |= save;
             let r = runner::run_scenario(&mut s, &name, opts.feature.clone(), &scenario, ai);
             let flows = match r {
                 Ok(r) => vec![serde_json::to_value(&r)?],

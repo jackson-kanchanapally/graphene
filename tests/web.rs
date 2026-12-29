@@ -21,6 +21,17 @@ fn graphene_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Strin
     (out.status.code().unwrap_or(-1), text)
 }
 
+/// The same, with what a person would type.
+fn graphene_typing(dir: &Path, args: &[&str], typed: &[&str]) -> (i32, String) {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphene"));
+    cmd.args(args).current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = cmd.stderr(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all((typed.join("\n") + "\n").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+}
+
 /// A copy of the example shop in cargo's own folder, or nothing when no browser is installed.
 fn shop(name: &str) -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shop-{name}"));
@@ -112,19 +123,25 @@ fn a_plain_english_test_does_what_it_says_and_is_kept_once_it_passes() {
     assert!(text.contains("Did you mean \"Add to cart\"?") && text.contains(" high, unclear: "), "{text}");
     let (code, text) = graphene(&dir, &["test", "open the app, tap 'Cart (0)' and verify 'Order history' is shown"]);
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains("Not saved to flows: a step failed"), "{text}");
     assert_eq!(flows(), before, "a failed test is not kept");
 
     // "search" once did not start a step: "mug" was tapped out of "open the app, search for 'mug'", nothing was searched.
     let (code, text) = graphene(&dir, &["test", "open the app, search for 'mug' and verify 'Desk lamp' is not shown"]);
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("Type \"mug\"") && text.contains("Saved this session as a replayable flow"), "{text}");
+    assert!(text.contains("Type \"mug\"") && text.contains("add --save"), "{text}");
+    assert_eq!(flows(), before, "a quick check is not one more test");
+    let args = ["test", "--save", "open the app, tap 'Cart (0)' and verify 'Order history' is shown"];
+    let (code, text) = graphene(&dir, &args);
+    assert!(code == 1 && text.contains("Not saved to flows: a step failed"), "{text}");
+    let (code, text) = graphene(&dir, &["test", "--save", "open the app, search for 'mug' and verify 'Desk lamp' is not shown"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Saved this session as a replayable flow"), "{text}");
     assert_eq!(flows(), before + 1);
 
     // Values given with -e are typed, a secret one is masked, and the flow that is kept has the names, not the values.
     let secret = "zebra-4711";
     let words = "open the app, enter \"${WORD}\" into Search, verify \"Desk lamp\" is shown, enter \"${SHOP_PASSWORD}\" into Search";
-    let args = ["test", words, "-e", "WORD=lamp", "-e", &format!("SHOP_PASSWORD={secret}"), "--name", "values"];
+    let args = ["test", words, "-e", "WORD=lamp", "-e", &format!("SHOP_PASSWORD={secret}"), "--name", "values", "--save"];
     let (code, text) = graphene(&dir, &args);
     assert_eq!(code, 0, "{text}");
     assert!(!text.contains(secret), "{text}");
@@ -133,6 +150,131 @@ fn a_plain_english_test_does_what_it_says_and_is_kept_once_it_passes() {
     let (code, text) = graphene(&dir, &["test", "open the app, enter \"${NOT_GIVEN}\" into Search", "--json"]);
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("NOT_GIVEN is not set") && text.contains("\"status\":\"error\""), "{text}");
+}
+
+#[test]
+fn a_person_writes_a_test_step_by_step_without_ai() {
+    let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join("shop-new"));
+    let Some(dir) = shop("new") else { return };
+    let kept = |f: &str| std::fs::read_to_string(dir.join("flows").join(f)).unwrap_or_default();
+
+    // A step that fails, one that is not understood and one taken back are not in the test, which passes when it is run:
+    // after `undo` the cart has one lamp again, not two. A test with no check asks for one.
+    let typed = [
+        "5",
+        "lamp",
+        "tap 'Buy now'",
+        "make it look nice",
+        "99",
+        "tap 'Add to cart'",
+        "tap 'Add to cart'",
+        "undo",
+        "y",
+        "done",
+        "2",
+        "Add a lamp",
+        "Cart",
+        "y",
+    ];
+    let (code, text) = graphene_typing(&dir, &["new", "--headless"], &typed);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Not added to the test") && text.contains("Not understood") && text.contains("no number 99"), "{text}");
+    assert!(text.contains("checks nothing yet") && text.contains("PASSED"), "{text}");
+    let flow = kept("add-a-lamp.yaml");
+    assert_eq!(flow.matches("Add to cart").count(), 1, "{flow}");
+    assert!(flow.contains("feature: \"Cart\"") && flow.contains("assert_visible: \"Cart (1)\"") && !flow.contains("Buy now"), "{flow}");
+    // Only the run of the test is a run.
+    assert_eq!(std::fs::read_dir(dir.join(".graphene/runs")).unwrap().count(), 1);
+
+    // A password is typed, and only its name is in the test and on the screen. A name that is taken gets a number.
+    let page = "<title>Sign in</title><label>Password <input type=password id=p></label><button onclick=\"document.body.append(\
+                p.value=='zebra-4711'?'Welcome back':'Wrong')\">Sign in</button>";
+    std::fs::write(dir.join("signin.html"), page).unwrap();
+    let args = ["new", "Add a lamp", "-f", "Login", "--headless", "--app", "signin.html"];
+    let typed = ["type 1", "2", "SHOP_LOGIN", "zebra-4711", "tap 'Sign in'", "verify 'Welcome back' is shown", "done", "y"];
+    let (code, text) = graphene_typing(&dir, &args, &typed);
+    let flow = kept("add-a-lamp-2.yaml");
+    assert!(flow.contains("${SHOP_LOGIN}") && flow.contains("Welcome back"), "{flow}\n{text}");
+    assert!(!flow.contains("zebra") && !text.contains("zebra"), "{flow}\n{text}");
+    assert!(code == 0 && text.contains("PASSED"), "{text}");
+
+    // The keyboard is gone before the test is done: the steps are kept, but not among the tests.
+    let (code, text) = graphene_typing(&dir, &["new", "--headless"], &["check 1"]);
+    assert!(code == 2 && text.contains("steps so far are kept"), "{text}");
+    assert_eq!(std::fs::read_dir(dir.join(".graphene/unfinished")).unwrap().count(), 1);
+
+    // Left without saving.
+    let (code, text) = graphene_typing(&dir, &["new", "--headless"], &["2", "quit", "y"]);
+    assert!(code == 0 && text.contains("Nothing was saved"), "{text}");
+    assert_eq!(std::fs::read_dir(dir.join(".graphene/runs")).unwrap().count(), 2);
+}
+
+/// Start graphene, wait for its third step, and do `then` with it: what it ends with, and the run it saved.
+#[cfg(unix)]
+fn cut_off(dir: &Path, args: &[&str], then: impl Fn(u32)) -> (Option<i32>, String, serde_json::Value) {
+    use std::io::{BufRead, Read};
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphene"));
+    let mut child = cmd.args(args).current_dir(dir).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut said = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut text = String::new();
+    while !text.contains(" 3. ") {
+        assert!(said.read_line(&mut text).unwrap() > 0, "{text}");
+    }
+    then(child.id());
+    said.read_to_string(&mut text).unwrap();
+    let code = child.wait().unwrap().code();
+    (code, text, newest_run(dir))
+}
+
+#[cfg(unix)]
+fn newest_run(dir: &Path) -> serde_json::Value {
+    serde_json::from_str(&newest_file(dir, "run.json")).unwrap()
+}
+
+/// The file `name` of the last run that has one.
+#[cfg(unix)]
+fn newest_file(dir: &Path, name: &str) -> String {
+    let runs = std::fs::read_dir(dir.join(".graphene/runs")).unwrap().flatten().map(|e| e.path().join(name));
+    std::fs::read_to_string(runs.filter(|p| p.is_file()).max().expect("a run is saved")).unwrap()
+}
+
+/// A run that is stopped is saved as one that was stopped, never as one that passed.
+#[cfg(unix)]
+#[test]
+fn a_run_cut_off_has_not_passed() {
+    let Some(dir) = shop("cut-off") else { return };
+    let _ = std::fs::remove_dir_all(dir.join(".graphene"));
+    // (The signal that a terminal's Ctrl-C and `kill` have in common here: it is not ignored in a background job.)
+    let stop = |pid: u32| assert!(Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap().success());
+
+    let (code, text, run) = cut_off(&dir, &["run", "all", "-d", "chrome"], stop);
+    assert_eq!(code, Some(130), "{text}");
+    assert!(text.contains("STOPPED") && !text.contains("PASSED"), "{text}");
+    let meta = run.get("meta").unwrap_or(&run);
+    assert_eq!(meta["status"], "error", "{meta}");
+    assert_eq!(meta["unfinished"].as_array().unwrap().len(), 1, "{meta}");
+    let junit = newest_file(&dir, "junit.xml");
+    assert!(junit.contains("<error message=\"not finished"), "{junit}");
+    // (A busy computer makes a launch slow, and that is said.)
+    let slow = |f: &serde_json::Value| f["category"] == "performance";
+    assert!(run["findings"].as_array().unwrap().iter().all(slow), "stopping is no issue of the app: {text}");
+
+    // On two devices: both are stopped, and the run of both says so.
+    let (code, text, run) = cut_off(&dir, &["run", "all", "-d", "chrome,chrome-phone"], stop);
+    assert_eq!(code, Some(130), "{text}");
+    let meta = run.get("meta").unwrap_or(&run);
+    assert_eq!((meta["status"].as_str(), meta["mode"].as_str()), (Some("error"), Some("devices")), "{meta}");
+    assert!(!meta["unfinished"].as_array().unwrap().is_empty(), "{meta}");
+
+    // Nobody reads the output any more: the run goes on to its end.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphene"));
+    cmd.args(["run", "all", "-d", "chrome"]).current_dir(&dir).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let run = newest_run(&dir);
+    let steps = run["steps"].as_array().unwrap();
+    assert!(steps.len() > 20 && steps.iter().all(|s| s["status"] == "passed"), "{steps:?}");
 }
 
 /// Figma on this computer: it answers every frame with the design in tests/design, for the token "test-token", and
