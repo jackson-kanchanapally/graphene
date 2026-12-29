@@ -122,7 +122,7 @@ pub fn issue_id(f: &Finding) -> String {
 }
 
 fn issue_title(f: &Finding) -> String {
-    let t = crate::util::short(&f.title, 110);
+    let t = crate::util::short(&f.title_on(), 110);
     format!("[graphene] {t}")
 }
 
@@ -184,7 +184,21 @@ pub fn issue_body(f: &Finding, data: &RunData, run_dir: &Path) -> String {
         std::fs::canonicalize(run_dir).unwrap_or(run_dir.to_path_buf()).display(),
         issue_id(f)
     );
-    s
+    without_own_paths(&s, run_dir)
+}
+
+/// Where the project lies on this computer, and whose it is, is nothing for an issue that others read: paths from the
+/// project's folder on.
+fn without_own_paths(text: &str, run_dir: &Path) -> String {
+    let run = std::fs::canonicalize(run_dir).unwrap_or(run_dir.to_path_buf());
+    let mut out = text.to_string();
+    if let Some(root) = run.ancestors().find(|a| a.join(crate::config::WORKSPACE).is_dir()).filter(|r| r.parent().is_some()) {
+        out = out.replace(&format!("{}/", root.display()), "");
+    }
+    match std::env::var("HOME").ok().filter(|h| h.len() > 1) {
+        Some(h) => out.replace(&h, "~"),
+        None => out,
+    }
 }
 
 /// Findings at or above the configured severity.
@@ -399,13 +413,13 @@ pub fn slack_text(data: &RunData, run_dir: &Path) -> String {
     let mut fs: Vec<&Finding> = data.findings.iter().collect();
     fs.sort_by_key(|f| (f.severity, f.id.clone()));
     for f in fs.iter().take(8) {
-        let _ = writeln!(s, "• `{}` {} {}{}", f.id, f.severity.as_str(), f.title, if f.regression { " _(regression)_" } else { "" });
+        let _ = writeln!(s, "• `{}` {} {}{}", f.id, f.severity.as_str(), f.title_on(), if f.regression { " _(regression)_" } else { "" });
     }
     if fs.len() > 8 {
         let _ = writeln!(s, "…and {} more", fs.len() - 8);
     }
     let _ = write!(s, "Run folder: `{}`", std::fs::canonicalize(run_dir).unwrap_or(run_dir.to_path_buf()).display());
-    s
+    without_own_paths(&s, run_dir)
 }
 
 pub fn slack(cfg: &Config, data: &RunData, run_dir: &Path, dry_run: bool) -> Result<Published> {

@@ -272,6 +272,16 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
         m.os_version,
         m.dir
     );
+    if let Some(w) = data.why() {
+        let _ = writeln!(s, "{w}\n");
+    }
+    if !m.not_started.is_empty() {
+        s.push_str("Could not be run (correct the test, not the app):\n");
+        for t in &m.not_started {
+            let _ = writeln!(s, "- {} (`{}`): {}", t.name, t.file, one_line(&t.error));
+        }
+        s.push('\n');
+    }
     let new: BTreeSet<&str> = changes.map(|c| c.new_findings.iter().map(|f| f.id.as_str()).collect()).unwrap_or_default();
     match changes {
         Some(c) => {
@@ -285,18 +295,23 @@ pub fn render(data: &RunData, changes: Option<&Changes>) -> String {
     }
 
     if data.findings.is_empty() && m.stuck.is_empty() && failed_steps.is_empty() {
-        s.push_str("Nothing to fix: no findings, no failed steps.\n\n");
+        s.push_str(if m.not_started.is_empty() {
+            "Nothing to fix: no findings, no failed steps.\n\n"
+        } else {
+            "No findings and no failed steps in the tests that ran.\n\n"
+        });
         flaky_section(&mut s, data);
         return s;
     }
 
     s.push_str("## What to do\n\n");
+    let last = if m.stuck.is_empty() { 3 } else { 4 };
     s.push_str("1. Work through the root causes below, worst first. One fix often clears every finding in a group.\n");
     s.push_str("2. `client`: read the fix prompt, find the code in this repository and fix it (or write the prompt for whoever does, with file and line). `backend`: hand the request/response logs to the API team; never hide a server error in the app.\n");
     if !m.stuck.is_empty() {
         s.push_str("3. Repair the flows under *Flows to repair* by editing the step in the file to target one of the listed elements. If the control is really missing, it is a bug: leave the flow and report it.\n");
     }
-    s.push_str("4. Re-run only what failed (command at the end), then `graphene verify GF-xxx` for each fix.\n\n");
+    let _ = writeln!(s, "{last}. Re-run only what failed (command at the end), then `graphene verify GF-xxx` for each fix.\n");
 
     // A step that could not find its element is listed under the flows to repair, not as an app bug.
     let stuck_steps: BTreeSet<usize> = m.stuck.iter().map(|x| x.run_step).collect();

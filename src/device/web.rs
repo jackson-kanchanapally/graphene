@@ -1444,7 +1444,20 @@ impl Device for Web {
         if text.chars().count() > 300 {
             return self.ask(&session, "Input.insertText", json!({"text": text}), ANSWER).map(|_| ());
         }
-        for c in text.chars() {
+        for (n, c) in text.chars().enumerate() {
+            // (Keys without a field act on the page: a space scrolls it, or presses the button that has the focus.)
+            if n > 0 {
+                match self.with_focus("typing()").unwrap_or_default().as_str() {
+                    Some("gone") => bail!(
+                        "the page took the field away while it was being typed into (after {n} of {} characters)",
+                        text.chars().count()
+                    ),
+                    Some("left") if c.is_whitespace() => {
+                        bail!("the field lost the focus while it was being typed into (after {n} of {} characters)", text.chars().count())
+                    }
+                    _ => {}
+                }
+            }
             match c {
                 '\n' => self.press(Key::Enter)?,
                 '\t' => self.press(Key::Tab)?,
@@ -1466,6 +1479,10 @@ impl Device for Web {
         Ok(())
     }
 
+    fn field_has_focus(&mut self) -> Result<bool> {
+        Ok(lock(&self.state).dialog.is_some() || self.with_focus("focus()")? != false)
+    }
+
     fn clear_text(&mut self, chars: usize) -> Result<()> {
         if let Some(d) = &mut lock(&self.state).dialog {
             d.typed.clear();
@@ -1480,6 +1497,14 @@ impl Device for Web {
         }
         match key {
             Key::Back => {
+                // (Before the app's first page there is only the empty one graphene started the tab with.)
+                let session = self.tab()?.session;
+                let past = self.ask(&session, "Page.getNavigationHistory", json!({}), ANSWER)?.unwrap_or_default();
+                let before =
+                    past["currentIndex"].as_u64().map(|i| i.checked_sub(1).map(|i| past["entries"][i as usize]["url"] == "about:blank"));
+                if matches!(before, Some(None | Some(true))) {
+                    return Ok(());
+                }
                 let p = self.page()?;
                 let _ = self.eval(&p, "history.back()");
                 std::thread::sleep(Duration::from_millis(50));
@@ -1489,6 +1514,13 @@ impl Device for Web {
             Key::Home => {
                 let start = self.start.clone();
                 self.go(&start)
+            }
+            Key::Reload => {
+                let session = self.tab()?.session;
+                self.ask(&session, "Page.reload", json!({}), Duration::from_secs(60))?;
+                std::thread::sleep(Duration::from_millis(50));
+                self.wait_loaded();
+                Ok(())
             }
             Key::Enter => self.key("Enter", "Enter", 13, "\r"),
             Key::Delete => self.key("Backspace", "Backspace", 8, ""),

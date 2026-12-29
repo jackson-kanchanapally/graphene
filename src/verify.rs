@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::findings::{Finding, FindingStore, Verification, fingerprint};
-use crate::session::{RunData, Session, StartOptions, StepStatus};
+use crate::session::{RunData, Session, StartOptions, StepRecord, StepStatus};
 
 pub struct Outcome {
     /// verified | still_present | not_reached
@@ -23,8 +23,13 @@ fn verdict(f: &Finding, before: &RunData, after: &RunData) -> (&'static str, Opt
         return ("still_present", Some(n.id.clone()));
     }
     let step = f.step.and_then(|i| before.steps.get(i - 1));
-    let reached =
-        step.is_none_or(|b| after.steps.iter().any(|st| st.status != StepStatus::Skipped && st.flow == b.flow && st.action == b.action));
+    // (A run on several devices names the device before the test: "Pixel 9 · Login".)
+    let named = |flow: &Option<String>| match flow {
+        Some(f) if before.meta.mode == "devices" => Some(f.split_once(" · ").map_or(f.as_str(), |(_, t)| t).to_string()),
+        f => f.clone(),
+    };
+    let again = |b: &StepRecord, st: &StepRecord| st.status != StepStatus::Skipped && st.flow == named(&b.flow) && st.action == b.action;
+    let reached = step.is_none_or(|b| after.steps.iter().any(|st| again(b, st)));
     if reached { ("verified", None) } else { ("not_reached", None) }
 }
 
@@ -118,7 +123,7 @@ pub fn verify(cfg: &Config, run_dir: &Path, id: &str, opts: StartOptions) -> Res
 mod tests {
     use super::*;
     use crate::findings::{Category, Owner, Severity};
-    use crate::session::{RunMeta, StepRecord};
+    use crate::session::RunMeta;
 
     fn run(steps: &[(&str, StepStatus)], findings: Vec<Finding>) -> RunData {
         RunData {
@@ -153,6 +158,11 @@ mod tests {
         f.flow = Some("Login".into());
         f.step = Some(2);
         let before = run(&[("Launch app", StepStatus::Passed), ("Tap \"Pay\"", StepStatus::Passed)], vec![f.clone()]);
+        // Found on one of several devices: its test has the device's name before it there.
+        let mut several = run(&[("Launch app", StepStatus::Passed), ("Tap \"Pay\"", StepStatus::Passed)], vec![f.clone()]);
+        several.meta.mode = "devices".into();
+        several.steps.iter_mut().for_each(|s| s.flow = Some("Pixel 9 · Login".into()));
+        assert_eq!(verdict(&f, &several, &run(&[("Tap \"Pay\"", StepStatus::Passed)], vec![])).0, "verified");
         // Gone, and the replay got past that step.
         assert_eq!(
             verdict(&f, &before, &run(&[("Launch app", StepStatus::Passed), ("Tap \"Pay\"", StepStatus::Passed)], vec![])).0,

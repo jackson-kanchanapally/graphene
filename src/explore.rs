@@ -34,6 +34,18 @@ pub struct ExploreOptions {
     pub focus: Vec<String>,
 }
 
+/// What is typed where a password or an e-mail address goes. Nobody has them: the server is right to refuse them.
+const PASSWORD: &str = "Graphene#123";
+const EMAIL: &str = "qa+graphene@example.com";
+
+/// Does this button's (lowercase) name say that it takes something away?
+fn takes_away(label: &str) -> bool {
+    static WORDS: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"\b(remove|delete|take out|clear|empty|discard|reset|cancel|forget|sign ?out|log ?out)\b").unwrap()
+    });
+    WORDS.is_match(label)
+}
+
 fn key_of(e: &Element) -> String {
     // (What is in a field changes when something is typed into it.)
     format!("{}|{}|{}|{}", e.short_class(), e.id, if e.editable { "" } else { e.text.trim() }, e.desc.trim())
@@ -44,10 +56,36 @@ fn kind_of(e: &Element) -> String {
     key_of(e).chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 
+/// The controls of a menu that is on several pages: at least three of a kind in one row or column, each where it was on
+/// another screen. (A wizard's "Back" and "Next" are two, and lead elsewhere on each page.)
+fn menu<'a>(els: &[&'a Element], placed: &HashMap<String, HashSet<(i32, i32)>>) -> Vec<&'a Element> {
+    let spot = |e: &Element| (e.bounds.x1, e.bounds.y1);
+    let known: Vec<&Element> = els
+        .iter()
+        .copied()
+        .filter(|e| e.clickable && !e.editable && placed.get(&kind_of(e)).is_some_and(|at| at.contains(&spot(e))))
+        .collect();
+    let near = |a: i32, b: i32| (a - b).abs() <= 4;
+    known
+        .iter()
+        .copied()
+        .filter(|e| {
+            let of_kind = || known.iter().filter(|o| o.class == e.class);
+            of_kind().filter(|o| near(o.bounds.y1, e.bounds.y1)).count() >= 3
+                || of_kind().filter(|o| near(o.bounds.x1, e.bounds.x1)).count() >= 3
+        })
+        .collect()
+}
+
 /// Explore the app. Exploration is not recorded as a flow: its taps are not a test case.
 pub fn explore(s: &mut Session, o: ExploreOptions) -> ExploreResult {
     let was = std::mem::replace(&mut s.record, false);
+    s.made_up = vec![PASSWORD.into(), EMAIL.into(), s.cfg.explore.sample_text.clone()];
+    s.made_up.retain(|t| t.chars().count() >= 4);
+    // (As they are in an address or a form's body.)
+    s.made_up.extend([EMAIL.replace('+', "%2B").replace('@', "%40"), PASSWORD.replace('#', "%23")]);
     let r = explore_inner(s, o);
+    s.made_up.clear();
     s.record = was;
     r
 }
@@ -72,6 +110,13 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
     let mut tried: HashMap<String, HashSet<String>> = HashMap::new();
     // What was touched on any screen: a menu that is on every page is gone through once, before it is done again.
     let mut touched: HashSet<String> = HashSet::new();
+    // Where the controls touched were, and what they led to: a menu that is on every page is used once, and then to get about.
+    let mut placed: HashMap<String, HashSet<(i32, i32)>> = HashMap::new();
+    let mut leads: HashMap<String, String> = HashMap::new();
+    // How often each known way to another screen was taken again.
+    let mut taken: HashMap<(String, String), usize> = HashMap::new();
+    // Screens seen loading, and how often graphene waited for them.
+    let mut awaited: HashMap<String, usize> = HashMap::new();
     let mut depth_of: HashMap<String, usize> = HashMap::new();
     let mut actions = 0;
     let mut relaunches = 0;
@@ -117,6 +162,16 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
             continue;
         }
         let sig = ui::signature(&els);
+        // A screen that is loading gets the time to finish, and is reported if it does not. (Once more on a later visit:
+        // the answer to an earlier page's call may have replaced it the first time.)
+        if els.iter().any(Element::is_spinner) {
+            let times = awaited.entry(sig.clone()).or_default();
+            *times += 1;
+            if *times <= 2 && !s.await_loading() {
+                continue;
+            }
+            *times = 2;
+        }
         if !seen.iter().any(|m| m.signature == sig) {
             seen.push(MapScreen {
                 platform: platform.clone(),
@@ -150,8 +205,13 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
         candidates.sort_by_key(|e| {
             let l = e.label().to_lowercase();
             let again = touched.contains(&kind_of(e));
-            (!focus.iter().any(|f| l.contains(f.as_str())), again, !e.editable, e.bounds.y1, e.bounds.x1)
+            // (What takes something away comes last: it may take the rest of the screen with it.)
+            (!focus.iter().any(|f| l.contains(f.as_str())), again, takes_away(&l), !e.editable, e.bounds.y1, e.bounds.x1)
         });
+
+        let shown = ui::interesting(&els, screen);
+        let menu = menu(&shown, &placed);
+        candidates.retain(|e| !menu.iter().any(|m| m.bounds == e.bounds && key_of(m) == key_of(e)));
 
         pending.insert(sig.clone(), candidates.len());
         let next = candidates.first().map(|e| (*e).clone());
@@ -159,6 +219,7 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
             Some(e) if depth < o.max_depth => {
                 tried.get_mut(&sig).unwrap().insert(key_of(&e));
                 touched.insert(kind_of(&e));
+                placed.entry(kind_of(&e)).or_default().insert((e.bounds.x1, e.bounds.y1));
                 let shown = if ui::in_view(&e, screen) { None } else { s.device.reveal(&e).ok().flatten() };
                 let (cx, cy) = shown.map_or_else(|| e.touch_point(), |r| r.bounds.center());
                 let point = Selector { point: Some(format!("{cx},{cy}")), ..Default::default() };
@@ -166,12 +227,13 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                 if e.editable {
                     if e.text.trim().is_empty() || e.password {
                         let text = if e.password {
-                            "Graphene#123".to_string()
+                            PASSWORD.to_string()
                         } else if label.to_lowercase().contains("mail") {
-                            "qa+graphene@example.com".into()
+                            EMAIL.into()
                         } else {
                             sample.clone()
                         };
+                        s.aimed = Some(e.clone());
                         s.perform_labeled(
                             &Action::Input { target: Some(point), text: text.clone(), clear: false, enter: false, secret: false },
                             Some(format!(
@@ -185,8 +247,11 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                     }
                     continue;
                 }
+                s.aimed = Some(e.clone());
                 let out = s.perform_labeled(&Action::Tap(point), Some(format!("Tap \"{}\"", crate::util::short(&label, 50))));
                 actions += 1;
+                // (A button without any effect: it has a moment to show one.)
+                s.check_quiet_tap(true);
                 if out.ok {
                     let after = s.hierarchy().map(|h| ui::signature(&h)).unwrap_or_default();
                     let app_alive = s.device.is_running(&s.app.clone()).unwrap_or(true);
@@ -198,6 +263,7 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                             route.insert(after.clone(), r);
                         }
                         depth_of.entry(after.clone()).or_insert(depth + 1);
+                        leads.insert(kind_of(&e), after.clone());
                         edges.entry(sig.clone()).or_default().push((e.clone(), after));
                         stuck = 0;
                     }
@@ -206,8 +272,16 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
             _ => {
                 // Screen exhausted (or too deep). Prefer a known path to a screen with work left.
                 pending.insert(sig.clone(), 0);
-                let route = edges.get(&sig).and_then(|v| v.iter().find(|(_, dest)| pending.get(dest).copied().unwrap_or(1) > 0)).cloned();
+                // (A way that keeps ending somewhere else than it did once is given up.)
+                let work = |by: &Element, dest: &String| {
+                    let often = taken.get(&(sig.clone(), key_of(by))).copied().unwrap_or(0);
+                    *dest != sig && pending.get(dest).copied().unwrap_or(1) > 0 && often < 3
+                };
+                let route = edges.get(&sig).and_then(|v| v.iter().find(|(by, dest)| work(by, dest))).cloned();
+                let by_menu = || menu.iter().find_map(|m| leads.get(&kind_of(m)).filter(|d| work(m, d)).map(|d| ((*m).clone(), d.clone())));
+                let route = route.or_else(by_menu);
                 if let Some((e, _)) = route {
+                    *taken.entry((sig.clone(), key_of(&e))).or_default() += 1;
                     let (cx, cy) = e.touch_point();
                     s.perform_labeled(
                         &Action::Tap(Selector { point: Some(format!("{cx},{cy}")), ..Default::default() }),

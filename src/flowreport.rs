@@ -343,6 +343,8 @@ mod tests {
             ..Default::default()
         };
         let finding = Finding {
+            seen_at: vec![],
+            devices: vec![],
             id: "GF-001".into(),
             title: "Step failed: Tap \"Pay\"".into(),
             severity: Severity::High,

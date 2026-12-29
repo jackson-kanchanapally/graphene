@@ -325,6 +325,41 @@ pub fn mentions_secret_var(s: &str) -> bool {
     false
 }
 
+/// Is this the name of a field for a password? What is typed there is kept nowhere, also when the app does not say that the
+/// field is one. (Whole words, in the languages it is most often labelled in; not "Password hint", nor "PIN code", which is
+/// a postal code in some countries.)
+pub fn is_password_name(name: &str) -> bool {
+    let mut words = String::new();
+    let mut lower = false;
+    for c in name.chars() {
+        if c.is_uppercase() && lower {
+            words.push(' ');
+        }
+        lower = c.is_lowercase();
+        words.extend(if c.is_alphanumeric() { c.to_lowercase().collect::<Vec<_>>() } else { vec![' '] });
+    }
+    let has = |list: &[&str]| words.split_whitespace().any(|w| list.contains(&w));
+    let secret = [
+        "password",
+        "passwords",
+        "passcode",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "cvv",
+        "cvc",
+        "mpin",
+        "passwort",
+        "kennwort",
+        "contraseña",
+        "senha",
+        "wachtwoord",
+        "пароль",
+    ];
+    (has(&secret) || ["密码", "密碼", "パスワード", "비밀번호", "mot de passe"].iter().any(|w| words.contains(w)))
+        && !has(&["hint", "email", "mail", "username", "user"])
+}
+
 /// Keychain service under which graphene looks up variables (macOS).
 pub const KEYCHAIN_SERVICE: &str = "graphene";
 

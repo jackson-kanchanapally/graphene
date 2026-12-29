@@ -149,7 +149,7 @@
     } else if (inView(r) && behind(el, r, s)) {
       r = { x1: r.x1 - ASIDE, y1: r.y1, x2: r.x2 - ASIDE, y2: r.y2 };
     }
-    out.push([text, node === el ? idOf(el) : '', desc, cls, Math.round(r.x1), Math.round(r.y1), Math.round(r.x2), Math.round(r.y2),
+    out.push([text, cls === 'web.BrokenImage' ? el.currentSrc.replace(/^\w+:\/\/[^/]*/, '').split(/[?#]/)[0] : node === el ? idOf(el) : '', desc, cls, Math.round(r.x1), Math.round(r.y1), Math.round(r.x2), Math.round(r.y2),
       flags | (s.inner ? IN_SCROLL : 0), s.depth, checked === undefined ? null : checked]);
     nodes.push(node);
     return true;
@@ -460,8 +460,10 @@
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
   // Get the field with the focus ready for typing. 'done' when the text was put in: pickers have no keys to type.
+  let field = null;
   G.type = (text) => {
     const a = focused();
+    field = a && a.isConnected && (a.isContentEditable || /^(INPUT|TEXTAREA)$/.test(a.tagName)) ? a : null;
     if (a && a.tagName === 'IFRAME') return 'frame';
     if (!a || a === document.body) return '';
     if (a.tagName === 'INPUT' && /^(date|time|datetime-local|month|week|color|range)$/.test(a.type)) {
@@ -470,6 +472,18 @@
     }
     try { if (a.selectionStart === a.selectionEnd && a.value) a.setSelectionRange(a.value.length, a.value.length); } catch (e) { /* e-mail and number fields */ }
     return '';
+  };
+  // Does anything on the page have the focus?
+  G.focus = () => {
+    const a = focused();
+    return a && a.tagName === 'IFRAME' ? 'frame' : !!a && a !== document.body;
+  };
+  // Is what is being typed still going into a field? 'gone': the page took it away, 'left': it has lost the focus.
+  G.typing = () => {
+    const a = focused();
+    if (a && a.tagName === 'IFRAME') return 'frame';
+    if (!field || a && a !== document.body) return '';
+    return field.isConnected ? 'left' : 'gone';
   };
   // Select what the last `n` characters of the field are. False: there is nothing to select in.
   G.erase = (n) => {

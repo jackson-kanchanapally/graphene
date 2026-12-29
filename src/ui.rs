@@ -40,6 +40,12 @@ pub struct Selector {
     pub left_of: Option<Box<Selector>>,
     #[serde(deserialize_with = "nested")]
     pub right_of: Option<Box<Selector>>,
+    /// The one closest to this element, whichever side it is on.
+    #[serde(deserialize_with = "nested")]
+    pub next_to: Option<Box<Selector>>,
+    /// What it says for its name: "Total" says "$12.00" as `Total: $12.00`, or with the amount beside or below it.
+    /// Amounts are compared as numbers.
+    pub says: Option<String>,
     /// `above` … `right_of` go by distance alone, as Maestro's do.
     #[serde(skip)]
     pub by_distance: bool,
@@ -132,10 +138,10 @@ impl Selector {
     }
 
     pub fn describe(&self) -> String {
-        if let Some(a) = &self.any {
-            return format!("\"{a}\"");
-        }
         let mut parts = vec![];
+        if let Some(a) = &self.any {
+            parts.push(format!("\"{a}\""));
+        }
         if let Some(v) = &self.text {
             parts.push(format!("text=\"{v}\""))
         }
@@ -179,6 +185,7 @@ impl Selector {
             ("left of", &self.left_of),
             ("right of", &self.right_of),
             ("inside", &self.child_of),
+            ("next to", &self.next_to),
         ] {
             if let Some(v) = v {
                 parts.push(format!("{word} ({})", v.describe()));
@@ -191,6 +198,9 @@ impl Selector {
         if let Some((w, h, _)) = self.size {
             let n = |v: Option<i32>| v.map_or("any".to_string(), |v| v.to_string());
             parts.push(format!("{}x{}", n(w), n(h)));
+        }
+        if let Some(v) = &self.says {
+            parts.push(format!("saying \"{v}\""));
         }
         if let Some(v) = self.index {
             parts.push(format!("[{v}]"))
@@ -248,6 +258,114 @@ fn mentions(hay: &str, needle: &str) -> bool {
         let (b, a) = (before.next(), after.next());
         !(digit(b) || digit(a) || matches!(b, Some('.' | ',')) && digit(before.next()) || a == Some(',') && digit(after.next()))
     })
+}
+
+/// What follows `name` in a text that has it as a word of its own: ": $24.00" for "Total" in "Total: $24.00", nothing in
+/// "Subtotal $20.00".
+fn after_name(text: &str, name: &str) -> Option<String> {
+    let (text, name) = (fold_ws(text), fold_ws(name));
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let at = text.match_indices(&name).find(|(i, m)| !word(text[..*i].chars().last()) && !word(text[i + m.len()..].chars().next()))?.0;
+    (!name.is_empty()).then(|| text[at + name.len()..].to_string())
+}
+
+/// What the screen says for a name: the rest of the element's own text, or else the texts right beside and below it.
+fn said(e: &Element, name: Option<&str>, els: &[Element], screen: (i32, i32)) -> Vec<String> {
+    let own = |t: &str| match name {
+        Some(n) => after_name(t, n),
+        None => Some(fold_ws(t)),
+    };
+    let trimmed = |t: String| {
+        let t = t.trim_start_matches(|c: char| c.is_whitespace() || ":-–—=(".contains(c));
+        let t = ["is ", "are "].iter().find_map(|w| t.strip_prefix(w)).unwrap_or(t);
+        t.trim_end_matches(|c: char| c.is_whitespace() || ".!)".contains(c)).to_string()
+    };
+    let rest: Vec<String> = [&e.text, &e.desc].into_iter().filter_map(|t| own(t)).map(trimmed).filter(|t| !t.is_empty()).collect();
+    if !rest.is_empty() {
+        return rest;
+    }
+    let (b, h) = (e.bounds, e.bounds.h().max(1));
+    let texts = || els.iter().filter(|x| visible(x, screen) && !x.text.trim().is_empty() && x.bounds != b && !x.bounds.contains(&b));
+    let right = texts().filter(|x| x.bounds.x1 >= b.x2 - 2 && in_line((x.bounds.y1, x.bounds.y2), (b.y1, b.y2)));
+    let under =
+        texts().filter(|x| x.bounds.y1 >= b.y2 - 2 && x.bounds.y1 - b.y2 <= h * 3 / 2 && in_line((x.bounds.x1, x.bounds.x2), (b.x1, b.x2)));
+    let mut out: Vec<String> = vec![];
+    out.extend(right.min_by_key(|x| x.bounds.x1).map(|x| trimmed(fold_ws(&x.text))));
+    out.extend(under.min_by_key(|x| x.bounds.y1).map(|x| trimmed(fold_ws(&x.text))));
+    out
+}
+
+/// A text that is one number with little around it: the number, and what is around it ("$1,200.50" → 1200.5, "$").
+fn amount(t: &str) -> Option<(f64, String)> {
+    let first = t.find(|c: char| c.is_ascii_digit())?;
+    let last = t.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let n = &t[first..last];
+    if !n.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+        return None;
+    }
+    // The decimal point: the last of the two signs, unless it is a comma before each group of three.
+    let decimal = match (n.rfind('.'), n.rfind(',')) {
+        (Some(p), Some(c)) => Some(p.max(c)),
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => (n.len() - c != 4).then_some(c),
+        (None, None) => None,
+    };
+    let plain: String =
+        n.char_indices().filter_map(|(i, c)| if Some(i) == decimal { Some('.') } else { c.is_ascii_digit().then_some(c) }).collect();
+    let around: String = t[..first].chars().chain(t[last..].chars()).filter(|c| !c.is_whitespace()).collect();
+    let (minus, around) = (t[..first].contains(['-', '−']), around.replace(['-', '−'], ""));
+    plain.parse::<f64>().ok().map(|v| (if minus { -v } else { v }, around))
+}
+
+/// Does the screen's value mean the one expected? "12" is "$12.00", and neither "$12.50" nor "12 items".
+fn same_value(shown: &str, wanted: &str) -> bool {
+    let (shown, wanted) = (fold_ws(shown), fold_ws(wanted));
+    if shown == wanted {
+        return true;
+    }
+    match (amount(&shown), amount(&wanted)) {
+        (Some((a, about)), Some((b, around))) => {
+            let bare = around.is_empty() && !about.contains('%') && about.chars().filter(|c| c.is_alphabetic()).count() <= 3;
+            (a - b).abs() < 1e-9 && (around == about || bare)
+        }
+        _ => false,
+    }
+}
+
+/// What the screen has instead, when what a selector names is there and only its value or state is another: `says "$24.00"`,
+/// `is disabled`.
+pub fn other_value(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<String> {
+    let named = Selector { says: None, enabled: None, checked: None, selected: None, ..sel.clone() };
+    if sel.says.is_some() {
+        let name = sel.any.as_deref().or(sel.text.as_deref());
+        let holders = named_in(els, &named, screen);
+        let mut all: Vec<String> = holders.iter().flat_map(|e| said(e, name, els, screen)).collect();
+        all.dedup();
+        all.truncate(3);
+        return (!all.is_empty()).then(|| format!("says {}", all.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" and ")));
+    }
+    let e = *find_all(els, &named, screen).first()?;
+    [
+        (sel.enabled, e.enabled, "enabled", "disabled"),
+        (sel.checked, e.checked.unwrap_or(false), "checked", "not checked"),
+        (sel.selected, e.selected, "selected", "not selected"),
+    ]
+    .into_iter()
+    .find_map(|(want, is, yes, no)| want.filter(|w| *w != is).map(|_| format!("is {}", if is { yes } else { no })))
+}
+
+/// Everything whose text has the selector's name as words of its own, or that it matches otherwise.
+fn named_in<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Vec<&'a Element> {
+    let Some(name) = sel.any.as_deref().or(sel.text.as_deref()) else { return find_all(els, sel, screen) };
+    let has = |e: &Element| after_name(&e.text, name).is_some() || after_name(&e.desc, name).is_some();
+    els.iter().filter(|e| visible(e, screen) && has(e) && fits(e, sel, els, screen)).collect()
+}
+
+/// How far apart two boxes are, and then their middles.
+fn apart(a: &Rect, b: &Rect) -> (i64, i64) {
+    let gap = |a1: i32, a2: i32, b1: i32, b2: i32| i64::from((b1 - a2).max(a1 - b2).max(0)).pow(2);
+    let ((x, y), (ax, ay)) = (a.center(), b.center());
+    (gap(a.x1, a.x2, b.x1, b.x2) + gap(a.y1, a.y2, b.y1, b.y2), i64::from(x - ax).pow(2) + i64::from(y - ay).pow(2))
 }
 
 fn norm(s: &str) -> String {
@@ -333,6 +451,15 @@ fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &[Element], screen: 
         (&sel.right_of, |e, o| e.x1 >= o.x2 || e.x1 > o.x1 && e.x2 > o.x2),
     ];
     let mut placed = false;
+    if let Some(other) = &sel.next_to {
+        placed = true;
+        let anchors = find_all(els, other, screen);
+        // (The name itself, or a card that has both in it, is not beside it.)
+        out.retain(|(_, _, e)| !anchors.iter().any(|a| a.bounds == e.bounds || e.bounds.contains(&a.bounds)));
+        out.retain(|_| !anchors.is_empty());
+        out.sort_by_key(|(_, _, e)| anchors.iter().map(|a| apart(&e.bounds, &a.bounds)).min());
+        out.iter_mut().enumerate().for_each(|(i, o)| o.1 = i as i64);
+    }
     for (i, other, beside) in sides.iter().enumerate().filter_map(|(i, (o, f))| o.as_ref().map(|o| (i, o, f))) {
         placed = true;
         let sideways = i >= 2;
@@ -363,6 +490,13 @@ fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &[Element], screen: 
 
 /// Find matching elements, best first.
 pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> Vec<&'a Element> {
+    if let Some(wanted) = &sel.says {
+        let name = sel.any.as_deref().or(sel.text.as_deref());
+        let named = Selector { says: None, ..sel.clone() };
+        let mut out = named_in(els, &named, screen);
+        out.retain(|e| said(e, name, els, screen).iter().any(|s| same_value(s, wanted)));
+        return out;
+    }
     let vis: Vec<&Element> = els.iter().filter(|e| visible(e, screen)).collect();
     let mut out: Vec<&Element> = if let Some(a) = &sel.any {
         // Exact first, then contains.
@@ -392,12 +526,22 @@ pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> V
             .filter(|e| sel.contains.as_ref().is_none_or(|t| contains_ci(&e.text, t) || contains_ci(&e.desc, t) || contains_ci(&e.id, t)))
             .collect()
     };
+    // ("Pay" is not enabled because a heading that says "Pay" is.)
+    if sel.any.is_some() {
+        let against = |e: &&Element| sel.enabled == Some(true) && !e.enabled || sel.checked == Some(false) && e.checked == Some(true);
+        if out.iter().any(against) {
+            return vec![];
+        }
+    }
     out.retain(|e| fits(e, sel, els, screen));
     // Prefer clickable, then smaller (more specific) elements; keep document order otherwise.
     out.sort_by_key(|e| (!e.clickable && !e.editable, e.bounds.area() / 1000));
     out = by_place(out, sel, els, screen);
-    // (A Maestro selector counts from the top of the screen down.)
-    if sel.index.is_some() && (sel.matches.is_some() || sel.id_matches.is_some()) {
+    // (A Maestro selector counts from the top of the screen down, and so does a person: "the second 'Add'".)
+    if sel.index.is_some() && (sel.matches.is_some() || sel.id_matches.is_some() || sel.any.is_some()) {
+        if sel.any.is_some() && out.iter().any(|e| e.clickable || e.editable) {
+            out.retain(|e| e.clickable || e.editable);
+        }
         out.sort_by_key(|e| (e.bounds.y1, e.bounds.x1));
         out.dedup_by_key(|e| e.bounds);
     }
@@ -409,7 +553,7 @@ pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> V
 
 /// Whether `e` matches the selector as written, not only by containing its shorthand text.
 pub fn exact(e: &Element, sel: &Selector) -> bool {
-    sel.any.as_ref().is_none_or(|a| eq_ci(&e.text, a) || eq_ci(&e.desc, a) || id_matches(&e.id, a))
+    sel.says.is_some() || sel.any.as_ref().is_none_or(|a| eq_ci(&e.text, a) || eq_ci(&e.desc, a) || id_matches(&e.id, a))
 }
 
 /// Everything the screen shows, positions included, to tell when it has stopped changing.
@@ -768,5 +912,30 @@ mod tests {
     fn points() {
         let s = Selector { point: Some("50%,25%".into()), ..Default::default() };
         assert_eq!(s.resolve_point((1000, 2000)), Some((500, 500)));
+    }
+
+    #[test]
+    fn a_value_a_neighbour_and_an_order_choose_the_element() {
+        let at = |text: &str, x: i32, y: i32, clickable: bool| Element {
+            bounds: Rect { x1: x, y1: y, x2: x + 80, y2: y + 30 },
+            ..el(text, "", clickable)
+        };
+        let screen = (400, 800);
+        let els = [
+            at("Lamp", 10, 100, true),
+            at("Add", 200, 100, true),
+            at("Mug", 10, 200, true),
+            at("Add", 200, 200, true),
+            at("Total $24.00", 10, 400, false),
+        ];
+        let find = |s: Selector| find(&els, &s, screen).map(|e| (e.text.clone(), e.bounds.y1));
+        assert_eq!(find(Selector { index: Some(1), ..Selector::any("Add") }), Some(("Add".into(), 200)));
+        let mug = Some(Box::new(Selector::any("Mug")));
+        assert_eq!(find(Selector { next_to: mug, ..Selector::any("Add") }), Some(("Add".into(), 200)));
+        let total = |v: &str| Selector { says: Some(v.into()), ..Selector::any("total") };
+        for (value, shown) in [("24", true), ("$24.00", true), ("12", false), ("24.50", false), ("2", false)] {
+            assert_eq!(find(total(value)).is_some(), shown, "{value}");
+        }
+        assert!(other_value(&els, &total("12"), screen).is_some_and(|v| v.contains("$24.00")));
     }
 }

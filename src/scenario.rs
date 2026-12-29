@@ -49,7 +49,7 @@ impl Compiled {
             .enumerate()
             .map(|(i, c)| match &c.action {
                 Some(a) => format!("{}. {}  →  {}", i + 1, c.text, a.describe()),
-                None => format!("{}. {}  →  (needs AI interpretation)", i + 1, c.text),
+                None => format!("{}. {}  →  (not understood)", i + 1, c.text),
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -121,6 +121,14 @@ const VERBS: &[&str] = &[
     "pause",
     "sleep",
     "screenshot",
+    "see",
+    "tick",
+    "clear",
+    "refresh",
+    "reload",
+    "switch",
+    "log",
+    "login",
 ];
 
 /// Words that begin a step and are also common in a screen's text ("Start date", "Set up", "Back"): no reason to
@@ -147,7 +155,9 @@ fn quoted_bytes(line: &str) -> Vec<bool> {
     for (i, c) in line.char_indices() {
         match q {
             Some(open) if c == open || (open == '“' && c == '”') => q = None,
-            None if c == '"' || c == '“' || (c == '\'' && line[..i].chars().last().is_none_or(|p| !p.is_alphanumeric())) => q = Some(c),
+            None if c == '"' || c == '“' || c == '`' || (c == '\'' && line[..i].chars().last().is_none_or(|p| !p.is_alphanumeric())) => {
+                q = Some(c)
+            }
             _ => {}
         }
         quoted[i..i + c.len_utf8()].fill(q.is_some());
@@ -192,7 +202,7 @@ fn target(s: &str) -> String {
         return c[1].trim().to_string();
     }
     static NOUN: OnceLock<Regex> = OnceLock::new();
-    let re = NOUN.get_or_init(|| Regex::new(r"(?i)^(?:the|a|an)\s+|\s+(?:button|tab|link|icon|option|item|menu|field|text ?box|input|label|text|screen|page|card|toggle|switch|checkbox)$").unwrap());
+    let re = NOUN.get_or_init(|| Regex::new(r"(?i)^(?:the|a|an)\s+|\s+(?:button|tab|link|icon|option|item|menu|field|text ?box|input|label|text|screen|page|card|toggle|switch|(?:check|radio)?\s?box)$").unwrap());
     let quoted = s.trim().starts_with(['"', '\'', '“', '`']);
     let mut t = unquote(s);
     if !quoted {
@@ -203,11 +213,252 @@ fn target(s: &str) -> String {
     unquote(&t)
 }
 
+/// "the Login button" → `Login`, "the second 'Add'" → the second one, "'Add' next to 'Mug'" → that one. `None` when the words
+/// say something about which one is meant that graphene does not know: the test would use another one without a word.
+fn selector(s: &str) -> Option<Selector> {
+    static BESIDE: OnceLock<Regex> = OnceLock::new();
+    let beside = BESIDE.get_or_init(|| {
+        Regex::new(r"(?i)\s+(next to|beside|near|(?:to the )?left of|(?:to the )?right of|above|below|under|underneath|inside)\s+").unwrap()
+    });
+    let s = s.trim();
+    let quoted = quoted_bytes(s);
+    // (Only with quotes: "Stand by me" and "Under 18" are names.)
+    let place = beside.captures_iter(s).find(|c| {
+        let m = c.get(0).unwrap();
+        !quoted[m.start()] && (quoted[..m.start()].contains(&true) || quoted[m.end()..].contains(&true))
+    });
+    let Some(c) = place else { return named(s) };
+    let m = c.get(0).unwrap();
+    let (mut sel, other) = (named(&s[..m.start()])?, Some(Box::new(named(&s[m.end()..])?)));
+    match c[1].to_lowercase().trim_start_matches("to the ") {
+        "left of" => sel.left_of = other,
+        "right of" => sel.right_of = other,
+        "above" => sel.above = other,
+        "below" | "under" | "underneath" => sel.below = other,
+        "inside" => sel.child_of = other,
+        _ => sel.next_to = other,
+    }
+    Some(sel)
+}
+
+/// "first", "2nd", "third"…: the place, counted from 0.
+fn ordinal(w: &str) -> Option<usize> {
+    let w = w.to_lowercase();
+    let words = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+    words.iter().position(|x| *x == w).or_else(|| {
+        let n = ["st", "nd", "rd", "th"].iter().find_map(|e| w.strip_suffix(e))?;
+        n.parse::<usize>().ok()?.checked_sub(1)
+    })
+}
+
+/// A name with what is said around it: nouns ("the message 'Saved'", "'Save' button") add nothing, a place counts, and
+/// anything else is not understood.
+fn named(s: &str) -> Option<Selector> {
+    static NOUNS: OnceLock<Regex> = OnceLock::new();
+    let nouns = NOUNS.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:(?:button|tab|link|icon|option|item|menu|field|text|text ?box|input|label|message|title|heading|toggle|switch|(?:check|radio)?\s?box|row|card|banner|section|product|entry)s?)?\s*(?:(?:on|in)\s+(?:the|this)\s+(?:[\w-]+\s+){0,2}(?:page|screen|app|form|dialog|popup|modal|window))?$",
+        )
+        .unwrap()
+    });
+    let s = s.trim();
+    let quoted = quoted_bytes(s);
+    let mut words = s.split_whitespace();
+    let (first, second) = (words.next()?, words.next());
+    let the = first.eq_ignore_ascii_case("the");
+    let nth = if the { second.and_then(ordinal) } else { ordinal(first) };
+    let Some(open) = quoted.iter().position(|q| *q) else {
+        // "the second Add to cart" is a place; "First name", and "the first name field", are names.
+        let rest = nth.filter(|_| the).map(|n| (n, s.split_whitespace().skip(2).collect::<Vec<_>>().join(" ")));
+        return match rest.filter(|(_, r)| !r.is_empty() && !r.to_lowercase().starts_with("name")) {
+            Some((n, r)) => Some(Selector { index: Some(n), ..Selector::any(&target(&r)) }),
+            None => Some(target(s)).filter(|t| !t.is_empty()).map(|t| Selector::any(&t)),
+        };
+    };
+    // (The closing quote is the first byte after the opening one that is not marked.)
+    let close = (open..s.len()).find(|i| !quoted[*i])?;
+    let end = close + s[close..].chars().next()?.len_utf8();
+    let name = unquote(&s[open..end]);
+    if name.is_empty() || quoted[end..].contains(&true) || !nouns.is_match(s[end..].trim()) {
+        return None;
+    }
+    // Before the name: "the message", "on the second".
+    let telling = ["last", "every", "all", "both", "any", "each", "other", "another", "bottom", "top", "no", "not", "without", "either"];
+    let mut index = None;
+    for w in s[..open].split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()) {
+        if telling.contains(&w.as_str()) {
+            return None;
+        }
+        index = ordinal(&w).or(index);
+    }
+    Some(Selector { index, ..Selector::any(&name) })
+}
+
+/// What "X is Y" checks: a state ("enabled"), or what the screen says for X. `None` when Y is an opinion or an event that
+/// no text on the screen would show ("correct", "added").
+fn is_what(name: &str, value: &str) -> Option<Selector> {
+    let mut sel = selector(name.trim())?;
+    let said = value.trim();
+    let bare = said.to_lowercase();
+    let (not, state) = bare.strip_prefix("not ").map_or((false, bare.as_str()), |r| (true, r));
+    match state {
+        "enabled" | "active" | "clickable" => sel.enabled = Some(!not),
+        "disabled" | "inactive" | "greyed out" | "grayed out" => sel.enabled = Some(not),
+        "checked" | "ticked" | "turned on" | "switched on" | "on" => sel.checked = Some(!not),
+        "unchecked" | "unticked" | "turned off" | "switched off" | "off" => sel.checked = Some(not),
+        "selected" => sel.selected = Some(!not),
+        "unselected" => sel.selected = Some(not),
+        _ => {
+            let quoted = quoted_bytes(said)[0];
+            let words = said.split_whitespace().count();
+            let opinion = [
+                "correct",
+                "right",
+                "ok",
+                "okay",
+                "fine",
+                "good",
+                "valid",
+                "invalid",
+                "done",
+                "wrong",
+                "there",
+                "gone",
+                "same",
+                "different",
+                "present",
+                "visible",
+                "hidden",
+                "shown",
+                "open",
+                "closed",
+                "true",
+                "false",
+            ];
+            let event = ["ed", "ful", "ing", "ly", "ive"].iter().any(|e| state.ends_with(e));
+            if not
+                || !quoted
+                    && (words > 3 || !said.contains(|c: char| c.is_ascii_digit()) && (words > 1 || event || opinion.contains(&state)))
+            {
+                return None;
+            }
+            sel.says = Some(unquote(said));
+        }
+    }
+    Some(sel)
+}
+
 /// "the Colour drop-down" → "Colour".
 fn dropdown(s: &str) -> String {
     static NOUN: OnceLock<Regex> = OnceLock::new();
     let re = NOUN.get_or_init(|| Regex::new(r"(?i)\s+(?:drop-?\s?down|list|select(?:or| box)?|picker|menu)$").unwrap());
     target(&re.replace(s.trim(), ""))
+}
+
+/// A value typed without quotes: something no word would be ("qa@example.com", "42", "${NAME}").
+fn plain_value(v: &str) -> Option<String> {
+    v.contains(|c: char| !c.is_alphabetic()).then(|| v.to_string())
+}
+
+/// The name of one thing, not a goal: quoted, or a few words without "and".
+fn short(s: &str, words: usize) -> bool {
+    quoted_bytes(s).contains(&true)
+        || s.split_whitespace().count() <= words && !s.to_lowercase().contains(" and ") && !s.contains(['>', '/'])
+}
+
+/// One line that says several steps: "tap 'Add' twice", "tap 'A' and 'B'", "verify 'A', 'B' and 'C' are shown".
+fn expand(clause: String) -> Vec<String> {
+    static TIMES: OnceLock<Regex> = OnceLock::new();
+    static LIST: OnceLock<Regex> = OnceLock::new();
+    let times = TIMES.get_or_init(|| {
+        Regex::new(r"(?i)^((?:tap|click|press|hit|swipe|scroll|go back)\b.*?)\s+(once|twice|thrice|(\d+|two|three|four|five|six|seven|eight|nine|ten)\s*(?:times|x))$").unwrap()
+    });
+    let list = LIST.get_or_init(|| {
+        let q = r#"(?:"[^"]+"|'[^']+'|“[^”]+”|`[^`]+`)"#;
+        Regex::new(&format!(
+            r#"(?i)^((?:tap|click|press|select|choose|verify|check|confirm|ensure|assert|expect|make sure|see|i |should|don't)[^'"“`]*)({q}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){q})+)([^'"“`]*)$"#
+        ))
+        .unwrap()
+    });
+    if let Some(c) = times.captures(&clause).filter(|c| !quoted_bytes(&clause)[c.get(2).unwrap().start()]) {
+        let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+        let n = match (c[2].to_lowercase().as_str(), c.get(3)) {
+            ("once", _) => 1,
+            ("twice", _) => 2,
+            ("thrice", _) => 3,
+            (_, Some(n)) => n.as_str().parse().ok().or_else(|| words.iter().position(|w| *w == n.as_str().to_lowercase())).unwrap_or(0),
+            _ => 0,
+        };
+        // (More than that is a mistake, or a test nobody waits for.)
+        if (1..=30).contains(&n) {
+            return vec![c[1].to_string(); n];
+        }
+    }
+    if let Some(c) = list.captures(&clause) {
+        let quoted = quoted_bytes(&c[2]);
+        let (mut texts, mut from) = (vec![], None);
+        for (i, ch) in c[2].char_indices() {
+            match (quoted[i], from) {
+                (true, None) => from = Some(i),
+                (false, Some(f)) => {
+                    texts.push(c[2][f..i + ch.len_utf8()].to_string());
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+        let rest = c[3].trim();
+        if !rest.starts_with("in ") && !rest.starts_with("from ") && !c[1].trim_end().ends_with(" between") {
+            return texts.iter().map(|t| format!("{}{t} {rest}", &c[1]).trim().to_string()).collect();
+        }
+    }
+    vec![clause]
+}
+
+/// How to say a step that was not understood, for the person who wrote it.
+pub fn hint(clause: &str) -> String {
+    let t = clause.trim();
+    let lower = t.to_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("").to_string();
+    let after = |w: &str| t.get(w.len()..).unwrap_or("").trim().trim_start_matches("the ").trim_matches(['"', '\'', '“', '”']).to_string();
+    let has = |w: &str| format!(" {lower} ").contains(&format!(" {w} "));
+    if first.starts_with("log") || first == "sign" {
+        return "one step for each field: enter 'qa@example.com' into Email, enter '${TEST_PASSWORD}' into Password, tap 'Log in'".into();
+    }
+    if has("page") && (has("on") || has("be")) {
+        return "name a text that only that page shows: verify 'Your orders' is shown".into();
+    }
+    if ["enter", "type", "fill", "input", "write", "put", "set"].contains(&first.as_str()) {
+        return "put what to type in quotes: enter 'blue lamp' into Search".into();
+    }
+    if first == "check" && t.split_whitespace().count() <= 4 && !has("is") {
+        let x = after("check");
+        return format!("to look for it: verify '{x}' is shown · to tick it: tap '{x}'");
+    }
+    if ["check", "verify", "confirm", "ensure", "assert", "expect", "make"].contains(&first.as_str()) {
+        return "name the text the screen must show, in quotes: verify 'Total $12.00' is shown".into();
+    }
+    if ["last", "every", "all", "both", "each"].iter().any(|w| has(w)) || t.matches(['"', '\'']).count() > 2 {
+        return "say which one it is: tap the second 'Add to cart' · tap 'Add to cart' next to 'Mug'".into();
+    }
+    if !VERBS.contains(&first.as_str()) && t.split_whitespace().count() <= 4 {
+        return format!("say what to do with it: tap '{t}' · verify '{t}' is shown");
+    }
+    "one action, with the text from the screen in quotes: tap 'Sign in' · enter 'x' into Email · verify 'Welcome' is shown".into()
+}
+
+/// The text with the passwords in it covered: they are typed, and named nowhere.
+pub fn masked(text: &str) -> String {
+    let mut out = text.to_string();
+    for c in compile(text).clauses {
+        if let Some(Action::Input { target: Some(t), text: typed, .. }) = c.action {
+            let secret = [&t.any, &t.text, &t.id, &t.desc].into_iter().flatten().any(|n| crate::util::is_password_name(n));
+            if secret && !typed.is_empty() && !typed.contains("${") {
+                out = out.replace(&c.text, &c.text.replacen(&typed, crate::flow::MASK, 1));
+            }
+        }
+    }
+    out
 }
 
 struct Rule {
@@ -220,6 +471,7 @@ fn rules() -> &'static Vec<Rule> {
     RULES.get_or_init(|| {
         let r = |p: &str, build: fn(&regex_lite::Captures) -> Option<Action>| Rule { re: Regex::new(&format!("(?i)^{p}$")).unwrap(), build };
         let q = r#"("[^"]+"|'[^']+'|“[^”]+”|`[^`]+`)"#;
+        let token = r#"([^\s'"“”`]+)"#;
         vec![
             r(r"(?:open|launch|start|run)\s+(?:the\s+)?app(?:lication)?(?:\s+(?:fresh|freshly|from scratch|with (?:a )?(?:clean|fresh) (?:state|install)))?", |c| Some(Action::Launch { clear_state: c[0].to_lowercase().contains("fresh") || c[0].to_lowercase().contains("clean") || c[0].to_lowercase().contains("scratch") })),
             r(r"(?:close|kill|stop|quit)\s+(?:the\s+)?app(?:lication)?", |_| Some(Action::Stop)),
@@ -240,45 +492,66 @@ fn rules() -> &'static Vec<Rule> {
             r(r"(?:open|visit|go to)\s+(?:the\s+)?(?:deep\s*link|link|url|page|address)\s+(\S*[/:.]\S*)", |c| Some(Action::OpenLink(unquote(&c[1])))),
             r(r"(?:open|visit|go to|navigate to)\s+(https?://\S+|/\S*)", |c| Some(Action::OpenLink(unquote(&c[1])))),
             r(&format!(r"(?:select|choose|pick)\s+(?:the\s+option\s+)?{q}\s+(?:from|in|as|for)\s+(?:the\s+)?(.+)"), |c| Some(crate::flow::select(Selector::any(&dropdown(&c[2])), &unquote(&c[1])))),
-            r(r"(?:hover|move the mouse)\s+(?:over\s+)?(.+)", |c| Some(Action::Hover(Selector::any(&target(&c[1]))))),
+            r(r"(?:hover|move the mouse)\s+(?:over\s+)?(.+)", |c| Some(Action::Hover(selector(&c[1])?))),
             r(r"(?:wait|pause|sleep)(?:\s+for)?\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?)?", |c| {
                 let n: f64 = c[1].parse().ok()?;
                 let ms = if c.get(2).is_some_and(|u| u.as_str().starts_with('m')) { n } else { n * 1000.0 };
                 Some(Action::Wait(ms as u64))
             }),
-            r(r"wait\s+(?:for|until)\s+(.+?)(?:\s+(?:is|are|to be|to)\s+(?:shown|visible|displayed|present|appears?|loaded))?(?:\s+(?:appears?|shows?|loads?))?", |c| Some(Action::WaitFor { target: Selector::any(&target(&c[1])), timeout: Some(15000) })),
+            r(r"wait\s+(?:for|until)\s+(.+?)(?:\s+(?:is|are|to be|to)\s+(?:shown|visible|displayed|present|appears?|loaded))?(?:\s+(?:appears?|shows?|loads?))?", |c| Some(Action::WaitFor { target: selector(&c[1])?, timeout: Some(15000) })),
             // Input: enter "x" in/into the Email field
-            r(&format!(r"(?:enter|type|input|write|put)\s+{q}\s+(?:in|into|on|in the|for)\s+(.+)"), |c| Some(Action::Input { target: Some(Selector::any(&target(c[2].trim_start_matches("the ")))), text: unquote(&c[1]), clear: true, enter: false, secret: false })),
+            r(&format!(r"(?:enter|type|input|write|put)\s+{q}\s+(?:in|into|on|in the|for)\s+(.+)"), |c| Some(Action::Input { target: Some(selector(c[2].trim_start_matches("the "))?), text: unquote(&c[1]), clear: true, enter: false, secret: false })),
             // fill the Email field with "x" / set Email to "x"
-            r(&format!(r"(?:fill(?:\s+in)?|set|populate|enter)\s+(.+?)\s+(?:with|to|as)\s+{q}"), |c| Some(Action::Input { target: Some(Selector::any(&target(&c[1]))), text: unquote(&c[2]), clear: true, enter: false, secret: false })),
+            r(&format!(r"(?:fill(?:\s+in)?|set|populate|enter)\s+(.+?)\s+(?:with|to|as)\s+{q}"), |c| Some(Action::Input { target: Some(selector(&c[1])?), text: unquote(&c[2]), clear: true, enter: false, secret: false })),
+            // The same with a value that can only be one: "enter qa@example.com into Email". ("enter details into the form" is not.)
+            r(&format!(r"(?:enter|type|input|write|put)\s+{token}\s+(?:in|into|on|for)\s+(.+)"), |c| Some(Action::Input { target: Some(selector(c[2].trim_start_matches("the "))?), text: plain_value(&c[1])?, clear: true, enter: false, secret: false })),
+            r(&format!(r"(?:fill(?:\s+in)?|populate)\s+(.+?)\s+(?:with|as)\s+{token}"), |c| Some(Action::Input { target: Some(selector(&c[1])?), text: plain_value(&c[2])?, clear: true, enter: false, secret: false })),
+            r(&format!(r"(?:clear|empty)\s+(?:the\s+)?(?:{q}(?:\s+(?:field|box|input))?|(.+?)\s+(?:field|box|input))"), |c| Some(Action::Input { target: Some(Selector::any(&unquote(c.get(1).or(c.get(2))?.as_str()))), text: String::new(), clear: true, enter: false, secret: false })),
+            r(r"(?:refresh|reload)(?:\s+(?:the\s+)?(?:page|screen|app|browser))?", |_| Some(Action::Press(Key::Reload))),
             r(&format!(r"(?:enter|type|input|write)\s+{q}"), |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: false, secret: false })),
+            r(&format!(r"search\s+{q}"), |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: true, secret: false })),
             r(r"(?:search\s+for)\s+(.+)", |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: true, secret: false })),
             r(r"scroll\s+(?:down\s+|up\s+)?(?:to|until)\s+(?:you\s+see\s+)?(.+?)(?:\s+(?:is\s+)?(?:visible|shown|appears))?", |c| {
                 let dir = if c[0].to_lowercase().contains(" up ") { Dir::Down } else { Dir::Up };
-                Some(Action::ScrollTo { target: Selector::any(&target(&c[1])), dir, max: 12 })
+                Some(Action::ScrollTo { target: selector(&c[1])?, dir, max: 12 })
             }),
             r(r"scroll\s+(up|down|left|right)(?:\s+(?:a bit|once|the (?:page|list|screen)))?", |c| Some(Action::Swipe(match c[1].to_lowercase().as_str() { "down" => Dir::Up, "up" => Dir::Down, "left" => Dir::Right, _ => Dir::Left }))),
-            r(r"swipe\s+(up|down|left|right)(?:\s+on\s+.+)?", |c| Some(Action::Swipe(Dir::parse(&c[1]).ok()?))),
-            r(r"(?:long[\s-]?press|press\s+and\s+hold|tap\s+and\s+hold)\s+(?:on\s+)?(.+)", |c| Some(Action::LongPress(Selector::any(&target(&c[1]))))),
+            r(r"swipe\s+(up|down|left|right)(?:\s+on\s+(?:the\s+)?(?:screen|page))?", |c| Some(Action::Swipe(Dir::parse(&c[1]).ok()?))),
+            r(r"swipe\s+(up|down|left|right)\s+(?:on|from)\s+(.+)", |c| Some(Action::SwipeFrom { from: selector(&c[2])?, dir: Dir::parse(&c[1]).ok()?, ms: 300 })),
+            r(r"(?:long[\s-]?press|press\s+and\s+hold|tap\s+and\s+hold)\s+(?:on\s+)?(.+)", |c| Some(Action::LongPress(selector(&c[1])?))),
             r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)\s+(?:that\s+)?(?:the\s+)?(?:api|request|call|endpoint)\s+(?:to\s+)?(\S+)\s+(?:returns|responds with|gives|is)\s+(\d{3})", |c| Some(Action::ExpectApi { url_contains: unquote(&c[1]), method: None, status: c[2].parse().ok(), timeout: None })),
             r(r"(?:verify|check|confirm|ensure|assert|make sure)\s+(?:that\s+)?(?:there\s+(?:are|is)\s+)?no\s+(?:errors?|ui issues?|issues?|problems?|crash(?:es)?)(?:\s+(?:are|is)\s+(?:shown|visible|displayed))?(?:\s+on\s+(?:the\s+)?screen)?", |_| Some(Action::CheckUi)),
             // negative assertion
-            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)?\s*(?:that\s+)?(.+?)\s+(?:is not|isn't|are not|aren't|should not be|shouldn't be|does not|doesn't)\s+(?:shown|visible|displayed|present|appear)(?:\s+anymore)?", |c| Some(Action::AssertNotVisible { target: Selector::any(&target(&c[1])), timeout: Some(5000) })),
-            r(r"(?:verify|check|confirm|ensure|make sure)\s+(?:that\s+)?(?:i\s+)?(?:don't|do not|cannot|can't)\s+see\s+(.+)", |c| Some(Action::AssertNotVisible { target: Selector::any(&target(&c[1])), timeout: Some(5000) })),
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)?\s*(?:that\s+)?(.+?)\s+(?:is not|isn't|are not|aren't|should not be|shouldn't be|does not|doesn't)\s+(?:shown|visible|displayed|present|appear)(?:\s+anymore)?", |c| Some(Action::AssertNotVisible { target: selector(&c[1])?, timeout: Some(5000) })),
+            r(r"(?:verify|check|confirm|ensure|make sure)\s+(?:that\s+)?(?:i\s+)?(?:don't|do not|cannot|can't|no longer)\s+see\s+(.+)", |c| Some(Action::AssertNotVisible { target: selector(&c[1])?, timeout: Some(5000) })),
+            r(r"(?:i\s+)?(?:don't|do not|cannot|can't|should not|shouldn't|should no longer|no longer)\s+see\s+(.+)", |c| Some(Action::AssertNotVisible { target: selector(&c[1])?, timeout: Some(5000) })),
             // positive assertion
-            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)\s+(?:that\s+)?(?:the\s+)?(?:screen|page|app)\s+(?:shows|displays|contains)\s+(.+)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
-            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)?\s*(?:that\s+)?(.+?)\s+(?:is|are|should be|gets|get)\s+(?:shown|visible|displayed|present|appears?|on (?:the )?screen)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
-            r(r"(?:verify|check|confirm|ensure|make sure)\s+(?:that\s+)?(?:i\s+)?(?:can\s+)?see\s+(.+)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
-            r(r"(?:i\s+)?should\s+see\s+(.+)", |c| Some(Action::AssertVisible { target: Selector::any(&target(&c[1])), timeout: Some(10000) })),
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)\s+(?:that\s+)?(?:the\s+)?(?:screen|page|app)\s+(?:shows|displays|contains)\s+(.+)", |c| Some(Action::AssertVisible { target: selector(&c[1])?, timeout: Some(10000) })),
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)?\s*(?:that\s+)?(.+?)\s+(?:is|are|should be|gets|get)\s+(?:shown|visible|displayed|present|appears?|on (?:the )?screen)", |c| Some(Action::AssertVisible { target: selector(&c[1])?, timeout: Some(10000) })),
+            r(r"(?:verify|check|confirm|ensure|make sure)\s+(?:that\s+)?(?:i\s+)?(?:can\s+)?see\s+(.+)", |c| Some(Action::AssertVisible { target: selector(&c[1])?, timeout: Some(10000) })),
+            r(r"(?:i\s+)?should\s+see\s+(.+)", |c| Some(Action::AssertVisible { target: selector(&c[1])?, timeout: Some(10000) })),
             r(&format!(r"(?:verify|check|expect|assert)\s+{q}"), |c| Some(Action::AssertVisible { target: Selector::any(&unquote(&c[1])), timeout: Some(10000) })),
+            // "check the total is $12.00", "the cart shows 1 item", "make sure Pay is disabled"
+            r(r"(?:verify|check|confirm|ensure|assert|expect|make sure)\s+(?:that\s+|if\s+|whether\s+)?(.+?)\s+(?:is|are|equals?|=|==|shows?|says?|reads?|displays?|to be|should be|should say|should show)\s+(.+)", |c| Some(Action::AssertVisible { target: is_what(&c[1], &c[2])?, timeout: Some(10000) })),
+            r(r"(.+?)\s+(?:should be|should say|should show|should equal)\s+(.+)", |c| Some(Action::AssertVisible { target: is_what(&c[1], &c[2])?, timeout: Some(10000) })),
+            r(r"(?:i\s+)?(?:can\s+)?see\s+(.+)", |c| Some(Action::AssertVisible { target: selector(&c[1]).filter(|_| short(&c[1], 5))?, timeout: Some(10000) })),
+            // A text as the screen has it ("verify Thank you"). In small letters it is more often a goal: "verify login works".
+            r(r"(?:verify|confirm|assert|expect)\s+(.+)", |c| {
+                let text = c[1].starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit()) && short(&c[1], 5);
+                Some(Action::AssertVisible { target: selector(&c[1]).filter(|_| text)?, timeout: Some(10000) })
+            }),
+            // "check" with a box is a tap on it. "check total" is neither a tap nor sure to be a check: see `hint`.
+            r(r"(?:tick|check)\s+(?:on\s+)?(.+?\s+(?:check|tick)?\s?box)", |c| Some(Action::Tap(selector(&c[1])?))),
+            r(r"tick\s+(.+)", |c| Some(Action::Tap(selector(&c[1]).filter(|_| short(&c[1], 5))?))),
+            r(r"(?:go|navigate|switch)\s+to\s+(.+)", |c| Some(Action::Tap(selector(&c[1]).filter(|_| short(&c[1], 4))?))),
             // Taps last: they are the most permissive.
-            r(r"(?:tap|click|press|select|choose|hit|open|toggle|check)\s+(?:on\s+)?(.+)", |c| {
-                let t = target(&c[1]);
+            r(r"(?:tap|click|press|select|choose|hit|open|toggle)\s+(?:on\s+)?(.+)", |c| {
                 // Avoid swallowing descriptive goals like "open the app and log in".
-                if t.split_whitespace().count() > 5 && !c[1].trim_start().starts_with(['"', '\'', '“']) {
+                let goal = c[0].to_lowercase().starts_with("open") && c[1].to_lowercase().contains(" and ");
+                if !quoted_bytes(&c[1]).contains(&true) && (goal || target(&c[1]).split_whitespace().count() > 5) {
                     return None;
                 }
-                Some(Action::Tap(Selector::any(&t)))
+                Some(Action::Tap(selector(&c[1])?))
             }),
         ]
     })
@@ -324,7 +597,7 @@ pub fn compile_clause(text: &str) -> Option<Action> {
 }
 
 pub fn compile(text: &str) -> Compiled {
-    Compiled { clauses: split(text).into_iter().map(|t| Clause { action: compile_clause(&t), text: t }).collect() }
+    Compiled { clauses: split(text).into_iter().flat_map(expand).map(|t| Clause { action: compile_clause(&t), text: t }).collect() }
 }
 
 /// Front matter for scenario files: `# Title`, `Feature: X` (or `Module:`), `Scenario: Y`, and the test-case lines
@@ -537,5 +810,57 @@ mod tests {
         assert_eq!(crate::flow::parse_flow(&block("### 3. Write a YAML flow", "yaml"), None).unwrap().steps.len(), 6);
         let taps = format!("steps:\n{}", block("**Choosing an element.**", "yaml"));
         assert_eq!(crate::flow::parse_flow(&taps, None).unwrap().steps.len(), 3);
+    }
+
+    #[test]
+    fn everyday_phrases_do_what_they_say_or_are_refused() {
+        // (What a phrase does, or "" for one that is refused.)
+        let cases = [
+            ("check total is 12", "Verify \"total\" says \"12\""),
+            ("check that total is $12.00", "Verify \"total\" says \"$12.00\""),
+            ("verify cart shows 1 item", "Verify \"cart\" says \"1 item\""),
+            ("check if the cart is empty", "Verify \"cart\" says \"empty\""),
+            ("check that 'Total $12.00' is shown", "Verify \"Total $12.00\" is visible"),
+            ("check total", ""),
+            ("check the terms box", "Tap \"terms\""),
+            ("make sure i see Thank you", "Verify \"Thank you\" is visible"),
+            ("should see Thank you", "Verify \"Thank you\" is visible"),
+            ("see Thank you", "Verify \"Thank you\" is visible"),
+            ("don't see Error", "Verify \"Error\" is not visible"),
+            ("i should be on the cart page", ""),
+            ("click mug then add to cart", ""),
+            ("tap Add to cart twice", "Tap \"Add to cart\" | Tap \"Add to cart\""),
+            ("tap 'Add to cart' 2 times", "Tap \"Add to cart\" | Tap \"Add to cart\""),
+            ("tap the second 'Add to cart'", "Tap \"Add to cart\" [1]"),
+            ("tap 'Add to cart' next to 'Mug'", "Tap \"Add to cart\" next to (\"Mug\")"),
+            ("go to cart", "Tap \"cart\""),
+            ("go to the Orders page", "Tap \"Orders\""),
+            ("enter dan@example.com into Email", "Type \"dan@example.com\" into \"Email\""),
+            ("fill Email with 'dan@example.com'", "Type \"dan@example.com\" into \"Email\""),
+            ("set Email to 'dan@example.com'", "Type \"dan@example.com\" into \"Email\""),
+            ("login with 'dan@example.com' and 'open-sesame'", ""),
+            ("clear the Search field", "Clear \"Search\""),
+            ("scroll down until Terms", "Scroll to \"Terms\""),
+            ("wait until 'Thank you' appears", "Wait for \"Thank you\""),
+            ("refresh the page", "Reload"),
+        ];
+        for (words, does) in cases {
+            let c = compile(words);
+            let done: Vec<String> = c.actions().iter().map(Action::describe).collect();
+            if does.is_empty() {
+                assert!(!c.complete(), "{words}: {done:?}");
+                assert!(c.unresolved().iter().all(|u| !hint(u).is_empty()), "{words}");
+            } else {
+                assert!(c.complete(), "{words} was not understood");
+                assert_eq!(done.join(" | "), does, "{words}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_in_the_words_is_covered() {
+        assert!(!masked("tap Sign in, enter 'open-sesame' into Password, tap 'Go'").contains("sesame"));
+        assert_eq!(masked("enter 'lamp' into Search"), "enter 'lamp' into Search");
+        assert_eq!(masked("enter '${SHOP_PASSWORD}' into Password"), "enter '${SHOP_PASSWORD}' into Password");
     }
 }

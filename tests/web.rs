@@ -835,6 +835,105 @@ fn personal_data_in_failed_calls_is_not_saved() {
     assert!(!all.iter().any(|(_, t)| t.contains("hunter-22") || t.contains("abcdefghij")));
 }
 
+/// A folder of its own with this page as the app, or nothing when no browser is installed.
+fn page(name: &str, html: &str) -> Option<PathBuf> {
+    let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shop-{name}")));
+    let dir = shop(name)?;
+    std::fs::remove_dir_all(dir.join("flows")).unwrap();
+    std::fs::create_dir_all(dir.join("flows")).unwrap();
+    std::fs::write(dir.join("index.html"), format!("<!doctype html><meta name=viewport content='width=device-width'>{html}")).unwrap();
+    Some(dir)
+}
+
+#[test]
+fn everyday_words_test_what_they_say_and_a_password_stays_out_of_the_files() {
+    let html = "<title>Shop</title><h1>Shop</h1><p id=t>Total $0.00</p>\
+        <ul><li>Lamp <button onclick=add(40)>Add</button></li><li>Mug <button onclick=add(12)>Add</button></li></ul>\
+        <label>Password <input type=password id=p></label><button onclick=\"r.textContent=p.value.length>3?'Welcome back':'Wrong'\">Go</button>\
+        <p id=r></p><script>let n=0;function add(x){n+=x;t.textContent='Total $'+n+'.00'}</script>";
+    let Some(dir) = page("words", html) else { return };
+    let (code, text) = graphene(&dir, &["test", "tap the second 'Add', check total is 12, tap 'Add' next to 'Lamp', check total is 52"]);
+    assert_eq!(code, 0, "{text}");
+    // The value is wrong, not the test: the app is to blame, and the value that is there is named.
+    let (code, text) = graphene(&dir, &["test", "tap 'Add' next to 'Mug' twice, check total is 12"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(
+        text.contains("\"total\" says \"$24.00\"") && text.contains(" high, app: ") && !text.contains("test is most likely wrong"),
+        "{text}"
+    );
+    // What is not understood is not guessed at: nothing is tested.
+    let runs = || std::fs::read_dir(dir.join(".graphene/runs")).unwrap().count();
+    let before = runs();
+    let (code, text) = graphene(&dir, &["test", "check total, tap Go"]);
+    assert!(code == 2 && text.contains("nothing was tested") && text.contains("verify 'total' is shown"), "{text}");
+    assert_eq!(runs(), before);
+
+    let words = "enter 'zebra-4711' into Password, tap Go, verify 'Welcome back' is shown";
+    let (code, text) = graphene(&dir, &["test", words, "--save", "--pdf"]);
+    assert!(code == 0 && !text.contains("zebra"), "{text}");
+    let typed = ["enter zebra-4711 into Password", "SHOP_LOGIN", "tap Go", "check 'Welcome back' is shown", "done", "Sign in", "", "n"];
+    let (_, text) = graphene_typing(&dir, &["new", "--headless"], &typed);
+    assert!(text.contains("Type \"${SHOP_LOGIN}\" into \"Password\"") && !text.contains("zebra"), "{text}");
+    for f in files_in(&dir) {
+        let bytes = std::fs::read(&f).unwrap();
+        assert!(!bytes.windows(5).any(|w| w == b"zebra"), "the password is in {}", f.display());
+    }
+}
+
+#[test]
+fn several_browsers_report_an_issue_once_and_a_test_that_could_not_run_is_named() {
+    let html = "<title>Shop</title><h1>Shop</h1><button style=padding:14px onclick='nowhere.near()'>Reviews</button>";
+    let Some(dir) = page("browsers", html) else { return };
+    std::fs::write(dir.join("flows/reviews.yaml"), "name: Reviews\nsteps:\n  - launch\n  - tap: Reviews\n  - assert_visible: Shop\n")
+        .unwrap();
+    let broken = "name: Sign in\nsteps:\n  - launch\n  - input: {into: Email, text: \"${GRAPHENE_TEST_NOT_SET}\"}\n";
+    std::fs::write(dir.join("flows/broken.yaml"), broken).unwrap();
+    let (code, text) = graphene(&dir, &["run", "all", "-d", "chrome,chrome-phone"]);
+    assert_ne!(code, 0, "{text}");
+    let after = text.split("Findings").last().unwrap();
+    assert_eq!(after.matches("JavaScript error").count(), 1, "{text}");
+    assert!(
+        text.contains("Could not be run (1)") && text.contains("Sign in: ") && text.contains("GRAPHENE_TEST_NOT_SET is not set"),
+        "{text}"
+    );
+    let data = newest_run(&dir);
+    assert_eq!(data["findings"].as_array().unwrap().len(), 1, "{data}");
+    let id = data["findings"][0]["id"].as_str().unwrap().to_string();
+
+    // As often as it is asked, and with the same number.
+    for _ in 0..2 {
+        let (_, text) = graphene(&dir, &["verify", &id, "-d", "chrome"]);
+        assert!(text.contains(&format!("{id} is still there")), "{text}");
+    }
+    let page = std::fs::read_to_string(dir.join("index.html")).unwrap();
+    std::fs::write(dir.join("index.html"), page.replace("nowhere.near()", "this.textContent=\"No reviews\"")).unwrap();
+    let (code, text) = graphene(&dir, &["verify", &id, "-d", "chrome"]);
+    assert!(code == 0 && !text.contains("still there"), "{text}");
+}
+
+#[test]
+fn a_page_that_goes_away_loads_for_ever_or_does_nothing_is_told_apart() {
+    // The answer to an earlier call replaces the page while the field is typed into: nothing more is typed into the page.
+    let html = "<title>Shop</title><main id=m><h1>Your cart</h1><label>Coupon <input oninput=\"m.innerHTML='<h1>Your orders</h1><div \
+        style=width:900px>A-1</div>'\"></label></main>";
+    let Some(dir) = page("late", html) else { return };
+    let (code, text) = graphene(&dir, &["test", "enter 'two words more' into Coupon", "-d", "chrome-phone"]);
+    assert!(code == 1 && text.contains("the page took the field away"), "{text}");
+    assert!(!text.contains("Blank screen"), "{text}");
+
+    let html = "<title>Shop</title><style>@keyframes s{to{transform:rotate(1turn)}}button{padding:14px}.spin{width:28px;height:28px;border:4px solid;\
+        border-top-color:red;border-radius:50%;animation:s 1s linear infinite}</style><h1 id=h>Shop</h1><main id=m><input aria-label=Name>\
+        <button onclick=\"m.innerHTML=''\">Remove everything</button><button onclick=\"document.title\">Like</button>\
+        <button onclick=\"h.textContent='Wishlist';m.innerHTML='<div class=spin role=progressbar></div>'\">Wishlist</button></main>";
+    let Some(dir) = page("dead", html) else { return };
+    let (_, text) = graphene(&dir, &["explore", "--max-actions", "6"]);
+    assert!(text.contains("Nothing happened after tapping \"Like\""), "{text}");
+    assert!(text.contains("Still loading after") && !text.contains("Blank screen"), "{text}");
+    // At the end of a test, too.
+    let (_, text) = graphene(&dir, &["test", "tap Wishlist"]);
+    assert!(text.contains("Still loading after"), "{text}");
+}
+
 #[test]
 fn only_what_failed_is_run_again_until_it_passes() {
     let Some(dir) = shop("failed") else { return };

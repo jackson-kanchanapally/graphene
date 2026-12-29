@@ -283,6 +283,8 @@ pub enum Key {
     Power,
     VolumeUp,
     VolumeDown,
+    /// Load the web page again; on a phone, pull the screen down as a person would.
+    Reload,
     /// A key of an Android TV remote: its key code.
     Remote(u16),
 }
@@ -328,10 +330,11 @@ impl Key {
             "power" => Key::Power,
             "volume up" => Key::VolumeUp,
             "volume down" => Key::VolumeDown,
+            "reload" | "refresh" => Key::Reload,
             _ => match REMOTE.iter().find(|(k, _)| *k == n) {
                 Some((_, code)) => Key::Remote(*code),
                 None => bail!(
-                    "unknown key `{name}` (back, home, enter, backspace, tab, escape, arrow up, lock, power, volume up, volume down, remote …)"
+                    "unknown key `{name}` (back, home, enter, backspace, tab, escape, arrow up, lock, power, volume up, volume down, reload, remote …)"
                 ),
             },
         })
@@ -349,6 +352,7 @@ impl Key {
             Key::Power => "Power",
             Key::VolumeUp => "Volume up",
             Key::VolumeDown => "Volume down",
+            Key::Reload => "Reload",
             Key::Remote(c) => REMOTE.iter().find(|(_, code)| code == c).map_or("remote key", |(n, _)| n),
         }
     }
@@ -429,6 +433,10 @@ pub trait Device: Send {
     /// gliding on. `false` when this device can't.
     fn drag(&mut self, _from: (i32, i32), _to: (i32, i32)) -> Result<bool> {
         Ok(false)
+    }
+    /// Would what is typed now go into a field? `true` where the device can't tell.
+    fn field_has_focus(&mut self) -> Result<bool> {
+        Ok(true)
     }
     /// Bring an element that was read last into view, where an app has more of the page than it shows (the web).
     /// `None` where elements have to be scrolled to.
@@ -559,16 +567,36 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 }
 
 fn list(ios_physical: bool) -> Vec<DeviceInfo> {
-    let mut v = android::list().unwrap_or_default();
-    v.extend(ios::list(ios_physical).unwrap_or_default());
-    v.extend(web::list());
-    v
+    // (Side by side: each may wait for a tool that is slow to answer.)
+    std::thread::scope(|s| {
+        let android = s.spawn(|| android::list().unwrap_or_default());
+        let ios = s.spawn(move || ios::list(ios_physical).unwrap_or_default());
+        let web = web::list();
+        let mut v = android.join().unwrap_or_default();
+        v.extend(ios.join().unwrap_or_default());
+        v.extend(web);
+        v
+    })
+}
+
+/// The devices a test may mean by `names` (none: any): only the browsers, when that is all it can be, so that a test of a
+/// web app does not wait for the tools of phones.
+pub fn list_for(cfg: &Config, platform: Option<Platform>, names: &[&str]) -> Vec<DeviceInfo> {
+    let only_web = cfg.app.web.is_some() && cfg.app.android.is_none() && cfg.app.ios.is_none();
+    let browsers = web::list();
+    let named = |w: &&str| browsers.iter().any(|b| b.id.eq_ignore_ascii_case(w) || b.name.eq_ignore_ascii_case(w));
+    let web = platform == Some(Platform::Web) || platform.is_none() && if names.is_empty() { only_web } else { names.iter().all(named) };
+    if web { browsers } else { list_devices() }
 }
 
 /// The devices that fit, best first, and whether one was named (a named device is never swapped for another).
 fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) -> Result<(Vec<DeviceInfo>, bool)> {
     let only_web = cfg.app.web.is_some() && cfg.app.android.is_none() && cfg.app.ios.is_none();
-    let platform = platform.or(cfg.platform).or(only_web.then_some(Platform::Web));
+    // (A browser named is one, whatever else the project tests: phones need not be asked for.)
+    let named = device.map(|d| d.split('#').next().unwrap_or(d));
+    let browser = named.is_some_and(|n| web::list().iter().any(|b| b.id.eq_ignore_ascii_case(n) || b.name.eq_ignore_ascii_case(n)));
+    let platform =
+        platform.or(browser.then_some(Platform::Web)).or(cfg.platform).or((only_web && named.is_none()).then_some(Platform::Web));
     // (`chrome#2`: one of several copies of a browser that share out the flows.)
     let (wanted, copy) = match device.and_then(|d| d.split_once('#')) {
         Some((d, n)) if n.parse::<u16>().is_ok() => (Some(d.to_string()), Some(n)),
@@ -613,8 +641,16 @@ fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) ->
         );
     }
     if picks.is_empty() {
-        let list: Vec<String> = devices.iter().map(|d| format!("{} ({}, {})", d.id, d.platform, d.name)).collect();
-        bail!("no matching device for platform={platform:?} device={wanted:?}. Available: {}", list.join(", "));
+        let fits: Vec<&DeviceInfo> = devices.iter().filter(|d| platform.is_none_or(|p| d.platform == p)).collect();
+        let shown = if fits.is_empty() { devices.iter().collect() } else { fits };
+        let list: Vec<String> = shown.iter().map(|d| format!("  {} ({}): {}", d.name, d.platform, d.id)).collect();
+        let what = match (&wanted, platform) {
+            (Some(w), Some(p)) => format!("there is no {p} device called \"{w}\" that is running"),
+            (Some(w), None) => format!("there is no device called \"{w}\" that is running"),
+            (None, Some(p)) => format!("no {p} device is running"),
+            (None, None) => "none of the running devices is one this project has an app for".into(),
+        };
+        bail!("{what}. There are:\n{}\nName one of them with -d, by its name or its id.", list.join("\n"));
     }
     Ok((picks, device.is_some()))
 }

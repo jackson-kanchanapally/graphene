@@ -505,6 +505,13 @@ fn near(p: &std::path::Path) -> String {
 fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Value>) -> Result<i32> {
     let busy = term::busy("Writing the results");
     let data = s.finish()?;
+    let mut flows = flows;
+    for f in &mut flows {
+        if let Some(r) = data.meta.flow_runs.iter().find(|r| r.serious > 0 && f["name"] == r.name.as_str()) {
+            f["passed"] = json!(false);
+            f["serious_findings"] = json!(r.serious);
+        }
+    }
     let pdf = if o.pdf {
         Some(report::build(cfg, report::ReportInput { data: &data, run_dir: &s.dir, feature: o.feature.as_deref() }, None)?)
     } else {
@@ -565,7 +572,7 @@ fn run_queue(
             }
             Err(e) => {
                 eprintln!("✗ {}: {e:#}", item.file.display());
-                s.meta.errors.push(format!("{}: {e:#}", item.file.display()));
+                s.could_not_run(&item.file, &format!("{e:#}"));
                 results.push(json!({"name": item.file.display().to_string(), "passed": false, "error": format!("{e:#}")}));
             }
         }
@@ -596,6 +603,8 @@ fn print_summary(
         let out = json!({
             "status": data.meta.status,
             "errors": data.meta.errors,
+            "not_run": data.meta.not_started,
+            "why": data.why(),
             "run_dir": dir,
             "workbook": book,
             "analysis": analysis::run_text(dir).ok(),
@@ -629,6 +638,10 @@ fn print_summary(
     let tests = test_names(data);
     let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let ran = if tests.is_empty() { String::new() } else { format!("{}, ", count(tests.len(), "test")) };
+    let ran = match data.meta.not_started.len() {
+        0 => ran,
+        n => format!("{ran}{n} could not be run, "),
+    };
     if p.on() {
         let status = if util::stopping() { "stopped" } else { data.meta.status.as_str() };
         let (role, _, words) = term::status(status);
@@ -648,6 +661,11 @@ fn print_summary(
             data.meta.duration_ms as f64 / 1000.0
         );
     }
+    if let Some(w) = data.why() {
+        term::gap();
+        eprintln!("{w}");
+    }
+    print_not_started(data);
     if util::stopping() {
         term::gap();
         eprintln!("Not a result: {}.", data.meta.errors.join("; "));
@@ -685,6 +703,21 @@ fn print_summary(
         eprintln!("  {} {}", p.muted(&format!("{:<14}", "Failed, again")), p.accent("graphene run --failed"));
     }
     next_steps(&data.findings, book, dir, pdf);
+}
+
+/// The tests that could not be run, by name and why: "ERROR" alone says neither.
+pub(crate) fn print_not_started(data: &RunData) {
+    let tests = &data.meta.not_started;
+    if !tests.is_empty() {
+        eprintln!("\nCould not be run ({}):", tests.len());
+        for t in tests {
+            eprintln!("  ✗ {}: {}", t.name, t.error.replace('\n', "\n      "));
+        }
+    }
+    // (What went wrong with no test to name: a device, a variant.)
+    for e in data.meta.errors.iter().filter(|e| !tests.iter().any(|t| e.contains(&t.error)) && !util::stopping()) {
+        eprintln!("  ✗ {e}");
+    }
 }
 
 /// How each test of a run of several went. Of a long run those that passed are only counted.
@@ -782,7 +815,7 @@ fn names_saved_tests(cfg: &Config, scenario: &str) -> Option<String> {
     // (A quote left over from typing is no part of the name.)
     let text = scenario.trim().trim_matches(['"', '\'', '“', '”', '’', '`']).trim_end_matches(['.', '!', '?']).trim();
     let dir = cfg.resolve(&cfg.flows.dir);
-    // Words that would be one tap ("check balance", "open settings") and are the whole name of saved tests: the tests are
+    // Words that would be one tap ("open settings", "go to orders") and are the whole name of saved tests: the tests are
     // meant. (With quotes inside it says what to tap.)
     if let [flow::Action::Tap(at)] = scenario::compile(text).actions().as_slice() {
         let tests = flow::saved(&dir);
@@ -984,6 +1017,13 @@ fn real_main(mut cli: Cli) -> Result<i32> {
         util::stop_on_signal();
     }
     let cfg = Config::load(cli.config.as_deref())?;
+    // (One warning for a run on several devices, not one from each of them.)
+    let one_of_several = [queue::ENV, "GRAPHENE_DEVICE_LABEL"].iter().any(|v| std::env::var_os(v).is_some());
+    if !matches!(cli.cmd, Cmd::Doctor) && !one_of_several {
+        for u in &cfg.unknown {
+            eprintln!("⚠ {u}");
+        }
+    }
     // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
     if let Cmd::Run { env, .. } | Cmd::Test { env, .. } = &cli.cmd {
         util::give_vars(env)?;
@@ -1092,11 +1132,12 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 println!("{h}");
             }
             let cfg_file = config::CONFIG_NAMES.iter().find(|n| root.join(n).is_file()).copied().unwrap_or(".graphene/graphene.yaml");
+            let agents = !harness.iter().any(|h| h == "none");
             println!(
                 "\ngraphene keeps its runs and recorded flows in the hidden .graphene/ folder, which git ignores.\n\
                  Config: {cfg_file} (`graphene init -v` lists every file written).\n\
-                 \nNext: start an emulator or simulator (a web app needs none), check `graphene doctor`, then try:\n  graphene smoke\n  graphene new      (write a test step by step, without AI)\n  graphene test \"open the app and verify 'Sign in' is shown\"\n\
-                 In your AI harness, ask: \"test the login flow with graphene and give me the PDF\"."
+                 \nNext: start an emulator or simulator (a web app needs none), check `graphene doctor`, then try:\n  graphene smoke\n  graphene new      (write a test step by step, without AI)\n  graphene test \"open the app and verify 'Sign in' is shown\"{}",
+                if agents { "\nIn your AI harness, ask: \"test the login flow with graphene and give me the PDF\"." } else { "" }
             );
             Ok(0)
         }
@@ -1246,7 +1287,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                         Ok(r) => results.push(serde_json::to_value(&r)?),
                         Err(e) => {
                             eprintln!("✗ {}: {e:#}", f.display());
-                            s.meta.errors.push(format!("{}: {e:#}", f.display()));
+                            s.could_not_run(f, &format!("{e:#}"));
                             results.push(json!({"name": f.display().to_string(), "passed": false, "error": format!("{e:#}")}));
                         }
                     }
@@ -1264,7 +1305,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             }
             // Before a device is claimed: a scenario that cannot run says so at once, with or without one.
             runner::check_scenario(&scenario, &cfg.ai, ai)?;
-            let name = opts.name.clone().unwrap_or_else(|| util::short(&scenario, 48));
+            let name = opts.name.clone().unwrap_or_else(|| util::short(&scenario::masked(&scenario), 48));
             let mut s = start(&cfg, &opts, &name, "scenario")?;
             s.keep_flow = save;
             s.cfg.flows.record |= save;
@@ -1647,6 +1688,9 @@ fn doctor(cfg: &Config) -> Result<i32> {
     let found = config::CONFIG_NAMES.iter().map(|n| cfg.root.join(n)).find(|p| p.is_file());
     let config = found.as_ref().map_or("not found (run `graphene init`)".into(), |p| p.display().to_string());
     row!("{} config: {config}", ok(found.is_some()));
+    for u in &cfg.unknown {
+        row!("✗ {u}");
+    }
     let app = |p| match cfg.app_id(p) {
         Some(id) if id == integrate::EXAMPLE_APP => format!("✗ {id} is the example: put your app's id in the config"),
         id => id.unwrap_or_else(|| "-".into()),
@@ -1715,12 +1759,16 @@ mod tests {
         assert!(say.contains("names 2 saved tests") && say.contains("graphene run Cart"), "{say}");
         let say = names_saved_tests(&cfg, "cart-add").unwrap();
         assert!(say.contains("is the name of a saved test") && say.contains("graphene run cart-add"), "{say}");
-        // A quote left over from typing, and words that would also be a tap ("check…"), when they are the whole name.
+        // A quote left over from typing, and words that would also be a tap ("open…"), when they are the whole name.
         assert!(names_saved_tests(&cfg, " cart-add' ").unwrap().contains("graphene run cart-add"));
         let flow = "name: \"Balance\"\nfeature: Check balance\nsteps:\n  - tap: \"Cart\"\n";
         std::fs::write(flows.join("check-balance.yaml"), flow).unwrap();
         let say = names_saved_tests(&cfg, "check balance'").unwrap();
-        assert!(say.contains("Run it with:\n  graphene run \"check balance\"") && say.contains("\"tap 'balance'\""), "{say}");
+        assert!(say.contains("Run it with:\n  graphene run \"check balance\""), "{say}");
+        let orders = "name: \"History\"\nfeature: Open orders\nsteps:\n  - tap: \"Cart\"\n";
+        std::fs::write(flows.join("open-orders.yaml"), orders).unwrap();
+        let say = names_saved_tests(&cfg, "open orders'").unwrap();
+        assert!(say.contains("Run it with:\n  graphene run \"open orders\"") && say.contains("\"tap 'orders'\""), "{say}");
         std::fs::write(flows.join("refused.yaml"), flow.replace("\"Balance\"", "Refused")).unwrap();
         let say = names_saved_tests(&cfg, "check balance").unwrap();
         assert!(say.contains("names 2 saved tests") && say.contains("of that name:\n  graphene run check-balance.yaml"), "{say}");

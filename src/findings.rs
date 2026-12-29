@@ -152,6 +152,12 @@ pub struct Finding {
     pub flow: Option<String>,
     #[serde(default)]
     pub step: Option<usize>,
+    /// The steps at which other devices of the same run saw it too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen_at: Vec<usize>,
+    /// The devices it was seen on, when the run was on several and not all of them saw it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
     #[serde(default)]
     pub screen: Option<String>,
     /// Steps leading to the issue, human readable.
@@ -283,6 +289,8 @@ impl Finding {
             feature: None,
             flow: None,
             step: None,
+            seen_at: vec![],
+            devices: vec![],
             screen: None,
             repro: vec![],
             evidence: vec![],
@@ -298,6 +306,16 @@ impl Finding {
             source: default_source(),
             key: String::new(),
         }
+    }
+
+    /// Every step of the run it was seen at.
+    pub fn steps(&self) -> impl Iterator<Item = usize> + '_ {
+        self.step.into_iter().chain(self.seen_at.iter().copied())
+    }
+
+    /// The title, with the devices when only some of them saw it.
+    pub fn title_on(&self) -> String {
+        if self.devices.is_empty() { self.title.clone() } else { format!("{} [only on {}]", self.title, self.devices.join(", ")) }
     }
 
     /// A failed step whose element never came on the screen (or that named no field to type into), with no failed API
@@ -676,7 +694,7 @@ pub fn render_markdown(meta: &serde_json::Value, store: &FindingStore) -> String
     let _ = writeln!(s, "| ID | Severity | Category | Owner | Title |\n|---|---|---|---|---|");
     for f in &items {
         let owner = if f.owner == Owner::Backend { "**⚠ SERVER**" } else { f.owner.who() };
-        let mut title = in_markdown(&f.title).replace('|', "\\|");
+        let mut title = in_markdown(&f.title_on()).replace('|', "\\|");
         if f.regression {
             title.push_str(" 🆕 *regression*");
         }
@@ -820,7 +838,7 @@ pub fn by_test(findings: &[Finding], tests: &[String], p: Paint) -> String {
                 p.accent(&format!("{:<id_width$}", f.id)),
                 p.as_a(term::severity(severity), &format!("{severity:<8}")),
                 p.muted(&format!("{who:<7}")),
-                f.title,
+                f.title_on(),
                 p.as_a(term::Role::Warn, new)
             );
             for point in f.points.iter().take(POINTS_SHOWN) {

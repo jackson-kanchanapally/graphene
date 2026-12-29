@@ -197,7 +197,20 @@ fn web_project(dir: &Path, rel: &str, site: bool) -> Option<WebProject> {
             let server = deps.iter().any(|d| ["express", "koa", "fastify", "hono", "@hapi/hapi"].contains(d));
             (pages && server && !site).then_some(3000)
         };
-        if let (false, Some(usual), Some(script)) = (phone, tool.or_else(own), script) {
+        // The project's own server: `"dev": "node server.js"`. Its file says the port.
+        let program = || {
+            let line = p["scripts"][script?].as_str()?;
+            let mut words = line.split_whitespace().skip_while(|w| !["node", "nodemon", "tsx", "ts-node", "bun", "deno"].contains(w));
+            words.next()?;
+            let file = words.find(|w| [".js", ".mjs", ".cjs", ".ts", ".mts"].iter().any(|e| w.ends_with(e)))?;
+            let text = read(file);
+            let serves = [".listen(", "serve(", "Deno.serve"].iter().any(|s| text.contains(s));
+            let re = regex_lite::Regex::new(r"(?i)(?:\.listen\(\s*|port\b[^\n\d]{0,24}?)(\d{4,5})\b").ok()?;
+            // (A server without pages is the backend of some app, not an app.)
+            let pages = ["public", "views", "static", "index.html"].iter().any(|f| has(f)) || text.contains("text/html");
+            (serves && pages && !site).then(|| re.captures(&text).and_then(|c| c[1].parse().ok()).unwrap_or(3000))
+        };
+        if let (false, Some(usual), Some(script)) = (phone, tool.or_else(program).or_else(own), script) {
             let config = ["vite.config.ts", "vite.config.js", "vite.config.mjs", "astro.config.mjs", "nuxt.config.ts"].map(read).join("\n");
             let port = port_in(p["scripts"][script].as_str().unwrap_or_default()).or_else(|| port_in(&config)).unwrap_or(usual);
             let runner = [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun run"), ("bun.lockb", "bun run")];
@@ -713,6 +726,11 @@ mod tests {
             &format!("{} manage.py runserver", if cfg!(windows) { "python" } else { "python3" }),
         );
         check(&[("index.html", "<p>")], "index.html", "");
+        // A server of the project's own: its script, and the port its file names.
+        let own = r#"{"scripts": {"dev": "node server.js"}}"#;
+        let server = "const port = process.env.PORT || 4100;\nhttp.createServer(answer).listen(port);";
+        check(&[("package.json", own), ("server.js", server), ("index.html", "<p>")], "http://localhost:4100", "npm run dev");
+        check(&[("package.json", own), ("server.js", server)], "", "");
         // A library has no pages, and an app's own website is not the app.
         check(&[("package.json", r#"{"scripts": {"dev": "tsc -w"}}"#)], "", "");
         let docs = r#"{"scripts": {"start": "docusaurus start"}, "dependencies": {"@docusaurus/core": "3"}}"#;

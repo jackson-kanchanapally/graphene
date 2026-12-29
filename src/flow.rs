@@ -234,6 +234,7 @@ impl Action {
             Action::Tap(s) => format!("Tap {}", s.describe()),
             Action::LongPress(s) => format!("Long-press {}", s.describe()),
             Action::Hover(s) => format!("Hover over {}", s.describe()),
+            Action::Input { target: Some(t), text, clear: true, .. } if text.is_empty() => format!("Clear {}", t.describe()),
             Action::Input { target, text, secret, .. } => {
                 let shown = if *secret {
                     MASK.to_string()
@@ -256,9 +257,14 @@ impl Action {
             }
             Action::SwipePoints { from, to, .. } => format!("Swipe {} → {}", from.describe(), to.describe()),
             Action::ScrollTo { target, .. } => format!("Scroll to {}", target.describe()),
+            Action::Press(crate::device::Key::Reload) => "Reload".into(),
             Action::Press(k) => format!("Press {}", k.name()),
             Action::Wait(ms) => format!("Wait {ms} ms"),
             Action::WaitFor { target, .. } => format!("Wait for {}", target.describe()),
+            Action::AssertVisible { target: Selector { says: Some(v), index: None, .. }, .. } if !v.is_empty() => {
+                let Action::AssertVisible { target, .. } = self else { unreachable!() };
+                format!("Verify {} says \"{v}\"", Selector { says: None, ..target.clone() }.describe())
+            }
             Action::AssertVisible { target, .. } => format!("Verify {} is visible", target.describe()),
             Action::AssertNotVisible { target, .. } => format!("Verify {} is not visible", target.describe()),
             Action::Screenshot(n) => format!("Screenshot{}", n.as_ref().map(|n| format!(" \"{n}\"")).unwrap_or_default()),

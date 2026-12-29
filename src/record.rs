@@ -28,6 +28,37 @@ fn map(pairs: Vec<(&str, Value)>) -> Value {
     Value::Mapping(m)
 }
 
+/// Dots or stars in the place of a password.
+fn is_mask(t: &str) -> bool {
+    !t.trim().is_empty() && t.trim().chars().all(|c| "•●∙·*⬤".contains(c))
+}
+
+/// The numbers in a text. Two buttons that differ in one ("Slot 2", "Slot 3") are two buttons.
+pub fn numbers(t: &str) -> Vec<String> {
+    t.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(str::to_string).collect()
+}
+
+/// The text on the screen that is the one looked for but for its numbers: "Total $24.00" for "Total $12.00".
+pub fn with_other_numbers(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<String> {
+    let want = norm(sel.any.as_ref().or(sel.text.as_ref()).or(sel.desc.as_ref()).or(sel.contains.as_ref())?);
+    let words = |t: &str| {
+        t.chars().filter(|c| !c.is_ascii_digit() && !".,".contains(*c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // (Something has to be left that says it is the same text.)
+    if numbers(&want).is_empty() || words(&want).chars().filter(|c| c.is_alphabetic()).count() < 3 {
+        return None;
+    }
+    let found = ui::interesting(els, screen).into_iter().map(|e| e.label()).find(|l| {
+        let l = norm(l);
+        words(&l) == words(&want) && numbers(&l) != numbers(&want) && !numbers(&l).is_empty()
+    });
+    found.map(|l| one_line(&l))
+}
+
+fn one_line(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A selector that finds `el` again on a later run: its id and text together when it has both (a fingerprint
 /// that healing can relax), the plain text when that is enough, a relative point for unlabelled elements.
 pub fn stable_selector(el: &Element, els: &[Element], screen: (i32, i32)) -> Selector {
@@ -35,8 +66,8 @@ pub fn stable_selector(el: &Element, els: &[Element], screen: (i32, i32)) -> Sel
     let id = el.short_id().to_string();
     // Text with digits changes between runs (amounts, counts, dates): leave it out when there is an id.
     // Wrapped labels ("Add to\ncart") are saved on one line; matching ignores how whitespace is laid out.
-    let one_line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = one_line(&el.text);
+    // (The dots of a filled-in password are not its name.)
+    let text = if el.password && is_mask(&el.text) { String::new() } else { one_line(&el.text) };
     let stable_text = !text.is_empty() && !text.chars().any(|c| c.is_ascii_digit());
     if !text.is_empty() && !id.is_empty() || (text.is_empty() && el.desc.trim().is_empty() && !id.is_empty()) {
         let mut sel = Selector { id: Some(id), ..Default::default() };
@@ -103,10 +134,15 @@ fn with_index(mut sel: Selector, el: &Element, els: &[Element], screen: (i32, i3
 }
 
 pub fn selector_value(sel: &Selector) -> Value {
-    if let Some(a) = &sel.any {
+    let alone = Selector { any: None, ..sel.clone() }.describe().is_empty();
+    if let Some(a) = sel.any.as_ref().filter(|_| alone) {
         return s(a);
     }
     let mut pairs = vec![];
+    if let Some(a) = &sel.any {
+        // (`text` with `says` names it as the shorthand does; without it, it has to be the whole text.)
+        pairs.push((if sel.says.is_some() { "text" } else { "contains" }, s(a)));
+    }
     for (k, v) in [
         ("text", &sel.text),
         ("id", &sel.id),
@@ -119,11 +155,24 @@ pub fn selector_value(sel: &Selector) -> Value {
             pairs.push((k, s(v)));
         }
     }
-    for (k, v) in
-        [("above", &sel.above), ("below", &sel.below), ("left_of", &sel.left_of), ("right_of", &sel.right_of), ("child_of", &sel.child_of)]
-    {
+    for (k, v) in [
+        ("above", &sel.above),
+        ("below", &sel.below),
+        ("left_of", &sel.left_of),
+        ("right_of", &sel.right_of),
+        ("child_of", &sel.child_of),
+        ("next_to", &sel.next_to),
+    ] {
         if let Some(v) = v {
             pairs.push((k, selector_value(v)));
+        }
+    }
+    if let Some(v) = &sel.says {
+        pairs.push(("says", s(v)));
+    }
+    for (k, v) in [("enabled", sel.enabled), ("checked", sel.checked), ("selected", sel.selected), ("focused", sel.focused)] {
+        if let Some(v) = v {
+            pairs.push((k, Value::Bool(v)));
         }
     }
     if let Some(i) = sel.index {
@@ -388,6 +437,7 @@ pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32), another: impl F
     let mut scored: Vec<(f32, &Element)> = ui::interesting(els, screen)
         .into_iter()
         .filter(|e| (e.clickable || e.editable) && !another(e))
+        .filter(|e| numbers(&norm(&e.label())) == numbers(&want))
         .map(|e| (similarity(&want, &norm(&e.label())), e))
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -427,7 +477,7 @@ pub fn closest(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Vec<Strin
 }
 
 /// 1 minus the edit distance relative to the longer string.
-fn edit_ratio(a: &str, b: &str) -> f32 {
+pub fn edit_ratio(a: &str, b: &str) -> f32 {
     let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut prev: Vec<usize> = (0..=bc.len()).collect();
     for (i, ca) in ac.iter().enumerate() {
@@ -673,5 +723,13 @@ mod tests {
         // A bare list of steps works too.
         let out = rewrite_step("- launch\n- tap: Go\n", 1, &tap, "x").unwrap();
         assert_eq!(out, "- launch\n# x\n- tap: \"Sign in\"\n");
+    }
+
+    #[test]
+    fn another_amount_is_not_the_same_element_renamed() {
+        let no = |_: &Element| false;
+        let els = vec![el("Total $12.00", "", 10, 10)];
+        assert!(heal(&els, &Selector::any("Total $24.00"), SCREEN, no).is_none());
+        assert!(heal(&els, &Selector::any("Totals $12.00"), SCREEN, no).is_some());
     }
 }

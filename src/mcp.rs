@@ -51,6 +51,8 @@ pub struct Server {
 /// servers (other harnesses, other agents) and CLI runs all keep to their own devices.
 struct Slot {
     id: String,
+    /// Opened by a call that came before `graphene_start`: the first `graphene_start` takes its place.
+    implicit: bool,
     /// Device id and name (empty while it starts).
     device: Mutex<(String, String)>,
     state: Mutex<State>,
@@ -374,7 +376,24 @@ impl Server {
                 ),
             }
         }
-        Ok(self.start(&json!({"name": "mcp session"}))?.0)
+        Ok(self.start(&json!({"name": "mcp session", "implicit": true}))?.0)
+    }
+
+    /// End the session that a call before `graphene_start` opened by itself: two would be active, and every later call
+    /// would have to say which it is for. What was done in it is kept as a run.
+    fn end_implicit(&self) -> Option<String> {
+        let slot = {
+            let mut slots = lock(&self.slots);
+            let i = slots.iter().position(|s| s.implicit)?;
+            slots.remove(i)
+        };
+        let mut s = lock(&slot.state).session.take()?;
+        if s.steps.len() <= 1 && s.findings.items.iter().all(|f| f.source != "agent") {
+            s.discard();
+            return None;
+        }
+        let data = s.finish().ok()?;
+        Some(format!("Note: the session that was opened before graphene_start ({}) is finished: {}\n", slot.id, data.meta.dir))
     }
 
     /// Start a session on a device no other session is using. Returns it and the message for the agent.
@@ -404,6 +423,7 @@ impl Server {
                 }
             }
             let slot = Arc::new(Slot {
+                implicit: args.get("implicit").and_then(Value::as_bool).unwrap_or(false),
                 id: format!("s{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1),
                 device: Mutex::new(Default::default()),
                 state: Mutex::new(State::default()),
@@ -457,7 +477,7 @@ impl Server {
             sess.app,
             sess.net.mode
         );
-        for n in &sess.meta.notes {
+        for n in sess.meta.notes.iter().chain(&sess.cfg.unknown) {
             msg.push_str(&format!("Note: {n}\n"));
         }
         // Saved test cases for what is being tested: replaying them takes seconds, driving step by step minutes.
@@ -569,7 +589,9 @@ impl Server {
                 })
             }
             "graphene_start" => {
+                let ended = self.end_implicit().unwrap_or_default();
                 let (slot, msg) = self.start(args)?;
+                let msg = msg + &ended;
                 let mut c = vec![json!({"type": "text", "text": msg})];
                 c.extend(Self::screen_content(&mut lock(&slot.state), false)?);
                 Ok(c)
@@ -770,7 +792,9 @@ impl Server {
                 if !raw.is_empty() {
                     s.record_text = Some(raw.clone());
                 }
+                s.by_hand = true;
                 let out = s.perform_labeled(&action, label);
+                s.by_hand = false;
                 let healed = if out.ok && matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. }) {
                     s.apply_pending_heal()
                 } else {
@@ -788,7 +812,7 @@ impl Server {
                 });
                 let shot = args.get("screenshot").and_then(Value::as_bool).unwrap_or(!out.ok || serious);
                 let mut c = vec![
-                    json!({"type": "text", "text": format!("Step {}: {} → {}{}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}")).unwrap_or_default(), healed.map(|h| format!("\n{h}. Continue the flow with graphene_run_flow and from_step set to the next step.")).unwrap_or_default())}),
+                    json!({"type": "text", "text": format!("Step {}: {} → {}{}{}", out.index, out.action, if out.ok { "ok" } else { "FAILED" }, out.error.map(|e| format!("\n{e}{}", if out.new_findings.is_empty() { "\n(Not recorded as an issue. If the app should have it, report it with graphene_report_issue.)" } else { "" })).unwrap_or_default(), healed.map(|h| format!("\n{h}. Continue the flow with graphene_run_flow and from_step set to the next step.")).unwrap_or_default())}),
                 ];
                 c.extend(Self::screen_content(st, shot)?);
                 Ok(c)
@@ -874,7 +898,8 @@ impl Server {
             }
             "graphene_test_scenario" => {
                 let scen = s_arg("scenario").context("scenario is required")?;
-                let name = s_arg("name").unwrap_or_else(|| crate::util::short(scen.lines().next().unwrap_or("scenario"), 48));
+                let name =
+                    s_arg("name").unwrap_or_else(|| crate::util::short(scenario::masked(&scen).lines().next().unwrap_or("scenario"), 48));
                 let feature = s_arg("feature");
                 let builtin = args.get("use_builtin_ai").and_then(Value::as_bool).unwrap_or(false);
                 let compiled = scenario::compile(&scen);
@@ -1202,6 +1227,7 @@ mod tests {
         let server = Server::new(Config::default());
         for (i, (id, dev)) in ids.iter().enumerate() {
             lock(&server.slots).push(Arc::new(Slot {
+                implicit: false,
                 id: id.to_string(),
                 device: Mutex::new((format!("udid-{i}"), dev.to_string())),
                 state: Mutex::new(State::default()),

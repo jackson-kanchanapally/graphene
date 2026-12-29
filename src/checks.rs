@@ -212,14 +212,19 @@ impl Checker {
 
         // Pictures that did not load.
         for e in vis.iter().filter(|e| e.class == "web.BrokenImage") {
-            out.push(issue(
+            let mut i = issue(
                 Category::Ui,
                 Severity::Medium,
                 &format!("Image does not load: \"{}\"", crate::util::short(&name(e), 40)),
                 "The browser got no picture from the image's address (missing file, wrong path, or not an image).",
                 e,
                 "broken-image",
-            ));
+            );
+            // (By its file: the same picture on every page, or twice on one, is one that is missing.)
+            if !e.id.is_empty() {
+                i.key = format!("broken-image|{}", e.id);
+            }
+            out.push(i);
         }
 
         // Overlapping tap targets / overlapping text.

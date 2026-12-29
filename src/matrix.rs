@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::config::Config;
@@ -22,7 +22,10 @@ pub fn is_multi(spec: Option<&str>) -> bool {
 
 /// The devices a `--device` list names: ids, names, or `all` booted devices (of `platform` when given).
 pub fn resolve(cfg: &Config, spec: &str, platform: Option<Platform>) -> Result<Vec<DeviceInfo>> {
-    let all: Vec<DeviceInfo> = device::list_devices().into_iter().filter(|d| platform.is_none_or(|p| d.platform == p)).collect();
+    let every = spec.trim().eq_ignore_ascii_case("all");
+    let names: Vec<&str> = if every { vec![] } else { spec.split(',').map(str::trim).filter(|w| !w.is_empty()).collect() };
+    let all: Vec<DeviceInfo> =
+        device::list_for(cfg, platform, &names).into_iter().filter(|d| platform.is_none_or(|p| d.platform == p)).collect();
     if spec.trim().eq_ignore_ascii_case("all") {
         // Only platforms the app is configured for.
         let v: Vec<DeviceInfo> = all.into_iter().filter(|d| platform.is_some() || cfg.app_id(d.platform).is_some()).collect();
@@ -279,9 +282,10 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
                 eprintln!("\n{icon} whole suite: {}", data.meta.status.to_uppercase());
             }
         }
-        for e in &data.meta.errors {
-            eprintln!("  ✗ {e}");
+        if let Some(w) = data.why() {
+            eprintln!("{w}");
         }
+        crate::print_not_started(&data);
         for f in &data.meta.flaky {
             eprintln!("  ↻ flaky: {} failed on {}, passed on {}", f.flow, f.failed_on, f.passed_on);
         }
@@ -377,6 +381,7 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         runs.len()
     );
     let (mut errors, mut unfinished) = (vec![], vec![]);
+    let mut not_started: Vec<crate::session::NotStarted> = vec![];
     for (dev, (d, r)) in runs.iter().enumerate() {
         let Some((rdir, r)) = r else {
             statuses.push("error".to_string());
@@ -386,6 +391,12 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         };
         statuses.push(r.meta.status.clone());
         errors.extend(r.meta.errors.iter().map(|e| format!("{}: {e}", d.name)));
+        // (A mistake in a test's file is the same on every device.)
+        for t in &r.meta.not_started {
+            if !not_started.iter().any(|x| x.file == t.file && x.error == t.error) {
+                not_started.push(t.clone());
+            }
+        }
         unfinished.extend(r.meta.unfinished.iter().map(|f| if split { f.clone() } else { format!("{} · {f}", d.name) }));
         let failed = r.steps.iter().filter(|s| s.status == StepStatus::Failed).count();
         md.push_str(&format!(
@@ -425,7 +436,7 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
             if !devs.contains(&d.name) {
                 devs.push(d.name.clone());
             }
-            let mut f = f.clone();
+            let (mut f, was) = (f.clone(), f.id.clone());
             f.step = f.step.map(|i| i + offset);
             f.evidence = f.evidence.iter().map(|p| abs(p)).collect();
             f.fix_prompt_file = f.fix_prompt_file.as_deref().map(abs);
@@ -443,10 +454,27 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
                 }
                 f.description.push_str(&format!("\n\nDevice: {} ({} {}).", d.name, d.platform, r.meta.os_version));
             } else {
-                f.title = format!("{} [{}]", f.title, d.name);
-                f.key = format!("{}|{}", d.id, fingerprint(&f));
+                // The same test on each device: what several of them saw is one issue, to fix and to publish once.
+                f.key = fingerprint(&f);
+                if let Some(seen) = store.items.iter_mut().find(|x| x.key == f.key) {
+                    seen.seen_at.extend(f.step);
+                    if !seen.devices.contains(&d.name) {
+                        seen.devices.push(d.name.clone());
+                    }
+                    let shots = f.evidence.into_iter().filter(|e| !e.contains("/api/GF-"));
+                    seen.evidence.extend(shots.take(1));
+                    continue;
+                }
+                f.devices = vec![d.name.clone()];
             }
-            store.add(f);
+            // (Its number is another one here: the files of its call and what is written of them go by the new one.)
+            if let Some(id) = store.add(f) {
+                let from = rdir.join("api").join(&was);
+                let moved = from.is_dir() && copy_files(&from, &dir.join("api").join(&id)).is_ok();
+                if let Some(f) = store.get_mut(&id) {
+                    renumber(f, &was, &id, moved.then_some(from.as_path()));
+                }
+            }
         }
         for st in &r.meta.stuck {
             if split && in_forgiven(dev, st.run_step) {
@@ -473,6 +501,17 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
             }
         }
         api.extend(crate::compare::load_api(rdir).into_iter().map(|a| crate::compare::ApiCall { device: d.name.clone(), ..a }));
+    }
+    if !split {
+        let ran = runs.iter().filter(|(_, r)| r.is_some()).count();
+        for f in &mut store.items {
+            // (Seen on every device: nothing to say about where.)
+            if f.devices.len() >= ran {
+                f.devices.clear();
+            } else {
+                f.description.push_str(&format!("\n\nSeen only on {}.", f.devices.join(", ")));
+            }
+        }
     }
     if !by_issue.is_empty() && !split {
         let n = runs.len();
@@ -536,6 +575,7 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         flows: if split { flows } else { first.flows.clone() },
         sources,
         stuck,
+        not_started,
         flow_runs,
         flaky,
         errors,
@@ -577,6 +617,33 @@ fn combine(cfg: &Config, children: &[Child], split: bool) -> Result<(PathBuf, Ru
         eprintln!("note: could not write the result files per test case: {e:#}");
     }
     Ok((dir, data))
+}
+
+/// The files of a folder, copied into another.
+fn copy_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for f in std::fs::read_dir(from)?.flatten().filter(|f| f.path().is_file()) {
+        std::fs::copy(f.path(), to.join(f.file_name()))?;
+    }
+    Ok(())
+}
+
+/// A finding of a device's run under its number in the combined run. `files` is where that device kept the files of its
+/// call, when they were copied.
+fn renumber(f: &mut crate::findings::Finding, was: &str, id: &str, files: Option<&Path>) {
+    let (old, new) = (format!("api/{was}/"), format!("api/{id}/"));
+    if let Some(from) = files {
+        let absolute = format!("{}/", from.display());
+        for p in &mut f.evidence {
+            *p = p.replace(&absolute, &new);
+        }
+        if let Some(b) = &mut f.backend {
+            for p in [&mut b.request_file, &mut b.response_file, &mut b.curl_file] {
+                *p = p.replace(&old, &new);
+            }
+        }
+        f.fix_prompt = f.fix_prompt.take().map(|p| p.replace(&old, &new));
+    }
 }
 
 fn fingerprint_without_flow(f: &crate::findings::Finding) -> String {

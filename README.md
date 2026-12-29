@@ -157,7 +157,7 @@ graphene opens your app and lists what is on the screen with numbers. Type a num
 > done
 ```
 
-It saves the test in `.graphene/flows/` and offers to run it. Steps in plain words (below) work there too. `undo` takes the last step back, `help` shows the rest. A step that fails is not added, and a password is kept by name only, never its value.
+It saves the test in `.graphene/flows/` and offers to run it. Steps in plain words (below) work there too. `undo` takes the last step back, `help` shows the rest. A step that fails is not added, and a password is kept by name only, never its value, also when it is typed in words (`enter hunter2 into Password`).
 
 ### 2. Describe the test in plain English
 
@@ -172,14 +172,15 @@ graphene turns each phrase into an action by itself. These phrases work:
 | To | Write |
 |---|---|
 | Open or close the app | `open the app` · `open the app fresh` · `close the app` |
-| Tap | `tap 'Sign in'` · `press the Save button` |
-| Type | `enter 'qa@example.com' into Email` · `search for 'shoes'` |
-| Check | `verify 'Welcome' is shown` · `make sure 'Error' is not shown` |
+| Tap | `tap 'Sign in'` · `press the Save button` · `go to Orders` · `tap 'Add' twice` |
+| Tap one of several | `tap the second 'Add to cart'` · `tap 'Add to cart' next to 'Mug'` |
+| Type | `enter 'qa@example.com' into Email` · `search for 'shoes'` · `clear the Search field` |
+| Check | `verify 'Welcome' is shown` · `make sure 'Error' is not shown` · `check total is $24.00` |
 | Move | `scroll to 'Terms'` · `scroll down` · `swipe left` · `go back` |
-| Wait | `wait for 'Home'` · `wait 2 seconds` |
+| Wait | `wait for 'Home'` · `wait 2 seconds` · `refresh the page` |
 | Check an API call | `check that the API /login returns 200` |
 
-Put the exact text from the screen in quotes. If graphene does not understand a phrase, it stops before testing and shows you which one to rewrite.
+Put the exact text from the screen in quotes. If graphene does not understand a phrase, it does not guess: it stops before testing, names the phrase and shows how to write it. `check total` alone is such a phrase, as it may mean to look at it or to tick it.
 
 For a longer test, use a text file such as `checkout.md` and run it with `graphene run checkout.md`:
 
@@ -407,7 +408,7 @@ Open **`graphene-results.xlsx`** in your project folder. It has every test case 
 | Sheet | Shows |
 |---|---|
 | **Test Cases** | Each test with its latest result, what went wrong and a screenshot |
-| **Defects** | Each issue once, with severity, steps to reproduce, and whether it belongs to the app or the server |
+| **Defects** | Each issue once, with an id that stays the same in every run (`BUG-001`), severity, steps to reproduce, and whether it belongs to the app or the server |
 | **Runs** and **Run History** | Every run, and when a test started to fail |
 | **Changes** | What is new, fixed, slower or different since the last run |
 
@@ -523,7 +524,8 @@ This is our own measurement, and your app and computer will give other numbers. 
 | `no devices found` | Start an emulator or simulator, or plug in a phone with USB debugging on. For a web app, set `app.web.url` or add `--app http://…`. Then `graphene devices` |
 | `could not launch …: is it installed …?` | Install the app on that device and check its id in `.graphene/graphene.yaml` |
 | An element was `not found` | The message lists what was on the screen. Use that text, or run `graphene inspect` |
-| `these scenario lines need AI interpretation` | Write those steps more clearly (`tap 'Save'`), or [set up AI](#using-graphene-with-ai) |
+| `graphene did not understand this step` | Write it as the message suggests (`tap 'Save'`), or [set up AI](#using-graphene-with-ai) |
+| `… is not a setting of graphene` | A name in `graphene.yaml` is misspelled. The message has the closest one |
 | `… has no value`, or `not set for graphene` | The test needs a variable: see [Passwords and PINs](#3-write-a-yaml-flow) |
 | No API calls in the results (iOS) | Run `graphene setup-capture` once for that simulator |
 | The device is in use by another run | Wait for that run, or choose another device with `-d` |

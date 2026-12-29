@@ -86,6 +86,9 @@ pub struct RunMeta {
     /// Tool/setup errors (not app issues). Any error makes the run status `error`.
     #[serde(default)]
     pub errors: Vec<String>,
+    /// The tests that could not be run at all: a mistake in their file, a value they need that is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_started: Vec<NotStarted>,
     pub tool_version: String,
     pub dir: String,
     #[serde(default)]
@@ -119,6 +122,14 @@ pub struct RunMeta {
     pub unfinished: Vec<String>,
 }
 
+/// A test that could not be run, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NotStarted {
+    pub name: String,
+    pub file: String,
+    pub error: String,
+}
+
 /// A step that has begun, and what was logged since.
 struct Begun {
     index: usize,
@@ -141,6 +152,9 @@ pub struct FlowRun {
     /// 1, or 2 for the retry of a flow that failed.
     pub attempt: u32,
     pub passed: bool,
+    /// Every step passed, and it failed all the same: so many critical or high issues were found on its steps.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub serious: usize,
     pub duration_ms: u64,
     /// The run steps it took (1-based, inclusive): setup steps included.
     pub first_step: usize,
@@ -148,6 +162,10 @@ pub struct FlowRun {
     /// The device it ran on, in a run on several devices (empty otherwise: the run's device).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device: String,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A flow that failed on one device and passed when retried on another.
@@ -200,6 +218,26 @@ pub struct RunData {
 }
 
 impl RunData {
+    /// Why the run failed when no step did: the serious issues found on the way.
+    pub fn why(&self) -> Option<String> {
+        if self.meta.status != "failed" || self.steps.iter().any(|s| s.status == StepStatus::Failed) {
+            return None;
+        }
+        let ids: Vec<&str> = self.findings.iter().filter(|f| f.severity <= Severity::High).map(|f| f.id.as_str()).collect();
+        let named = if ids.len() > 6 { format!("{} and {} more", ids[..5].join(", "), ids.len() - 5) } else { ids.join(", ") };
+        (!ids.is_empty()).then(|| {
+            format!(
+                "Every step passed. It failed for the {} found on the way: {named}.",
+                if ids.len() == 1 { "serious issue" } else { "serious issues" }
+            )
+        })
+    }
+
+    /// The critical and high issues found on the steps from `first` to `last`.
+    pub fn serious_in(&self, first: usize, last: usize) -> usize {
+        self.findings.iter().filter(|f| f.severity <= Severity::High && f.steps().any(|s| (first..=last).contains(&s))).count()
+    }
+
     /// The tests that were not run at all, because what they need did not pass.
     pub fn not_run(&self) -> Vec<String> {
         let ran = |name: &String| self.steps.iter().any(|s| s.flow.as_ref() == Some(name) && s.status != StepStatus::Skipped);
@@ -262,6 +300,8 @@ pub struct Session {
     /// Since when each element on screen has been where it is (see `place`): one that has only just arrived there
     /// may still be moving on screen, as iOS reports where an animation will end.
     placed: std::collections::HashMap<u64, Instant>,
+    /// The loading indicators on the screen: where, and since when.
+    turning: Vec<((i32, i32), Instant)>,
     /// The app was launched, and its first screen has not been waited for yet.
     launched: Option<()>,
     /// How long the app kept a read of its screen waiting, when that was suspiciously long.
@@ -293,6 +333,12 @@ pub struct Session {
     filming: bool,
     /// The current step may fail without failing the flow (an optional one, or one that will be retried).
     pub lenient: bool,
+    /// An agent tries things by hand: what it does not find is its own miss, not an issue of the app.
+    pub by_hand: bool,
+    /// Texts graphene made up and typed while exploring: a server that refuses them does its work.
+    pub made_up: Vec<String>,
+    /// The element the next step means, when it gives only its place on the screen.
+    pub aimed: Option<Element>,
     /// Wait this long for an element to act on, instead of `timeouts.element_ms`.
     pub patience: Option<u64>,
     /// The app was named on the command line: flows do not change it.
@@ -343,6 +389,8 @@ pub struct Session {
     checked_screens: HashSet<String>,
     /// Values typed as secrets (keypad PINs, masked inputs), only in memory: to spot them in logs and URLs.
     secrets: Vec<String>,
+    /// Passwords recorded without a name of their own, in the order they came.
+    unnamed_secrets: Vec<String>,
     /// The PIN/password screen protection check ran.
     secure_checked: bool,
     /// Device settings changed by the test, with their values before, restored at the end.
@@ -378,7 +426,8 @@ impl Session {
         let platform = device.platform();
         let app = opts.app.clone().or_else(|| cfg.app_id(platform)).with_context(|| {
             format!(
-                "no app configured for {platform}: set app.{}.{} in graphene.yaml or pass --app",
+                "graphene does not know which app to test on {platform} yet. Run `graphene init` in the app's project folder: it finds the \
+                 app and writes the settings. Or set app.{}.{} in graphene.yaml, or name the app with --app",
                 platform,
                 match platform {
                     Platform::Android => "package",
@@ -478,6 +527,7 @@ impl Session {
             cache: None,
             seen: None,
             placed: Default::default(),
+            turning: vec![],
             hung: None,
             launched: None,
             unanswered: None,
@@ -493,6 +543,9 @@ impl Session {
             own_shot: None,
             filming: false,
             lenient: false,
+            by_hand: false,
+            made_up: vec![],
+            aimed: None,
             patience: None,
             app_fixed: opts.app.is_some(),
             permissions: Default::default(),
@@ -518,6 +571,7 @@ impl Session {
             saved_flow: None,
             checked_screens: HashSet::new(),
             secrets: vec![],
+            unnamed_secrets: vec![],
             secure_checked: false,
             changed_settings: vec![],
             net_condition: None,
@@ -684,6 +738,17 @@ impl Session {
         if self.seen.is_none_or(|(s, _)| s != sig) {
             self.seen = Some((sig, at));
         }
+        // (What turns is a little wider or narrower at each look: a spinner is known by its middle.)
+        let turning = std::mem::take(&mut self.turning);
+        self.turning = els
+            .iter()
+            .filter(|e| e.is_spinner())
+            .map(|e| {
+                let c = e.bounds.center();
+                let before = turning.iter().find(|((x, y), _)| (x - c.0).abs() <= 12 && (y - c.1).abs() <= 12);
+                (c, before.map_or(at, |(_, t)| *t))
+            })
+            .collect();
         let was = std::mem::take(&mut self.placed);
         self.placed = els.iter().map(place).map(|p| (p, was.get(&p).copied().unwrap_or(at))).collect();
     }
@@ -749,8 +814,11 @@ impl Session {
         // How often a web page was scrolled to the element, and what lies over it.
         let (mut reveals, mut covered) = (0, String::new());
         if let Some(n) = sel.element {
-            let el =
-                self.listing.get(n).cloned().with_context(|| format!("no element #{n} in the last screen listing (call screen first)"))?;
+            let el = self
+                .listing
+                .get(n)
+                .cloned()
+                .with_context(|| format!("{NO_ELEMENT}{n} in the last list of the screen: look at the screen again for its numbers"))?;
             let listing = self.listing.clone();
             self.last_target = Some((el.clone(), record::stable_selector(&el, &listing, screen)));
             if touch {
@@ -759,6 +827,10 @@ impl Session {
             return Ok((Some(el.clone()), el.touch_point()));
         }
         if let Some(p) = sel.resolve_point(screen) {
+            if let Some(e) = self.aimed.take() {
+                let els = self.hierarchy()?;
+                self.last_target = Some((e.clone(), record::stable_selector(&e, &els, screen)));
+            }
             return if touch && self.replaying.is_some() { self.resolve_position(sel, p, screen) } else { Ok((None, p)) };
         }
         let started = Instant::now();
@@ -955,8 +1027,14 @@ impl Session {
                 // (A test that names a button by a wrong text fails here as an app without the button does: say what is
                 // there that it may have meant.)
                 let unanswered = self.after_unanswered();
-                let near = record::closest(&els, sel, screen);
+                // (The same text with another amount, or a button that is there and disabled, is no typo of the test's.)
+                let other = ui::other_value(&els, sel, screen).map(|v| {
+                    format!("{} {v}", Selector { says: None, enabled: None, checked: None, selected: None, ..sel.clone() }.describe())
+                });
+                let other = other.or_else(|| record::with_other_numbers(&els, sel, screen).map(|l| format!("\"{l}\"")));
+                let near = if other.is_some() { vec![] } else { record::closest(&els, sel, screen) };
                 let near = match near.as_slice() {
+                    [] if other.is_some() => format!(" {OTHER_VALUE}{}.", other.unwrap_or_default()),
                     [] => String::new(),
                     [one] => format!(" {DID_YOU_MEAN}\"{one}\"?"),
                     many => format!(" {DID_YOU_MEAN}{}?", many.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(" or ")),
@@ -1197,9 +1275,26 @@ impl Session {
             a => a.clone(),
         };
         let as_given = |t: &str| self.given_texts.iter().find(|(now, _)| now == t).map(|(_, raw)| raw.clone());
+        let raw = raw.filter(|r| !matches!(action, Action::Input { secret: true, .. }) || r.contains("${"));
         let raw = raw.or_else(|| match &action {
             Action::Input { text, .. } => as_given(text),
             Action::Keypad { keys, .. } => as_given(keys),
+            _ => None,
+        });
+        // (Two passwords in one test are two names.)
+        let raw = raw.or_else(|| match &action {
+            Action::Input { text, secret: true, .. } => {
+                let known = self.unnamed_secrets.iter().position(|s| s == text);
+                let n = known.unwrap_or_else(|| {
+                    self.unnamed_secrets.push(text.clone());
+                    self.unnamed_secrets.len() - 1
+                });
+                Some(if n == 0 {
+                    record::SECRET_PLACEHOLDER.into()
+                } else {
+                    record::SECRET_PLACEHOLDER.replace('}', &format!("_{}}}", n + 1))
+                })
+            }
             _ => None,
         });
         if let Some(mut step) = record::step_value(&action, raw.as_deref()) {
@@ -1735,7 +1830,19 @@ impl Session {
                     }
                     rect = el.map(|e| e.bounds);
                 }
-                self.device.input_text(text)?;
+                // (The keys go to the page itself when the field is gone, or never took the focus: a space would scroll it.)
+                if !text.is_empty() && self.last_target.as_ref().is_some_and(|(e, _)| e.editable) {
+                    let until = Instant::now() + Duration::from_secs(1);
+                    while !self.device.field_has_focus()? {
+                        if Instant::now() >= until {
+                            bail!("the field lost the focus, or the page took it away, before anything was typed into it");
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                if !text.is_empty() {
+                    self.device.input_text(text)?;
+                }
                 if !*secret {
                     if let Some(r) = rect {
                         self.check_typed_script(text, r)?;
@@ -1871,6 +1978,7 @@ impl Session {
                 let there = self.on_screen(&els, screen);
                 bail!("scrolled but {}{NEVER_APPEARED}{there}{}", target.describe(), self.after_unanswered())
             }
+            Action::Press(Key::Reload) if !self.is_web() => self.swipe_dir(Dir::Down).map(|_| None),
             Action::Press(k) => self.device.press(*k).map(|_| None),
             Action::Wait(ms) => {
                 let until = Instant::now() + Duration::from_millis(*ms);
@@ -2110,7 +2218,48 @@ impl Session {
         StepOutcome { index: self.steps.len(), ok: false, action, error, screenshot: None, new_findings: vec![] }
     }
 
+    /// Does this step type a password that is not marked as one? By what the screen says of the field, or else by the
+    /// field's name.
+    pub fn types_password(&mut self, action: &Action) -> bool {
+        let Action::Input { target, text, secret: false, .. } = action else { return false };
+        if text.is_empty() {
+            return false;
+        }
+        let screen = self.screen_size().unwrap_or((i32::MAX, i32::MAX));
+        let els = self.hierarchy().unwrap_or_default();
+        let Some(t) = target else {
+            let fields: Vec<&Element> = ui::interesting(&els, screen).into_iter().filter(|e| e.editable && e.enabled).collect();
+            return match fields.iter().find(|e| e.focused) {
+                Some(e) => e.password,
+                None => fields.iter().any(|e| e.password) && fields.len() == 1,
+            };
+        };
+        if let Some(n) = t.element {
+            return self.listing.get(n).is_some_and(|e| e.password);
+        }
+        let named = [&t.any, &t.text, &t.id, &t.desc, &t.contains, &t.matches, &t.id_matches];
+        let found = ui::find_all(&els, t, screen);
+        let field = found.iter().find(|e| e.editable).copied().or_else(|| ui::field_of(&els, found.first()?, screen));
+        match field {
+            // (A code or a hint next to a password is not one. An app that draws its own fields does not say.)
+            Some(e) if e.password => true,
+            _ => named.into_iter().flatten().any(|n| util::is_password_name(n)),
+        }
+    }
+
     pub fn perform_labeled(&mut self, action: &Action, label: Option<String>) -> StepOutcome {
+        // A password is kept nowhere, also when the step does not say that it is one.
+        let covered = match action {
+            Action::Input { target, text, clear, enter, .. } if !util::stopping() && self.types_password(action) => Some((
+                Action::Input { target: target.clone(), text: text.clone(), clear: *clear, enter: *enter, secret: true },
+                label.as_ref().map(|l| l.replace(text.as_str(), crate::flow::MASK)),
+            )),
+            _ => None,
+        };
+        let (action, label) = match &covered {
+            Some((a, l)) => (a, l.clone()),
+            None => (action, label),
+        };
         let index = self.steps.len() + 1;
         let desc = label.unwrap_or_else(|| action.describe());
         if util::stopping() {
@@ -2289,7 +2438,12 @@ impl Session {
         }
         // Functional failure, attributed to the backend when an API failure explains it.
         // A crash has its own finding.
-        let excused = self.lenient && failed && !gone;
+        let missed = |e: &anyhow::Error| {
+            let e = format!("{e:#}");
+            test_may_be_wrong(&e) || e.contains(NO_ELEMENT)
+        };
+        let slip = self.by_hand && res.as_ref().is_err_and(missed);
+        let excused = (self.lenient || slip) && failed && !gone;
         if excused {
             if let Some(s) = self.steps.last_mut() {
                 s.status = StepStatus::Skipped;
@@ -2322,7 +2476,9 @@ impl Session {
         }
         for id in &new_findings {
             if let Some(f) = self.findings.items.iter().find(|f| &f.id == id) {
-                self.log(&format!("       ⚑ {} {}, {}: {}", f.id, f.severity.as_str(), f.owner.who(), f.title));
+                // (On several devices the numbers are given at the end, when what they all found is put together.)
+                let id = if self.meta.part { String::new() } else { format!("{} ", f.id) };
+                self.log(&format!("       ⚑ {id}{}, {}: {}", f.severity.as_str(), f.owner.who(), f.title));
             }
         }
         self.step_mark = None;
@@ -2396,6 +2552,7 @@ impl Session {
     /// one, or `evidence.pass_screenshot` / `evidence.screenshots: off` say not to).
     pub fn flow_evidence(&mut self) {
         self.check_quiet_tap(true);
+        self.await_loading();
         if !self.cfg.evidence.pass_screenshot || self.cfg.evidence.screenshots == crate::config::ScreenshotMode::Off {
             return;
         }
@@ -2524,6 +2681,13 @@ impl Session {
                 // (A failure the test makes on purpose, by its address or by what the server said: said, not reported.)
                 let meant = v.category == Category::Api
                     && self.expected_failures.iter().any(|w| [&ex.url, &v.title, &said].iter().any(|t| t.contains(w.as_str())));
+                // (Exploring, graphene types what it makes up: a server that refuses it is right to.)
+                let refused = (400..500).contains(&ex.status)
+                    && self.made_up.iter().any(|t| ex.req_body.contains(t.as_str()) || ex.url.contains(t.as_str()));
+                if refused && v.category == Category::Api {
+                    self.log(&format!("       ✓ refused what graphene had typed: {}", v.title));
+                    continue;
+                }
                 if meant {
                     self.log(&format!("       ✓ failed as expected: {}", v.title));
                     continue;
@@ -2558,7 +2722,8 @@ impl Session {
                     Some(s) => {
                         s.findings.push(id.clone());
                         let (n, title) = (s.index, self.findings.items.iter().find(|f| f.id == id).map(|f| f.title.clone()));
-                        self.log(&format!("       ⚑ {id} (step {n}) {}", title.unwrap_or_default()));
+                        let id = if self.meta.part { String::new() } else { format!("{id} ") };
+                        self.log(&format!("       ⚑ {id}(step {n}) {}", title.unwrap_or_default()));
                     }
                     None => ids.push(id),
                 }
@@ -2781,6 +2946,26 @@ impl Session {
             .cloned();
         let mut ids = vec![];
         for i in issues {
+            // (The missing file is reported with its address already: this is what it looks like.)
+            if let Some(file) = i.key.strip_prefix("broken-image|") {
+                let of = |f: &&mut Finding| {
+                    f.backend.as_ref().is_some_and(|b| b.status >= 400 && b.url.split(['?', '#']).next().unwrap_or("").ends_with(file))
+                };
+                if let Some(known) = self.findings.items.iter_mut().find(of) {
+                    let seen = format!("On the page it is {}.", i.title.replacen("Image does not load: ", "the picture ", 1));
+                    if !known.description.contains("On the page it is ") {
+                        known.description.push_str(&format!("\n\n{seen}"));
+                    }
+                    continue;
+                }
+            }
+            // (A `check_ui` step names what is wrong on its screen, but not what this test has just been told.)
+            let again = |f: &Finding| {
+                f.flow == self.flow && (f.key == i.key || f.key.strip_prefix(i.key.as_str()).is_some_and(|r| r.starts_with('|')))
+            };
+            if force && self.findings.items.iter().any(again) {
+                continue;
+            }
             let mut f = Finding::new(i.title, i.severity, i.category, Owner::Client, i.detail);
             if i.key.starts_with("error-text") || i.key == "blank" {
                 if let Some(b) = &backend_now {
@@ -2878,9 +3063,14 @@ impl Session {
             description.push_str(&format!("\n\nLikely caused by backend failure {} ({}).", b.id, b.title));
         } else if let Some(c) = culprits.first() {
             description.push_str(&format!("\n\nRelated API problem: {} ({}).", c.id, c.title));
+        } else if err.contains(OTHER_VALUE) {
+            description.push_str(
+                "\n\nWhat the step names is on the screen with another value or state: the app shows a wrong one, unless what the \
+                 test expects is out of date.",
+            );
         } else if missing {
             description.push_str(if err.contains(DID_YOU_MEAN) {
-                "\n\nThe screen shows something much like what the step names: the test is most likely wrong, not the app."
+                "\n\nThe screen shows something much like what the step names: either the test has its name wrong, or the app does. Check the test first."
             } else {
                 "\n\nEither the test names this element wrongly, or the app does not show it: check the test first."
             });
@@ -3399,23 +3589,7 @@ impl Session {
             ids.extend(self.record_finding(f, Some(step), None));
         }
         // A spinner that has been turning in the same place for longer than a screen may take.
-        let stuck = els.iter().filter(|e| e.is_spinner()).filter_map(|e| self.placed.get(&place(e))).map(|t| t.elapsed()).max();
-        if let Some(t) = stuck.filter(|t| slow > 0 && t.as_millis() as u64 >= slow) {
-            let screen = ui::screen_name(els);
-            let mut f = Finding::new(
-                format!("Still loading after {:.0} s", t.as_secs_f64()),
-                Severity::Medium,
-                Category::Performance,
-                Owner::Unknown,
-                format!(
-                    "The loading indicator on this screen had been turning for {:.1} s when graphene looked (checks.slow_screen_ms: {slow}). \
-                     Check for a request that never finishes or whose failure is not handled, and give the user a way out (a timeout, a retry).",
-                    t.as_secs_f64()
-                ),
-            );
-            f.key = format!("still-loading|{screen}|{}", self.flow.clone().unwrap_or_default());
-            ids.extend(self.record_finding(f, Some(step), None));
-        }
+        ids.extend(self.still_loading(els, step));
         let sensitive = matches!(action, Action::Keypad { .. } | Action::Input { secret: true, .. }) || els.iter().any(|e| e.password);
         if self.cfg.checks.security && sensitive && !self.secure_checked {
             self.secure_checked = true;
@@ -3438,9 +3612,56 @@ impl Session {
         ids
     }
 
+    /// A loading indicator on the last screen of a test gets the time a slow screen may take. One that is still turning
+    /// then is reported (`true`): the test is over, and nobody else would see it.
+    pub fn await_loading(&mut self) -> bool {
+        let slow = self.cfg.checks.slow_screen_ms;
+        let limit = Duration::from_millis(slow);
+        let Some(last) = self.steps.last().map(|s| s.index) else { return false };
+        if slow == 0 || self.stopped || self.away.is_some() {
+            return false;
+        }
+        while !util::stopping() {
+            self.invalidate();
+            let Ok(els) = self.hierarchy() else { return false };
+            let Some(since) = self.turning.iter().map(|(_, t)| *t).min() else { return false };
+            if since.elapsed() >= limit {
+                let ids = self.still_loading(&els, last);
+                if let Some(s) = self.steps.get_mut(last - 1) {
+                    s.findings.extend(ids);
+                }
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        false
+    }
+
+    fn still_loading(&mut self, els: &[Element], step: usize) -> Option<String> {
+        let slow = self.cfg.checks.slow_screen_ms;
+        let stuck = self.turning.iter().map(|(_, t)| t.elapsed()).max().filter(|_| els.iter().any(|e| e.is_spinner()));
+        if let Some(t) = stuck.filter(|t| slow > 0 && t.as_millis() as u64 >= slow) {
+            let screen = ui::screen_name(els);
+            let mut f = Finding::new(
+                format!("Still loading after {:.0} s", t.as_secs_f64()),
+                Severity::Medium,
+                Category::Performance,
+                Owner::Unknown,
+                format!(
+                    "The loading indicator on this screen had been turning for {:.1} s when graphene looked (checks.slow_screen_ms: {slow}). \
+                     Check for a request that never finishes or whose failure is not handled, and give the user a way out (a timeout, a retry).",
+                    t.as_secs_f64()
+                ),
+            );
+            f.key = format!("still-loading|{screen}|{}", self.flow.clone().unwrap_or_default());
+            return self.record_finding(f, Some(step), None);
+        }
+        None
+    }
+
     /// A button that was tapped without any effect since: no element changed, no API call. The app gets 1.5 s to
     /// react; at the end of a flow (`wait`) graphene waits for that, before another action it does not.
-    fn check_quiet_tap(&mut self, wait: bool) {
+    pub fn check_quiet_tap(&mut self, wait: bool) {
         const REACT: Duration = Duration::from_millis(1500);
         let Some(q) = self.quiet_tap.take() else { return };
         if q.at.elapsed() < REACT {
@@ -3453,6 +3674,16 @@ impl Session {
         let Ok(els) = self.hierarchy() else { return };
         self.poll_network(Some(q.step));
         if ui::fingerprint(&els) != q.screen || self.net.all().len() != q.calls {
+            return;
+        }
+        // (An error the tap caused is the reason, and is reported.)
+        let step = &self.steps[q.step - 1];
+        if self
+            .findings
+            .items
+            .iter()
+            .any(|f| f.step == Some(step.index) && (f.category == Category::Crash || f.title.starts_with("JavaScript error")))
+        {
             return;
         }
         let mut f = Finding::new(
@@ -3789,6 +4020,12 @@ impl Session {
         self.meta.duration_ms = self.started.elapsed().as_millis() as u64;
         let failed_steps = self.steps.iter().any(|s| s.status == StepStatus::Failed);
         let serious = self.findings.items.iter().any(|f| f.severity <= Severity::High);
+        // (The run fails for these, and so does the test they were found in: one verdict wherever the run is shown.)
+        for r in self.meta.flow_runs.iter_mut().filter(|r| r.passed) {
+            let on = |f: &&Finding| f.severity <= Severity::High && f.step.is_some_and(|s| (r.first_step..=r.last_step).contains(&s));
+            r.serious = self.findings.items.iter().filter(on).count();
+            r.passed = r.serious == 0;
+        }
         self.meta.status = if !self.meta.errors.is_empty() {
             "error".into()
         } else if failed_steps || serious {
@@ -3827,6 +4064,17 @@ impl Session {
             eprintln!("note: could not write the result files per test case: {e:#}");
         }
         Ok(data)
+    }
+
+    /// Note a test that could not be run.
+    pub fn could_not_run(&mut self, file: &Path, error: &str) {
+        let test = crate::flow::read_saved(file.to_path_buf());
+        self.meta.errors.push(format!("{}: {error}", file.display()));
+        self.meta.not_started.push(NotStarted {
+            name: if test.name.is_empty() { test.stem } else { test.name },
+            file: std::fs::canonicalize(file).unwrap_or(file.to_path_buf()).display().to_string(),
+            error: error.to_string(),
+        });
     }
 
     pub fn data(&self) -> Result<RunData> {
@@ -3885,7 +4133,19 @@ fn control_label(e: &Element) -> String {
 /// rightly does nothing.
 fn in_a_row(e: &Element, els: &[Element]) -> bool {
     let same_row = |o: &&Element| o.clickable && (o.bounds.center().1 - e.bounds.center().1).abs() * 4 < e.bounds.h().max(1);
-    els.iter().filter(same_row).count() >= 3
+    let row: Vec<&Element> = els.iter().filter(same_row).collect();
+    let on = |o: &Element| o.selected || o.checked == Some(true);
+    // (Tabs differ in their names, and one of them is on: the button of a card, next to those of other cards, or a button
+    // beside the tab that is on, has no such excuse.)
+    let others = || row.iter().filter(|o| o.bounds != e.bounds);
+    let name = |o: &Element| if o.text.trim().is_empty() { o.desc.trim().to_string() } else { o.text.trim().to_string() };
+    let mine = name(e);
+    let twin = !mine.is_empty() && others().any(|o| name(o) == mine && o.class == e.class);
+    // (An icon without a name beside buttons that have one is no tab of theirs.)
+    let alike = others().all(|o| name(o).is_empty() == mine.is_empty());
+    // (Tabs and the keys of a keypad are as wide as each other; the buttons of a toolbar are as wide as their names.)
+    let even = others().all(|o| (o.bounds.w() - e.bounds.w()).abs() * 8 <= e.bounds.w());
+    row.len() >= 3 && !twin && alike && (on(e) || even && !others().any(|o| on(o)))
 }
 
 /// A flicked iOS list glides on as far as its speed takes it in this time (`UIScrollView.DecelerationRate.normal`).
@@ -3909,8 +4169,14 @@ const NEVER_APPEARED: &str = " never appeared. ";
 /// Is this a step's error that a mistake in the test explains as well as one in the app (an element it names that is
 /// not on the screen, a field it does not name)?
 pub fn test_may_be_wrong(err: &str) -> bool {
-    err.contains(NOT_FOUND_WITHIN) || err.contains(NO_FIELD) || err.contains(NEVER_APPEARED)
+    !err.contains(OTHER_VALUE) && (err.contains(NOT_FOUND_WITHIN) || err.contains(NO_FIELD) || err.contains(NEVER_APPEARED))
 }
+
+/// Starts the error of a number that is not in the list of what is on the screen.
+pub const NO_ELEMENT: &str = "there is no element #";
+
+/// Before what the screen has where the step expects another value: "Total $24.00" for "Total $12.00".
+pub const OTHER_VALUE: &str = "The screen shows another value: ";
 
 /// Starts the error of a design that could not be read (from Figma or its cache).
 pub const DESIGN_UNREAD: &str = "the design could not be read: ";
@@ -4169,6 +4435,18 @@ mod tests {
         let els = [b(0, 800), b(100, 800), b(200, 800), b(0, 400)];
         assert!(super::in_a_row(&els[0], &els));
         assert!(!super::in_a_row(&els[3], &els));
+        // One that says another is on, one of a list's equal buttons and an icon beside named buttons are no tabs.
+        let named = |e: &Element, text: &str| Element { text: text.into(), ..e.clone() };
+        let tabs = [named(&els[0], "Home"), named(&els[1], "Cart"), Element { selected: true, ..named(&els[2], "Me") }];
+        assert!(super::in_a_row(&tabs[2], &tabs));
+        assert!(!super::in_a_row(&tabs[0], &tabs));
+        let cards = [named(&els[0], "Add"), named(&els[1], "Add"), named(&els[2], "Add")];
+        assert!(!super::in_a_row(&cards[0], &cards));
+        let wide = Element { bounds: Rect { x1: 200, y1: 800, x2: 340, y2: 844 }, ..named(&els[2], "Share with a friend") };
+        let tools = [named(&els[0], "Like"), named(&els[1], "Save"), wide];
+        assert!(!super::in_a_row(&tools[0], &tools));
+        let mixed = [named(&els[0], "Add"), named(&els[1], "Reviews"), els[2].clone()];
+        assert!(!super::in_a_row(&mixed[2], &mixed));
     }
 
     #[test]

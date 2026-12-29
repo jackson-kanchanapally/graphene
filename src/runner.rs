@@ -394,9 +394,10 @@ pub fn check_scenario(text: &str, ai: &crate::config::AiConfig, force_ai: bool) 
     }
     if (!compiled.complete() || force_ai) && !crate::agent::configured(ai) {
         bail!(
-            "these scenario lines need AI interpretation:\n  - {}\n\nOptions:\n  • run graphene from your AI harness (Claude Code, Codex, OpenCode…) via MCP — the harness drives the steps, no API key needed\n  • enable the built-in agent: set ANTHROPIC_API_KEY (or run `ant auth login` and set ai.ant_login: true), or configure `ai.provider`/`ai.base_url` in graphene.yaml\n  • rephrase using explicit steps, e.g. tap \"Sign in\", enter \"x\" into Email, verify \"Welcome\" is shown\n\nParsed plan:\n{}",
-            compiled.unresolved().join("\n  - "),
-            compiled.plan()
+            "graphene did not understand {}, so nothing was tested:\n{}\n\nPut the exact texts from the screen in quotes, and say one action at a time. `graphene new` writes a test with you, step by step.\n\nTo test a goal in your own words (\"buy the cheapest lamp\") an AI has to do the steps: ask your AI agent (Claude Code, Codex, OpenCode…) to test it with graphene, or set up the built-in one (`ai:` in graphene.yaml).\n\nWhat was understood:\n{}",
+            if compiled.unresolved().len() == 1 { "this step".to_string() } else { format!("{} steps", compiled.unresolved().len()) },
+            compiled.unresolved().iter().map(|c| format!("  - {c}\n      → {}", scenario::hint(c))).collect::<Vec<_>>().join("\n"),
+            scenario::masked(&compiled.plan())
         );
     }
     // (A missing value too: a test without its password would otherwise stop halfway, with things changed.)
@@ -477,6 +478,7 @@ pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize)
             variant: s.variant.clone().unwrap_or_default(),
             attempt: 1,
             passed: r.passed,
+            serious: 0,
             duration_ms: t0.elapsed().as_millis() as u64,
             first_step,
             last_step: s.steps.len(),

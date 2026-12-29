@@ -657,6 +657,7 @@ impl Device for Android {
             Key::Lock | Key::Power => 26,
             Key::VolumeUp => 24,
             Key::VolumeDown => 25,
+            Key::Reload => 285,
             Key::Remote(code) => i32::from(code),
         };
         self.shell(&format!("input keyevent {code}")).map(|_| ())

@@ -53,6 +53,8 @@ Anywhere a step targets an element:
 | `{ point: "50%,80%" }` | screen coordinates (absolute or %). Only for what has no element: see [Fixed positions](#fixed-positions) |
 | `{ matches: "Order \\d+" }` | a regular expression that the whole text or description matches (`id_matches` for the id) |
 | `{ text: "Delete", right_of: { text: "Order 7" } }` | the nearest one `above`, `below`, `left_of` or `right_of` another element, or inside it (`child_of`). `left_of` and `right_of` are in the same row: `{ class: Button, left_of: { contains: "Remind me" } }` is the check box beside that text. The other element can be plain text, as a step takes it: `{ text: "$50", below: "Gift card" }` |
+| `{ any: "Add to cart", next_to: "Mug" }` | the one nearest to another element, such as the button of one row of a list |
+| `{ any: "Total", says: "$24.00" }` | an element with this value, in its own text or beside its name. `24` is the same as `$24.00`, and not the same as `$24.50`. When it has another value the error says which, and the issue is the app's |
 | `{ text: "Pay", enabled: true }` | only in that state: `enabled`, `checked`, `selected`, `focused` |
 
 ## Steps
@@ -364,8 +366,11 @@ Files ending in `.md` or `.txt` are scenarios. `# Title`, `Feature: X` and `Scen
 
 - open / launch the app (fresh) · close the app
 - tap / click / press / select **X** (`X button`, `the X tab` …)
-- enter / type **"text"** into **Field** · fill **Field** with **"text"** · search for **x**
+- the first / second / third **X** · **X** next to **Y** · **X** twice · **X** 3 times
+- go to **X** · open **X** · go to the **X** page (a tap on it)
+- enter / type **"text"** into **Field** · fill **Field** with **"text"** · set **Field** to **"text"** · clear **Field** · search for **x** (a single word or an address needs no quotes)
 - verify / check / make sure **X** is shown / visible / displayed · I should see **X** · the screen shows **X**
+- verify / check **total** is **$24.00** · the **cart** shows **1 item** · **X** is disabled / enabled / checked / selected
 - **X** is not shown · make sure I don't see **X** · verify no errors are shown
 - scroll down / up · scroll (down) to **X** · swipe left/right
 - wait 2 seconds · wait for **X** (to appear)

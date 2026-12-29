@@ -58,6 +58,9 @@ pub struct Config {
     /// The folders of a project from before `.graphene/` that graphene still writes into (not serialized).
     #[serde(skip)]
     pub legacy_dirs: Vec<String>,
+    /// Settings in the file that graphene does not have, each with what it may have meant (not serialized).
+    #[serde(skip)]
+    pub unknown: Vec<String>,
 }
 
 impl Default for Config {
@@ -80,6 +83,7 @@ impl Default for Config {
             ai: AiConfig::default(),
             root: PathBuf::from("."),
             legacy_dirs: vec![],
+            unknown: vec![],
         }
     }
 }
@@ -604,6 +608,47 @@ impl PdfConfig {
     }
 }
 
+/// The settings of a configuration file that graphene does not know, by their path (`network.redact_field`), with the one
+/// each most resembles.
+fn unknown_settings(text: &str) -> Vec<(String, Option<String>)> {
+    // (Everything that can be set, so also what is left out when it is not.)
+    let app =
+        AppConfig { android: Some(Default::default()), ios: Some(Default::default()), web: Some(Default::default()), ..Default::default() };
+    let known = serde_yaml::to_value(Config { app, ..Default::default() }).unwrap_or_default();
+    let mut out = vec![];
+    if let Ok(given) = serde_yaml::from_str::<serde_yaml::Value>(text) {
+        compare_settings(&given, &known, "", &mut out);
+    }
+    out
+}
+
+fn compare_settings(given: &serde_yaml::Value, known: &serde_yaml::Value, at: &str, out: &mut Vec<(String, Option<String>)>) {
+    let (Some(given), Some(known)) = (given.as_mapping(), known.as_mapping()) else { return };
+    // (An empty one takes any names: headers, variables.)
+    if known.is_empty() {
+        return;
+    }
+    let path = |k: &str| if at.is_empty() { k.to_string() } else { format!("{at}.{k}") };
+    for (k, v) in given {
+        let Some(k) = k.as_str() else { continue };
+        match known.get(k) {
+            Some(deeper) => compare_settings(v, deeper, &path(k), out),
+            None => {
+                let names = known.keys().filter_map(|n| n.as_str());
+                // (Letters in the wrong order, `ulr`, are the commonest slip.)
+                let letters = |t: &str| {
+                    let mut l: Vec<char> = t.chars().collect();
+                    l.sort_unstable();
+                    l
+                };
+                let like = |n: &str| if letters(n) == letters(k) { 0.99 } else { crate::record::edit_ratio(k, n) };
+                let near = names.map(|n| (like(n), n)).max_by(|a, b| a.0.total_cmp(&b.0));
+                out.push((path(k), near.filter(|(like, _)| *like >= 0.6).map(|(_, n)| path(n))));
+            }
+        }
+    }
+}
+
 impl Config {
     /// Load an explicit path, or search the current directory and its parents.
     pub fn load(explicit: Option<&Path>) -> Result<Config> {
@@ -622,6 +667,18 @@ impl Config {
         } else {
             serde_yaml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?
         };
+        let unknown = unknown_settings(&text);
+        // (One that was to keep personal data out of the files, and does not, is no detail to mention by the way.)
+        if let Some((k, Some(near))) = unknown.iter().find(|(_, near)| near.as_ref().is_some_and(|n| n.starts_with("network.redact"))) {
+            bail!("`{k}` in {} is not a setting of graphene: did you mean `{near}`? Nothing would be redacted by it", path.display());
+        }
+        cfg.unknown = unknown
+            .into_iter()
+            .map(|(k, near)| match near {
+                Some(n) => format!("`{k}` is not a setting of graphene and does nothing: did you mean `{n}`?"),
+                None => format!("`{k}` is not a setting of graphene and does nothing"),
+            })
+            .collect();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         // Resolved first, so that `--config ../graphene.yaml` from inside `.graphene/` is seen for what it is.
         let mut parent = parent.canonicalize().unwrap_or(parent);
@@ -754,6 +811,32 @@ fn find_config() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_graphene_does_not_have_is_named() {
+        let found = |t: &str| unknown_settings(t);
+        let one = |k: &str, near: Option<&str>| vec![(k.to_string(), near.map(str::to_string))];
+        assert_eq!(found("app:\n  web:\n    ulr: http://localhost:3000\n"), one("app.web.ulr", Some("app.web.url")));
+        assert_eq!(found("network:\n  redact_field: [email]\n"), one("network.redact_field", Some("network.redact_fields")));
+        assert_eq!(found("colour: blue\n"), one("colour", None));
+        // What graphene writes itself, and every setting there is, are known.
+        let app = AppConfig {
+            android: Some(Default::default()),
+            ios: Some(Default::default()),
+            web: Some(Default::default()),
+            ..Default::default()
+        };
+        let all = serde_yaml::to_string(&Config { app, ..Default::default() }).unwrap();
+        assert_eq!(found(&all), vec![]);
+        // A typo in what keeps personal data out stops the run.
+        let dir = crate::util::private_dir("graphene-conf").unwrap();
+        let file = dir.join("graphene.yaml");
+        std::fs::write(&file, "network:\n  redact_field: [email]\n").unwrap();
+        assert!(Config::load(Some(&file)).unwrap_err().to_string().contains("did you mean `network.redact_fields`"));
+        std::fs::write(&file, "timeouts:\n  element: 3\n").unwrap();
+        assert!(Config::load(Some(&file)).unwrap().unknown[0].contains("timeouts.element"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_made_up_company_of_the_old_template_is_ignored() {

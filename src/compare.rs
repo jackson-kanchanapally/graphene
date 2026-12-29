@@ -286,7 +286,12 @@ pub fn previous_run(output_root: &Path, current: &RunData) -> Option<(PathBuf, R
         }
         let Ok(r) = RunData::load(&d) else { continue };
         let b = &r.meta;
-        if !same_test(b, m) || b.platform != m.platform || b.app_id != m.app_id || matches!(b.status.as_str(), "error" | "running") {
+        if !same_test(b, m)
+            || b.platform != m.platform
+            || b.app_id != m.app_id
+            || matches!(b.status.as_str(), "error" | "running")
+            || b.mode == "verify" && m.mode != "verify"
+        {
             continue;
         }
         if r.steps.is_empty() {

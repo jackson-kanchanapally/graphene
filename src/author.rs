@@ -329,9 +329,34 @@ impl Author<'_> {
         let compiled = scenario::compile(line);
         if !compiled.complete() {
             let what = compiled.unresolved().first().map_or(line.to_string(), |t| t.to_string());
-            return self.say(&format!("Not understood: \"{what}\". Nothing was done. Type a number, or `help` for the words that work."));
+            let hint = scenario::hint(&what);
+            let hint = if hint.is_empty() { hint } else { format!("\n  → {hint}") };
+            return self
+                .say(&format!("Not understood: \"{what}\". Nothing was done. Type a number, or `help` for the words that work.{hint}"));
         }
         for action in compiled.actions() {
+            let mut action = action.clone();
+            // A password in the words is kept by a name, like one asked for.
+            if let Action::Input { text, .. } = &action
+                && !text.contains("${")
+                && self.s.types_password(&action)
+            {
+                let given = text.clone();
+                let Some((var, _)) = self.secret("That", Some(&given))? else { return self.say("Nothing was typed.") };
+                let name = format!("${{{var}}}");
+                if let Action::Input { text, .. } = &mut action {
+                    *text = name.clone();
+                }
+                let says = crate::ui::plain_step(&action.describe());
+                if let Action::Input { text, secret, .. } = &mut action {
+                    (*text, *secret) = (given, true);
+                }
+                self.s.record_text = Some(name);
+                if !self.perform(&action, Some(says.clone()), &says, false)? {
+                    return Ok(());
+                }
+                continue;
+            }
             let steps = match runner::with_values(self.s, vec![action.clone()]) {
                 Ok(s) => s,
                 Err(e) => return self.say(&format!("Nothing was done: {e:#}")),
@@ -376,7 +401,7 @@ impl Author<'_> {
                 self.perform(&Action::LongPress(at), Some(says.clone()), &says, false)?
             }
             _ if el.password => {
-                let Some((var, value)) = self.secret(&name)? else { return self.say("Nothing was typed.") };
+                let Some((var, value)) = self.secret(&format!("\"{name}\""), None)? else { return self.say("Nothing was typed.") };
                 self.s.record_text = Some(format!("${{{var}}}"));
                 let says = format!("Type ${{{var}}} into \"{name}\"");
                 let a = Action::Input { target: Some(at), text: value, clear: true, enter: false, secret: true };
@@ -402,9 +427,9 @@ impl Author<'_> {
         if done { self.show(false) } else { Ok(()) }
     }
 
-    /// The name and value of a password: the test keeps the name.
-    fn secret(&mut self, field: &str) -> Result<Option<(String, String)>> {
-        self.say(&format!("\"{field}\" is a password field. The test keeps a name for the password, never the password itself."))?;
+    /// The name and value of a password (`given`, when it is known already): the test keeps the name.
+    fn secret(&mut self, field: &str, given: Option<&str>) -> Result<Option<(String, String)>> {
+        self.say(&format!("{field} is a password field. The test keeps a name for the password, never the password itself."))?;
         let name = self.ask("Its name (Enter: TEST_PASSWORD): ")?.unwrap_or_default();
         let name: String = if name.is_empty() { "TEST_PASSWORD".into() } else { name };
         let name = name.trim_start_matches("${").trim_end_matches('}').to_string();
@@ -412,11 +437,17 @@ impl Author<'_> {
             self.say("A name has letters, digits and _ only.")?;
             return Ok(None);
         }
-        if let Some((_, v)) = self.secrets.iter().find(|(n, _)| *n == name) {
-            return Ok(Some((name, v.clone())));
-        }
-        if let Some(v) = util::lookup_var(&name, &Default::default()) {
+        let known = self.secrets.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
+        if let Some(v) = known.or_else(|| util::lookup_var(&name, &Default::default())) {
+            if given.is_some_and(|g| g != v) {
+                self.say(&format!("{name} already stands for another password. Give this one a name of its own."))?;
+                return Ok(None);
+            }
             return Ok(Some((name, v)));
+        }
+        if let Some(g) = given {
+            self.secrets.push((name.clone(), g.to_string()));
+            return Ok(Some((name, g.to_string())));
         }
         let Some(value) = self.ask_unseen(&format!("The password, for now ({name}): "))?.filter(|v| !v.is_empty()) else {
             return Ok(None);

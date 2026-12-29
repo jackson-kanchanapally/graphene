@@ -334,10 +334,10 @@ fn plain_failure(action: &str, error: &str) -> String {
         };
     }
     if let Some((what, rest)) = error.split_once(crate::session::NOT_FOUND_WITHIN) {
-        let (rest, near) = match rest.split_once(&format!(". {}", crate::session::DID_YOU_MEAN)) {
-            Some((r, n)) => (r, format!(" {}{n}", crate::session::DID_YOU_MEAN)),
-            None => (rest, String::new()),
-        };
+        let near = [crate::session::DID_YOU_MEAN, crate::session::OTHER_VALUE]
+            .iter()
+            .find_map(|w| rest.split_once(&format!(". {w}")).map(|(r, n)| (r, format!(" {w}{n}"))));
+        let (rest, near) = near.unwrap_or((rest, String::new()));
         let wait = secs(rest.trim_end_matches('.').trim_end_matches(" ms"));
         let what = plain_action(what);
         return if action.starts_with("Verify") || action.starts_with("Wait") {
@@ -410,20 +410,24 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
         };
         let key = if m.mode == "devices" { format!("{key}|{device}") } else { key };
         let idx: std::collections::BTreeSet<usize> = st.iter().map(|s| s.index).collect();
-        let found: Vec<&Finding> = run.data.findings.iter().filter(|f| f.step.is_some_and(|i| idx.contains(&i))).collect();
+        let found: Vec<&Finding> = run.data.findings.iter().filter(|f| f.steps().any(|i| idx.contains(&i))).collect();
         let failed = st.iter().position(|s| s.status == StepStatus::Failed).map(|i| (i + 1, st[i]));
         // (A session's name also stands for the steps without a flow.)
         let cut_off = file.is_empty() && m.unfinished.contains(&name);
+        // (The run failed for these: so did the test case they were found in.)
+        let serious = found.iter().any(|f| f.severity <= Severity::High);
         let mut status = match failed {
             Some(_) => "Fail",
             None if !st.is_empty() && st.iter().all(|s| s.status == StepStatus::Skipped) => "Blocked",
             None if cut_off => "Blocked",
+            None if serious => "Fail",
             None => "Pass",
         };
         let mut actual = match failed {
             Some((n, f)) => format!("Step {n} failed: {}", plain_failure(&f.action, f.error.as_deref().unwrap_or_default())),
             None if cut_off => "Not finished: the run was stopped before its end.".into(),
             None if status == "Blocked" => "Not run: an earlier step or its setup failed.".into(),
+            None if serious => "Every step passed, but a serious issue was found.".into(),
             None => "As expected.".into(),
         };
         // What the server said explains most failures; the rest of the issues are in the Defects sheet.
@@ -444,7 +448,7 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
         }
         let others: Vec<&&Finding> = found.iter().filter(|f| f.backend.is_none() && !f.title.starts_with("Step failed")).collect();
         for f in others.iter().filter(|f| f.severity <= Severity::High) {
-            actual.push_str(&format!("\nAlso found: {} ({}, {}).", f.title, f.severity.as_str(), f.id));
+            actual.push_str(&format!("\nAlso found: {} ({}).", f.title, f.severity.as_str()));
         }
         let minor: Vec<String> = [Severity::Medium, Severity::Low, Severity::Info]
             .iter()
@@ -464,9 +468,9 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
             .and_then(|(n, f)| shot((n - 1, &f)))
             .or_else(|| st.iter().enumerate().rev().find_map(shot))
             .or_else(|| {
-                found.iter().find_map(|f| f.evidence.iter().find(|e| is_image(e)).map(|p| (p.clone(), format!("Screenshot ({})", f.id))))
+                found.iter().find_map(|f| f.evidence.iter().find(|e| is_image(e)).map(|p| (p.clone(), format!("Screenshot: {}", f.title))))
             })
-            .or_else(|| found.iter().find_map(|f| f.backend.as_ref().map(|b| (b.request_file.clone(), format!("API log ({})", f.id)))));
+            .or_else(|| found.iter().find_map(|f| f.backend.as_ref().map(|b| (b.request_file.clone(), "API log".into()))));
         out.push(Exec {
             key,
             module,
@@ -482,13 +486,39 @@ fn executions(run: &Run) -> Vec<Exec<'_>> {
             run,
         });
     }
+    out.extend(not_started(run));
     out
+}
+
+/// The test cases of a run that could not be run at all.
+fn not_started(run: &Run) -> Vec<Exec<'_>> {
+    let m = &run.data.meta;
+    m.not_started
+        .iter()
+        .map(|t| Exec {
+            key: format!("file:{}|", t.file),
+            module: m.feature.clone().unwrap_or_else(|| "General".into()),
+            scenario: t.name.clone(),
+            case: TestCase::default(),
+            steps: vec![],
+            status: "Blocked",
+            actual: format!("Could not be run: {}", t.error),
+            defects: vec![],
+            evidence: None,
+            device: m.device.clone(),
+            file: t.file.clone(),
+            run,
+        })
+        .collect()
 }
 
 /// Test case ids graphene gave, kept in `.graphene/test-cases.json` so a test case keeps its id across runs.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Ids {
     ids: BTreeMap<String, String>,
+    /// `BUG-001` by what makes an issue the same one. A run numbers its findings from GF-001 again.
+    #[serde(default)]
+    defects: BTreeMap<String, String>,
 }
 
 impl Ids {
@@ -524,6 +554,17 @@ impl Ids {
         self.ids.insert(key.to_string(), id.clone());
         id
     }
+
+    /// The id of an issue, the same in every run that finds it.
+    fn defect(&mut self, key: &str) -> String {
+        if let Some(id) = self.defects.get(key) {
+            return id.clone();
+        }
+        let n = self.defects.values().filter_map(|v| v.strip_prefix("BUG-")?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
+        let id = format!("BUG-{n:03}");
+        self.defects.insert(key.to_string(), id.clone());
+        id
+    }
 }
 
 fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
@@ -557,6 +598,24 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
         };
         id_of.entry(e.key.clone()).or_insert(id);
     }
+
+    // (Numbered as they were found: the oldest run first.)
+    for run in runs.iter().rev() {
+        for f in &run.data.findings {
+            ids.defect(&issue_key(f));
+        }
+    }
+    let bug = |f: &Finding| ids.defects.get(&issue_key(f)).cloned().unwrap_or_default();
+    let bugs = |e: &Exec| -> String {
+        let mut all: Vec<String> = vec![];
+        for id in &e.defects {
+            let b = e.run.data.findings.iter().find(|f| f.id == *id).map(bug).unwrap_or_default();
+            if !b.is_empty() && !all.contains(&b) {
+                all.push(b);
+            }
+        }
+        all.join(", ")
+    };
 
     let case_columns: &[(&str, f64)] = &[
         ("Test Case ID", 12.0),
@@ -617,7 +676,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             Cell::text(e.status).styled(exec_style(e.status)),
             Cell::text(&e.actual),
             e.evidence.as_ref().map_or(Cell::empty(), |(p, what)| thumbs.cell(base, &e.run.dir, p, what)),
-            Cell::text(e.defects.join(", ")),
+            Cell::text(bugs(e)),
             Cell::text(when(&e.run.data.meta.started_at)),
             Cell::text(&e.device),
             Cell::text(earlier),
@@ -684,6 +743,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             ("Found On", 17.0),
             ("Device", 20.0),
             ("Run", 24.0),
+            ("Number in the Run", 10.0),
         ],
     );
     let mut summary = Sheet::new(
@@ -771,7 +831,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
             }
             let repro: Vec<String> = f.repro.iter().enumerate().map(|(i, r)| format!("{}. {r}", i + 1)).collect();
             defects.rows.push(vec![
-                Cell::text(&f.id),
+                Cell::text(bug(f)),
                 Cell::text(case.and_then(|e| id_of.get(&e.key).cloned()).unwrap_or_default()),
                 Cell::text(case.map(|e| e.module.clone()).or_else(|| f.feature.clone()).unwrap_or_default()),
                 Cell::text(&f.title),
@@ -791,6 +851,7 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
                 Cell::text(&t),
                 Cell::text(case.map(|e| e.device.clone()).unwrap_or_else(|| m.device.clone())),
                 Cell::text(&m.name),
+                Cell::text(&f.id),
             ]);
         }
 
@@ -805,11 +866,17 @@ fn sheets(runs: &[Run], base: &Path, ids: &mut Ids) -> Vec<Sheet> {
                     Cell::text(detail),
                 ]);
             };
+            // (By its lasting id: the run it is from may be gone by now.)
+            let called = |of: Option<&Run>, r: &crate::compare::FindingRef| {
+                let f = of.and_then(|r2| r2.data.findings.iter().find(|f| f.id == r.id));
+                format!("{} {}", f.map(bug).unwrap_or_default(), r.title).trim().to_string()
+            };
+            let before = runs.iter().find(|r| r.data.meta.run_id == c.baseline_run);
             for f in &c.new_findings {
-                add("New defect", Style::Bad, format!("{} {}", f.id, f.title), f.severity.clone());
+                add("New defect", Style::Bad, called(Some(run), f), f.severity.clone());
             }
             for f in &c.fixed_findings {
-                add("Fixed defect", Style::Good, format!("{} {}", f.id, f.title), f.severity.clone());
+                add("Fixed defect", Style::Good, called(before, f), f.severity.clone());
             }
             let flow_step = |flow: &Option<String>, action: &str| match flow {
                 Some(fl) => format!("{fl}: {action}"),
@@ -959,7 +1026,8 @@ mod tests {
         let crate::xlsx::Value::Picture(shot) = &pay[9].value else { panic!("no picture: {:?}", pay[9]) };
         assert_eq!((shot.alt.as_str(), shot.width, shot.height), ("Screenshot of step 1", 40, 80));
         assert_eq!(shot.link.as_deref(), Some("runs/20261202-100000-checkout/screenshots/003.jpg"));
-        assert_eq!(text(&pay[10]), "GF-001");
+        assert_eq!(text(&pay[10]), "BUG-001");
+        assert_eq!((text(&sh[1].rows[0][0]), text(&sh[1].rows[0][18])), ("BUG-001".into(), "GF-001".into()));
         assert_eq!(text(&pay[13]), "Pass", "the earlier result");
         assert_eq!(text(&sh[1].rows[0][1]), "CO_100", "the defect names its test case");
         assert_eq!(sh[3].rows.len(), 4, "run history: every execution");

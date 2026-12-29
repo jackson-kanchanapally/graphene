@@ -324,7 +324,12 @@ pub fn latest_run(cfg: &Config, feature: Option<&str>) -> Result<PathBuf> {
         }
         bail!("no test run in {} recorded `{want}`; test it first (e.g. `graphene test \"…\" --feature \"{want}\"`)", root.display());
     }
-    Ok(runs.remove(0))
+    // (A verification is about an issue of another run: that run, with its numbers, is the one people go on with.)
+    let tests = runs.iter().position(|d| {
+        let mode = std::fs::read(d.join("run.json")).ok().and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok());
+        mode.is_some_and(|m| m["meta"]["mode"] != "verify")
+    });
+    Ok(runs.remove(tests.unwrap_or(0)))
 }
 
 /// One test of the run: a flow (one run of it), with what it did and found.
@@ -334,6 +339,8 @@ struct Part<'a> {
     run: Option<&'a FlowRun>,
     steps: Vec<&'a StepRecord>,
     findings: Vec<&'a Finding>,
+    /// Serious issues of this test that are described with another device's.
+    elsewhere: Vec<String>,
     /// PASSED, FAILED, SKIPPED, or FLAKY for an attempt that failed before the flow passed.
     result: &'static str,
 }
@@ -374,10 +381,11 @@ fn parts<'a>(data: &'a RunData, steps: &[&'a StepRecord], findings: &[&'a Findin
             Some(r) if !r.passed && !failed && flaky(r) => "FLAKY",
             Some(r) if !r.passed => "FAILED",
             None if failed => "FAILED",
+            None if steps.iter().any(|s| data.serious_in(s.index, s.index) > 0) => "FAILED",
             _ if !steps.is_empty() && steps.iter().all(|s| s.status == StepStatus::Skipped) => "SKIPPED",
             _ => "PASSED",
         };
-        Part { name, feature: steps.iter().find_map(|s| s.feature.clone()), run, steps, findings: vec![], result }
+        Part { name, feature: steps.iter().find_map(|s| s.feature.clone()), run, steps, findings: vec![], elsewhere: vec![], result }
     };
     let mut out: Vec<Part> = vec![];
     let mut own: std::collections::HashSet<usize> = Default::default();
@@ -397,6 +405,11 @@ fn parts<'a>(data: &'a RunData, steps: &[&'a StepRecord], findings: &[&'a Findin
     }
     out.sort_by_key(|p| p.steps.first().map(|s| s.index));
     let mut other = vec![];
+    // (What another device saw first is told in full there, and is why this one failed all the same.)
+    for p in &mut out {
+        let also = findings.iter().filter(|f| f.severity <= Severity::High && f.seen_at.iter().any(|s| p.number(*s).is_some()));
+        p.elsewhere = also.map(|f| f.id.clone()).collect();
+    }
     for f in findings {
         let at = f.step.and_then(|n| out.iter().position(|p| p.number(n).is_some()));
         match at.or_else(|| out.iter().position(|p| f.step.is_none() && f.flow.as_ref() == Some(&p.name))) {
@@ -570,6 +583,12 @@ pub fn build(cfg: &Config, input: ReportInput, out: Option<&Path>) -> Result<Pat
                 l.y = band + 36.0;
                 l.badge(MARGIN, l.y, status, status_color);
                 l.y += 30.0;
+                let unable: Vec<String> = data.meta.not_started.iter().map(|t| t.name.clone()).collect();
+                let unable = (!unable.is_empty()).then(|| format!("Could not be run: {}.", unable.join(", ")));
+                for line in data.why().into_iter().chain(unable) {
+                    l.para(&line, 10.0, Font::Regular, INK);
+                    l.y += 6.0;
+                }
                 let mut rows = vec![
                     ("Project".to_string(), data.meta.project.clone()),
                     if several {
@@ -1104,6 +1123,15 @@ fn render_part(l: &mut Layout, p: &Part, i: usize, several: Option<bool>, pc: &P
         let why =
             format!("Step {}: {}\n{}", n + 1, plain_step(&s.action), util::truncate(&plain_step(s.error.as_deref().unwrap_or("")), 320));
         l.note(if p.result == "FLAKY" { "Failed once, then passed" } else { "Why it failed" }, &why, color);
+    } else if p.result == "FAILED" {
+        let serious: Vec<String> = p
+            .findings
+            .iter()
+            .filter(|f| f.severity <= Severity::High)
+            .map(|f| format!("{} {}", f.id, util::truncate(&plain_step(&f.title), 120)))
+            .chain(p.elsewhere.iter().map(|id| format!("{id} (described with the first device that saw it)")))
+            .collect();
+        l.note("Why it failed", &format!("Every step passed, but this was found on the way:\n{}", serious.join("\n")), color);
     }
 
     l.y += 10.0;
