@@ -1,5 +1,5 @@
 //! The screen map: every screen exploration reached, its elements and the way there from launch. Saved as
-//! `graphene/map.json` (merged run after run) and `graphene/map.md`, so flows can be written from it and from
+//! `.graphene/map.json` (merged run after run) and `.graphene/map.md`, so flows can be written from it and from
 //! the app's code without driving the app one step at a time.
 
 use serde::{Deserialize, Serialize};

@@ -367,9 +367,9 @@ fn ready_check(f: &Flow) -> Option<(crate::ui::Selector, u64)> {
     })
 }
 
-/// Run a plain-English scenario: deterministic when every clause compiles,
-/// otherwise via the built-in AI agent.
-pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: &str, force_ai: bool) -> Result<FlowResult> {
+/// Whether a scenario can run here, before any device is touched: it says something, its Figma links are whole, and
+/// what is not plain steps has an AI to do it.
+pub fn check_scenario(text: &str, ai: &crate::config::AiConfig, force_ai: bool) -> Result<scenario::Compiled> {
     let compiled = scenario::compile(text);
     if compiled.clauses.is_empty() {
         bail!("scenario is empty");
@@ -377,21 +377,40 @@ pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: 
     if let Some(e) = compiled.bad_figma_link() {
         bail!("{e}\n\nIn Figma, select the screen's frame and use Copy link to selection, then paste the whole link.");
     }
+    if (!compiled.complete() || force_ai) && !crate::agent::configured(ai) {
+        bail!(
+            "these scenario lines need AI interpretation:\n  - {}\n\nOptions:\n  • run graphene from your AI harness (Claude Code, Codex, OpenCode…) via MCP — the harness drives the steps, no API key needed\n  • enable the built-in agent: set ANTHROPIC_API_KEY (or run `ant auth login` and set ai.ant_login: true), or configure `ai.provider`/`ai.base_url` in graphene.yaml\n  • rephrase using explicit steps, e.g. tap \"Sign in\", enter \"x\" into Email, verify \"Welcome\" is shown\n\nParsed plan:\n{}",
+            compiled.unresolved().join("\n  - "),
+            compiled.plan()
+        );
+    }
+    // (A missing value too: a test without its password would otherwise stop halfway, with things changed.)
+    if let Some(name) = crate::util::missing_vars(text, &Default::default()).first() {
+        bail!("{}", crate::util::missing_var_help(name));
+    }
+    Ok(compiled)
+}
+
+/// Steps made from words, with the values of the `${NAME}`s in them.
+pub fn with_values(s: &mut Session, mut steps: Vec<Action>) -> Result<Vec<Action>> {
+    for a in &mut steps {
+        s.given_texts.extend(a.give_values()?);
+    }
+    Ok(steps)
+}
+
+/// Run a plain-English scenario: deterministic when every clause compiles,
+/// otherwise via the built-in AI agent.
+pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: &str, force_ai: bool) -> Result<FlowResult> {
+    let compiled = check_scenario(text, &s.cfg.ai, force_ai)?;
     if compiled.complete() && !force_ai {
-        let mut steps = compiled.actions();
+        let mut steps = with_values(s, compiled.actions())?;
         if !matches!(steps.first(), Some(Action::Launch { .. })) {
             steps.insert(0, Action::Launch { clear_state: false });
         }
         designs_sent(s, &steps)?;
         let f = Flow { name: name.into(), feature, steps, ..Default::default() };
         return Ok(run_flow(s, &f));
-    }
-    if !crate::agent::configured(&s.cfg.ai) {
-        bail!(
-            "these scenario lines need AI interpretation:\n  - {}\n\nOptions:\n  • run graphene from your AI harness (Claude Code, Codex, OpenCode…) via MCP — the harness drives the steps, no API key needed\n  • enable the built-in agent: set ANTHROPIC_API_KEY (or run `ant auth login` and set ai.ant_login: true), or configure `ai.provider`/`ai.base_url` in graphene.yaml\n  • rephrase using explicit steps, e.g. tap \"Sign in\", enter \"x\" into Email, verify \"Welcome\" is shown\n\nParsed plan:\n{}",
-            compiled.unresolved().join("\n  - "),
-            compiled.plan()
-        );
     }
     s.set_flow(Some(name.into()), feature);
     if !s.quiet {

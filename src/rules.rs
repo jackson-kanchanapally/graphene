@@ -113,7 +113,17 @@ impl Test {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         if path.extension().is_some_and(|x| x == "md" || x == "txt") {
             let (name, feature, case, body) = scenario::meta(&text);
-            let checks = scenario::compile(&body).clauses.into_iter().filter(|c| c.action.as_ref().is_some_and(is_check)).map(|c| c.text);
+            // Written as a flow has them, so that they are put in words alike (`"Paid" is shown`).
+            let as_in_a_flow = |c: scenario::Clause| match &c.action {
+                Some(flow::Action::AssertVisible { target, .. }) => {
+                    format!("assert_visible: {}", serde_json::to_string(&crate::record::selector_value(target)).unwrap_or_default())
+                }
+                Some(flow::Action::AssertNotVisible { target, .. }) => {
+                    format!("assert_not_visible: {}", serde_json::to_string(&crate::record::selector_value(target)).unwrap_or_default())
+                }
+                _ => c.text,
+            };
+            let checks = scenario::compile(&body).clauses.into_iter().filter(|c| c.action.as_ref().is_some_and(is_check)).map(as_in_a_flow);
             return Test {
                 stem,
                 id: case.id.unwrap_or_default(),

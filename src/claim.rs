@@ -31,16 +31,38 @@ impl Holder {
 /// A device held by this process until dropped.
 #[derive(Debug)]
 pub struct Claim {
-    file: PathBuf,
+    /// None for what needs no claim: a browser of the run's own.
+    file: Option<PathBuf>,
+}
+
+impl Claim {
+    /// For a device that many runs can use at once.
+    pub fn none() -> Claim {
+        Claim { file: None }
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
+        if let Some(f) = &self.file {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
 
-fn dir() -> PathBuf {
+/// Another graphene run holds the device. Any other error of [`take`] is the claim folder's.
+#[derive(Debug)]
+pub struct Busy(pub String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
+pub fn dir() -> PathBuf {
     crate::util::graphene_home().join("claims")
 }
 
@@ -51,13 +73,21 @@ fn file_in(dir: &Path, device_id: &str) -> PathBuf {
 
 /// Whether `pid` is a running graphene (a pid of a process that ended can be reused by another program).
 fn graphene_alive(pid: u32) -> bool {
+    // Linux says it in /proc, also in a container without `ps`.
+    if cfg!(target_os = "linux") && Path::new("/proc/self").exists() {
+        return std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.to_lowercase().contains("graphene"));
+    }
     // Windows has no `ps`: `tasklist` names the program of a pid (and prints "INFO: No tasks…" for none).
     let out = if cfg!(windows) {
         Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).stderr(Stdio::null()).output()
     } else {
         Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).stderr(Stdio::null()).output()
     };
-    out.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).to_lowercase().contains("graphene"))
+    match out {
+        Ok(o) => o.status.success() && String::from_utf8_lossy(&o.stdout).to_lowercase().contains("graphene"),
+        // No way to tell: the claim stands. Taking it over could put two runs on one device.
+        Err(_) => true,
+    }
 }
 
 /// Who holds a device, if a running graphene process does. With `alive` to tell (tests use their own).
@@ -75,13 +105,13 @@ fn take_in(dir: &Path, device_id: &str, device: &str, run: &str, alive: &dyn Fn(
             Ok(mut f) => {
                 use std::io::Write;
                 f.write_all(&serde_json::to_vec_pretty(&me)?)?;
-                return Ok(Claim { file });
+                return Ok(Claim { file: Some(file) });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // A file being written has no holder yet: give its writer a moment.
                 let h = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Holder>(&t).ok());
                 match h {
-                    Some(h) if alive(h.pid) => bail!("{}", h.describe()),
+                    Some(h) if alive(h.pid) => return Err(Busy(h.describe()).into()),
                     Some(_) => {
                         let _ = std::fs::remove_file(&file);
                     }
@@ -162,6 +192,22 @@ mod tests {
         let _c = take_in(&d, "UDID-1", "iPhone Air", "Login", &dead).unwrap();
         assert_eq!(holder_in(&d, "UDID-1", &dead).map(|h| h.pid), Some(std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_is_not_a_busy_device() {
+        let d = tmp("unwritable");
+        std::fs::create_dir_all(d.parent().unwrap()).unwrap();
+        std::fs::write(&d, "a file where the folder should be").unwrap();
+        let alive = |_: u32| true;
+        let e = take_in(&d, "UDID-1", "iPhone Air", "Login", &alive).unwrap_err();
+        assert!(e.downcast_ref::<Busy>().is_none(), "{e}");
+        let _ = std::fs::remove_file(&d);
+        let held = tmp("held");
+        let _c = take_in(&held, "UDID-1", "iPhone Air", "Checkout", &alive).unwrap();
+        let e = take_in(&held, "UDID-1", "iPhone Air", "Login", &alive).unwrap_err();
+        assert!(e.downcast_ref::<Busy>().is_some(), "{e}");
+        let _ = std::fs::remove_dir_all(&held);
     }
 
     #[test]

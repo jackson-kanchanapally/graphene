@@ -1,6 +1,6 @@
 # Flow steps
 
-A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. `graphene run login` runs the saved flow `login.yaml`, `graphene run all` every one, and `graphene run` lists them. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Maestro flow files run too: see [Running Maestro flows](compatible-flows.md).
+A flow is YAML with `name`, optional `feature`, `env`, `continue_on_failure` and `steps`. `tags: [smoke, payments]` lets `graphene run <folder> --tags smoke --exclude-tags slow` pick flows. `graphene run login` runs the saved flow `login.yaml`, `graphene run all` every one, and `graphene list` lists them. A bare list of steps also works. `${VAR}` is expanded from `env:` first, then from `graphene run -e VAR=value`, then from the process environment. Tests in plain words take `${VAR}` and `graphene test -e VAR=value` the same way. Maestro flow files run too: see [Running Maestro flows](compatible-flows.md).
 
 ## Failures a test makes on purpose
 
@@ -52,7 +52,7 @@ Anywhere a step targets an element:
 | `{ text: "Buy", index: 1 }` | second match |
 | `{ point: "50%,80%" }` | screen coordinates (absolute or %). Only for what has no element: see [Fixed positions](#fixed-positions) |
 | `{ matches: "Order \\d+" }` | a regular expression that the whole text or description matches (`id_matches` for the id) |
-| `{ text: "Delete", right_of: { text: "Order 7" } }` | the nearest one `above`, `below`, `left_of` or `right_of` another element, or inside it (`child_of`). `left_of` and `right_of` are in the same row: `{ class: Button, left_of: { contains: "Remind me" } }` is the check box beside that text |
+| `{ text: "Delete", right_of: { text: "Order 7" } }` | the nearest one `above`, `below`, `left_of` or `right_of` another element, or inside it (`child_of`). `left_of` and `right_of` are in the same row: `{ class: Button, left_of: { contains: "Remind me" } }` is the check box beside that text. The other element can be plain text, as a step takes it: `{ text: "$50", below: "Gift card" }` |
 | `{ text: "Pay", enabled: true }` | only in that state: `enabled`, `checked`, `selected`, `focused` |
 
 ## Steps

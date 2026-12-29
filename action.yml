@@ -9,7 +9,7 @@ inputs:
     description: "What to run, one per line: `all`, a test's name, a feature, a tag, or files and folders. Empty: only install graphene."
     default: all
   options:
-    description: "More options of `graphene run`, such as `-d chrome-phone --pdf` (separated by spaces)"
+    description: "More options of `graphene run`, such as `-d chrome-phone --pdf` (separated by spaces; quote a value with spaces: `-f 'Shopping cart'`)"
     default: ""
   working-directory:
     description: The folder of the project that has graphene's config
@@ -57,7 +57,12 @@ runs:
           line="${line%$'\r'}"
           if [ -n "${line//[[:space:]]/}" ]; then tests+=("$line"); fi
         done <<< "$TESTS"
-        read -r -a options <<< "$OPTIONS"
+        # Quotes work as in a shell (-f "Shopping cart"), but nothing in it is run.
+        options=()
+        if [ -n "${OPTIONS//[[:space:]]/}" ]; then
+          split="$(printf '%s\n' "$OPTIONS" | xargs -n1 printf '%s\n')"
+          while IFS= read -r o; do options+=("$o"); done <<< "$split"
+        fi
         code=0
         graphene run "${tests[@]}" ${options[@]+"${options[@]}"} || code=$?
         graphene results >> "$GITHUB_STEP_SUMMARY" || true

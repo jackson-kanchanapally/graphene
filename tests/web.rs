@@ -120,6 +120,19 @@ fn a_plain_english_test_does_what_it_says_and_is_kept_once_it_passes() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("Type \"mug\"") && text.contains("Saved this session as a replayable flow"), "{text}");
     assert_eq!(flows(), before + 1);
+
+    // Values given with -e are typed, a secret one is masked, and the flow that is kept has the names, not the values.
+    let secret = "zebra-4711";
+    let words = "open the app, enter \"${WORD}\" into Search, verify \"Desk lamp\" is shown, enter \"${SHOP_PASSWORD}\" into Search";
+    let args = ["test", words, "-e", "WORD=lamp", "-e", &format!("SHOP_PASSWORD={secret}"), "--name", "values"];
+    let (code, text) = graphene(&dir, &args);
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains(secret), "{text}");
+    let kept: String = std::fs::read_dir(dir.join("flows")).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+    assert!(kept.contains("${WORD}") && kept.contains("${SHOP_PASSWORD}") && !kept.contains(secret), "{kept}");
+    let (code, text) = graphene(&dir, &["test", "open the app, enter \"${NOT_GIVEN}\" into Search", "--json"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("NOT_GIVEN is not set") && text.contains("\"status\":\"error\""), "{text}");
 }
 
 /// Figma on this computer: it answers every frame with the design in tests/design, for the token "test-token", and

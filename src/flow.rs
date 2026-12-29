@@ -349,6 +349,51 @@ impl Action {
         )
     }
 
+    /// The texts of a step that may hold a `${NAME}`: what it types, the address it opens, the words it looks for.
+    fn texts_mut(&mut self) -> Vec<&mut String> {
+        fn of(s: &mut Selector) -> Vec<&mut String> {
+            [&mut s.any, &mut s.text, &mut s.contains, &mut s.desc, &mut s.id, &mut s.matches].into_iter().flatten().collect()
+        }
+        match self {
+            Action::Input { target, text, .. } => target.iter_mut().flat_map(of).chain([text]).collect(),
+            Action::Keypad { keys, .. } => vec![keys],
+            Action::OpenLink(url) => vec![url],
+            Action::ExpectApi { url_contains, .. } => vec![url_contains],
+            Action::Tap(t)
+            | Action::LongPress(t)
+            | Action::Hover(t)
+            | Action::ScrollTo { target: t, .. }
+            | Action::MultiTap { target: t, .. }
+            | Action::SwipeFrom { from: t, .. }
+            | Action::WaitFor { target: t, .. }
+            | Action::AssertVisible { target: t, .. }
+            | Action::AssertNotVisible { target: t, .. } => of(t),
+            Action::Block(b) => b.steps.iter_mut().flat_map(Action::texts_mut).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Put the values of `${NAME}` into a step made from words (a flow's are put in as it is read). What is typed from
+    /// one named like a secret is masked. Returns each text as it is now and as it was, for a recording to keep the name.
+    pub fn give_values(&mut self) -> Result<Vec<(String, String)>> {
+        let none = HashMap::new();
+        if let Action::Input { text, secret, .. } = self {
+            *secret |= crate::util::mentions_secret_var(text);
+        }
+        let mut put = vec![];
+        for t in self.texts_mut().into_iter().filter(|t| t.contains("${")) {
+            if let Some(name) = crate::util::missing_vars(t, &none).first() {
+                bail!("{}", crate::util::missing_var_help(name));
+            }
+            let raw = std::mem::take(t);
+            *t = crate::util::expand_vars(&raw, &none);
+            if !t.is_empty() {
+                put.push((t.clone(), raw));
+            }
+        }
+        Ok(put)
+    }
+
     /// The element the step is about, if it has one.
     pub fn target(&self) -> Option<&Selector> {
         match self {
@@ -972,6 +1017,18 @@ fn read_saved(path: PathBuf) -> Saved {
     let head = head.and_then(|d| <Value as serde::Deserialize>::deserialize(d).ok()).unwrap_or(Value::Null);
     let field = |k: &str| get_str(&head, k).unwrap_or_default();
     let tags = get(&head, "tags").and_then(Value::as_sequence).cloned().unwrap_or_default();
+    if matches!(path.extension().and_then(|x| x.to_str()), Some("md" | "txt")) {
+        // A scenario in words: its `# Title`, `Feature:` and `ID:` lines.
+        let (name, feature, case, _) = crate::scenario::meta(&text);
+        return Saved {
+            stem: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            name: name.unwrap_or_default(),
+            feature: feature.unwrap_or_default(),
+            id: case.id.unwrap_or_default(),
+            tags: vec![],
+            path,
+        };
+    }
     Saved {
         stem: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         name: field("name"),
@@ -990,6 +1047,16 @@ fn words_of(s: &str) -> Vec<String> {
 fn nearly(a: &str, b: &str) -> bool {
     let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
     a == b || same >= 4 && a.chars().count() - same <= 3 && b.chars().count() - same <= 3
+}
+
+/// Whether some saved test has every word of `text`, or one nearly the same ("cart removal" for "Cart: remove").
+pub fn says_all(dir: &Path, text: &str) -> bool {
+    let asked = words_of(text);
+    !asked.is_empty()
+        && saved(dir).iter().any(|t| {
+            let has = words_of(&format!("{} {} {}", t.stem, t.name, t.feature));
+            asked.iter().all(|w| has.iter().any(|h| nearly(w, h)))
+        })
 }
 
 fn list(tests: &[&Saved]) -> String {
@@ -1193,6 +1260,39 @@ pub fn matching(dir: &Path, what: &str) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_made_from_words_get_values_and_are_recorded_with_the_names() {
+        let step = |t: &str| crate::scenario::compile(t).actions().remove(0);
+        // (HOME is set everywhere the tests run.)
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+        let (Ok(home), Ok(_)) = (home, std::env::var("HOME")) else { return };
+        let mut a = step("enter \"${HOME}\" into Search");
+        let given = a.give_values().unwrap();
+        assert!(matches!(&a, Action::Input { text, secret: false, .. } if *text == home), "{a:?}");
+        assert_eq!(given, [(home.clone(), "${HOME}".to_string())]);
+        let mut seen = step("verify \"${HOME}\" is shown");
+        let given = seen.give_values().unwrap();
+        let mut kept = crate::record::step_value(&seen, None).unwrap();
+        crate::record::replace_texts(&mut kept, &|t| given.iter().find(|(now, _)| now == t).map(|(_, raw)| raw.clone()));
+        let kept = serde_yaml::to_string(&kept).unwrap();
+        assert!(kept.contains("${HOME}") && !kept.contains(&home), "{kept}");
+        let missing = step("enter \"${GRAPHENE_NO_SUCH_VALUE}\" into Search").give_values().unwrap_err().to_string();
+        assert!(missing.contains("GRAPHENE_NO_SUCH_VALUE is not set"), "{missing}");
+    }
+
+    #[test]
+    fn a_scenario_in_words_is_found_by_its_title_feature_and_id() {
+        let d = std::env::temp_dir().join(format!("graphene-words-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("01-basic.md"), "# Find a lamp\nFeature: Search\nID: SE_1\n\n1. Open the app\n").unwrap();
+        let t = &saved(&d)[0];
+        assert_eq!((t.stem.as_str(), t.name.as_str(), t.feature.as_str(), t.id.as_str()), ("01-basic", "Find a lamp", "Search", "SE_1"));
+        for asked in ["Search", "find a lamp", "SE_1"] {
+            assert_eq!(pick(&d, &[PathBuf::from(asked)]).unwrap(), [d.join("01-basic.md")], "{asked}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_test_names_the_failures_it_makes_on_purpose() {

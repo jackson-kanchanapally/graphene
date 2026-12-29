@@ -276,6 +276,8 @@ pub struct Session {
     pub record: bool,
     /// The text of the next step exactly as given (`${APP_PIN}`): recorded instead of its value.
     pub record_text: Option<String>,
+    /// Texts with the values of `${NAME}` in them, and as they were given: only the latter are recorded.
+    pub given_texts: Vec<(String, String)>,
     /// The flow file (if any) and step being run, for healing.
     pub replaying: Option<(Option<PathBuf>, usize)>,
     /// What the steps of the flow being run touched when it last passed (see known.rs).
@@ -460,6 +462,7 @@ impl Session {
             stopped: false,
             record: true,
             record_text: None,
+            given_texts: vec![],
             replaying: None,
             last_target: None,
             touched: vec![],
@@ -1120,7 +1123,14 @@ impl Session {
             }
             a => a.clone(),
         };
-        if let Some(step) = record::step_value(&action, raw.as_deref()) {
+        let as_given = |t: &str| self.given_texts.iter().find(|(now, _)| now == t).map(|(_, raw)| raw.clone());
+        let raw = raw.or_else(|| match &action {
+            Action::Input { text, .. } => as_given(text),
+            Action::Keypad { keys, .. } => as_given(keys),
+            _ => None,
+        });
+        if let Some(mut step) = record::step_value(&action, raw.as_deref()) {
+            record::replace_texts(&mut step, &as_given);
             self.recorded.push((step, action.mutates()));
         }
     }
@@ -2547,7 +2557,7 @@ impl Session {
         issues = rest;
         let small: Vec<_> = small.into_iter().filter(|i| !self.findings.seen(&i.key)).collect();
         if small.len() > 1 {
-            let sizes: Vec<String> = small.iter().map(|i| i.title.trim_start_matches("Small touch target: ").to_string()).collect();
+            let sizes = same_counted(small.iter().map(|i| i.title.trim_start_matches("Small touch target: ")));
             issues.push(crate::checks::UiIssue {
                 // (Named, as one is: `Small touch targets: "Back" (16x32pt), "Add" (52x20pt)`.)
                 title: match sizes.len() {
@@ -3791,8 +3801,27 @@ fn still_there(els: &[Element], place: Rect, touched: Option<&Element>) -> bool 
     els.iter().any(|e| e.bounds == place && touched.is_none_or(|t| t.class == e.class && (e.editable || t.label() == e.label())))
 }
 
+/// Each once, in the order first seen, with how many there are when more than one: one button per row of a list
+/// (`"Remove" (100x19pt) ×3`) is not three names.
+fn same_counted<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen: Vec<(&str, usize)> = vec![];
+    for it in items {
+        match seen.iter_mut().find(|(s, _)| *s == it) {
+            Some((_, n)) => *n += 1,
+            None => seen.push((it, 1)),
+        }
+    }
+    seen.into_iter().map(|(s, n)| if n > 1 { format!("{s} ×{n}") } else { s.to_string() }).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_same_small_target_in_every_row_is_named_once_with_a_count() {
+        let names = ["\"Back\" (9x16pt)", "\"Pay\" (100x19pt)", "\"Pay\" (100x19pt)", "\"Pay\" (100x19pt)"];
+        assert_eq!(super::same_counted(names.into_iter()), vec!["\"Back\" (9x16pt)", "\"Pay\" (100x19pt) ×3"]);
+    }
+
     #[test]
     fn tells_text_typed_in_another_script() {
         assert_eq!(super::foreign_script("१०"), Some("Devanagari"));

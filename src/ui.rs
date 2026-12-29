@@ -30,17 +30,24 @@ pub struct Selector {
     pub checked: Option<bool>,
     pub selected: Option<bool>,
     pub focused: Option<bool>,
-    /// Where it is relative to another element; the nearest one is taken.
+    /// Where it is relative to another element; the nearest one is taken. Each, like `child_of` and `has`, takes
+    /// a plain text as a step does (`below: "Total"`) or the long form (`below: { text: Total }`).
+    #[serde(deserialize_with = "nested")]
     pub above: Option<Box<Selector>>,
+    #[serde(deserialize_with = "nested")]
     pub below: Option<Box<Selector>>,
+    #[serde(deserialize_with = "nested")]
     pub left_of: Option<Box<Selector>>,
+    #[serde(deserialize_with = "nested")]
     pub right_of: Option<Box<Selector>>,
     /// `above` … `right_of` go by distance alone, as Maestro's do.
     #[serde(skip)]
     pub by_distance: bool,
     /// Inside this element.
+    #[serde(deserialize_with = "nested")]
     pub child_of: Option<Box<Selector>>,
-    /// With all of these inside it.
+    /// With all of these inside it: one, or a list.
+    #[serde(deserialize_with = "nested_list")]
     pub has: Vec<Selector>,
     /// Width, height and how far off each may be.
     pub size: Option<(Option<i32>, Option<i32>, i32)>,
@@ -90,6 +97,24 @@ pub fn plain_step(desc: &str) -> String {
             .into_owned();
     }
     s
+}
+
+/// A selector inside another (`below`, `child_of`…): a plain text or number, as a step takes, or the long form.
+fn nested<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<Selector>>, D::Error> {
+    let v = Option::<serde_yaml::Value>::deserialize(d)?;
+    match v {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(v) => Selector::from_yaml(&v).map(|s| Some(Box::new(s))).map_err(serde::de::Error::custom),
+    }
+}
+
+/// `has:` with one selector or a list of them, each as `nested` takes it.
+fn nested_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Selector>, D::Error> {
+    match serde_yaml::Value::deserialize(d)? {
+        serde_yaml::Value::Null => Ok(vec![]),
+        serde_yaml::Value::Sequence(items) => items.iter().map(|v| Selector::from_yaml(v).map_err(serde::de::Error::custom)).collect(),
+        one => Selector::from_yaml(&one).map(|s| vec![s]).map_err(serde::de::Error::custom),
+    }
 }
 
 impl Selector {
@@ -665,6 +690,23 @@ mod tests {
         assert!(mentions("$100.00", "100") && mentions("Step 2 of 3", "2") && mentions("Total 0", "0"));
         assert!(!mentions("Paid $1.00", "0") && !mentions("$10,000", "10") && !mentions("$1,100", "100") && !mentions("2100", "100"));
         assert!(mentions("Payment", "pay"), "words as before");
+    }
+
+    #[test]
+    fn a_selector_inside_another_takes_a_plain_text_as_a_step_does() {
+        let short: Selector = serde_yaml::from_str("{ text: \"$50\", below: \"Gift card\" }").unwrap();
+        let long: Selector = serde_yaml::from_str("{ text: \"$50\", below: { text: \"Gift card\" } }").unwrap();
+        assert_eq!(short.below.as_ref().unwrap().any.as_deref(), Some("Gift card"));
+        assert_eq!(long.below.as_ref().unwrap().text.as_deref(), Some("Gift card"));
+        let s: Selector = serde_yaml::from_str("{ class: Cell, child_of: List, has: Delete, right_of: 7 }").unwrap();
+        assert_eq!(s.child_of.unwrap().any.as_deref(), Some("List"));
+        assert_eq!(s.has.len(), 1);
+        assert_eq!(s.right_of.unwrap().any.as_deref(), Some("7"));
+        let list: Selector = serde_yaml::from_str("{ has: [Delete, { text: Edit }] }").unwrap();
+        assert_eq!(list.has.len(), 2);
+        // What a recording writes reads back the same.
+        let again: Selector = serde_yaml::from_value(crate::record::selector_value(&short)).unwrap();
+        assert_eq!(again.describe(), short.describe());
     }
 
     #[test]

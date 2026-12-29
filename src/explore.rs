@@ -22,7 +22,7 @@ pub struct ExploreResult {
     pub screens: usize,
     pub relaunches: usize,
     pub stopped_because: String,
-    /// The screen map updated with what this exploration saw (`graphene/map.md`).
+    /// The screen map updated with what this exploration saw (`.graphene/map.md`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub map_file: Option<String>,
 }

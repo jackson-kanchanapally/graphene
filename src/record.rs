@@ -136,6 +136,20 @@ fn ms(v: u64) -> Value {
     s(&format!("{v}ms"))
 }
 
+/// Put other texts in a step, wherever it has them: `${ACCOUNT}` for the account that was looked for.
+pub fn replace_texts(v: &mut Value, by: &dyn Fn(&str) -> Option<String>) {
+    match v {
+        Value::String(t) => {
+            if let Some(other) = by(t) {
+                *t = other;
+            }
+        }
+        Value::Sequence(l) => l.iter_mut().for_each(|x| replace_texts(x, by)),
+        Value::Mapping(m) => m.iter_mut().for_each(|(_, x)| replace_texts(x, by)),
+        _ => {}
+    }
+}
+
 /// A flow step for an action. `raw_text` is the text as the user gave it (`${APP_PIN}`), recorded instead of the
 /// expanded value. Returns `None` for steps not worth replaying (waits, notes).
 pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {

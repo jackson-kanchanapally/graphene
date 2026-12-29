@@ -5,7 +5,7 @@ graphene integrates two ways:
 1. **MCP server** (`graphene mcp`, stdio). The harness's model is the tester: it reads numbered screen elements (and screenshots when a step fails or it asks for one), acts, asserts and reports what it sees. graphene adds evidence, automatic crash/UI/API detection, triage, fix prompts, backend logs and reports. No extra API key is needed.
 2. **CLI with `--json`** for agents without MCP (pi, shell-only agents, CI). `AGENTS.md` tells them how to use it.
 
-`graphene init` sets up both. Use `--harness claude,codex,…` to pick, or `--harness antigravity` for Antigravity's global config.
+`graphene init` sets up both. Use `--harness claude,codex,…` to pick, `--harness antigravity` for Antigravity's global config, or `--harness none` for no AI agent at all. A config file with comments or trailing commas is left as it is: `init` prints the entry to add to it.
 
 ## Slash command
 

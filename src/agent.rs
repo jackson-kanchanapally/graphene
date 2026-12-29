@@ -335,10 +335,19 @@ pub fn run(s: &mut Session, scenario: &str, plan_hint: Option<&str>) -> Result<A
             continue;
         }
 
-        let Some(action) = to_action(&d) else {
+        let Some(mut action) = to_action(&d) else {
             history.push(format!("- invalid action `{act}` ignored"));
             continue;
         };
+        // `${NAME}` is given its value only when the scenario itself names it: a screen that tells the model to type
+        // `${SOME_KEY}` must not get it.
+        let named = crate::util::var_names(d["text"].as_str().unwrap_or_default());
+        if !named.is_empty() && named.iter().all(|n| crate::util::var_names(scenario).contains(n)) {
+            match action.give_values() {
+                Ok(given) => s.given_texts.extend(given),
+                Err(e) => bail!("{e:#}"),
+            }
+        }
         let key = format!("{act}|{}|{}|{}", d["element"], d["text"], screen.len());
         repeats = if key == last_key { repeats + 1 } else { 0 };
         last_key = key;

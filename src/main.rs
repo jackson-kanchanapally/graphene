@@ -108,9 +108,10 @@ struct RunOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create graphene.yaml, examples, and wire graphene into AI harnesses
+    /// Create .graphene/graphene.yaml and examples, and wire graphene into AI harnesses (`--harness none`: no AI files)
     Init {
-        /// claude, codex, opencode, cursor, gemini, agents, antigravity, all (default: all project-level)
+        /// claude, codex, opencode, cursor, gemini, agents, antigravity, all (default: all project-level), or none for no
+        /// AI harness files
         #[arg(long, value_delimiter = ',')]
         harness: Vec<String>,
         /// Overwrite existing files
@@ -122,12 +123,15 @@ enum Cmd {
     },
     /// Check tools, devices, config, CA and AI credentials
     Doctor,
+    /// List the saved tests, with their features: what `graphene run <name>` can run
+    List,
     /// List devices, emulators, simulators and browsers
     Devices {
+        /// Print the list as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Run saved tests, without AI: `graphene run` lists them, `graphene run login` runs one, `graphene run all` all
+    /// Run saved tests, without AI: `graphene run login` runs one, `graphene run "Cart"` a feature, `graphene run all` all (`graphene list` lists them)
     Run {
         /// A test's name (or a part of it), a feature, a tag, `all`, or files and folders: YAML flows (graphene's or
         /// Maestro's) and plain-English scenarios (.md/.txt). Nothing: list the saved tests
@@ -165,16 +169,22 @@ enum Cmd {
     Test {
         /// e.g. "open the app, tap Sign in, enter \"qa@x.com\" into Email and verify \"Welcome\" is shown"
         scenario: String,
+        /// Have the AI agent drive it, even when every step is plain
         #[arg(long)]
         ai: bool,
+        /// A value for `${NAME}` in the scenario (repeatable)
+        #[arg(long = "env", short = 'e', value_name = "NAME=VALUE")]
+        env: Vec<String>,
         #[command(flatten)]
         opts: RunOpts,
     },
-    /// Explore the app without test cases; also updates the screen map (graphene/map.md) flows can be written from
+    /// Explore the app without test cases; also updates the screen map (.graphene/map.md) flows can be written from
     #[command(visible_alias = "map")]
     Explore {
+        /// Stop after this many taps and entries (default: explore.max_actions)
         #[arg(long)]
         max_actions: Option<usize>,
+        /// Stop after this many minutes (default: explore.max_minutes)
         #[arg(long)]
         minutes: Option<u64>,
         /// Comma-separated keywords to prioritise
@@ -190,15 +200,19 @@ enum Cmd {
     },
     /// Print the current screen's elements (and optionally save a screenshot)
     Inspect {
+        /// android | ios | web
         #[arg(long, short = 'p')]
         platform: Option<Platform>,
+        /// Device serial / UDID / name, or a browser
         #[arg(long, short = 'd')]
         device: Option<String>,
         /// Address of a web app (default: app.web.url)
         #[arg(long)]
         app: Option<String>,
+        /// Print the elements as JSON
         #[arg(long)]
         json: bool,
+        /// Save a screenshot to this file too
         #[arg(long)]
         screenshot: Option<PathBuf>,
     },
@@ -207,8 +221,10 @@ enum Cmd {
     Report {
         /// Run folder (default: the newest run, for --feature the newest that tested it)
         run_dir: Option<PathBuf>,
+        /// Report on this feature only
         #[arg(long, short = 'f')]
         feature: Option<String>,
+        /// Where to write the PDF (default: the run folder)
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
         /// Markdown document to render (`# Title`, `## Section`…), e.g. release notes; `-` reads stdin
@@ -224,10 +240,13 @@ enum Cmd {
     },
     /// Show / install the local CA used to decrypt HTTPS API traffic
     Ca {
+        /// Install it on a device (without: show where it is)
         #[arg(long)]
         install: bool,
+        /// android | ios
         #[arg(long, short = 'p')]
         platform: Option<Platform>,
+        /// Device serial / UDID / name
         #[arg(long, short = 'd')]
         device: Option<String>,
     },
@@ -240,6 +259,7 @@ enum Cmd {
     },
     /// Run the API capture proxy standalone and print calls (physical devices, debugging)
     Proxy {
+        /// Port to listen on (default: network.proxy_port)
         #[arg(long)]
         port: Option<u16>,
         /// Tunnel HTTPS without decrypting
@@ -284,8 +304,10 @@ enum Cmd {
         /// Run folder the finding is in (default: the newest run)
         #[arg(long)]
         run: Option<PathBuf>,
+        /// Device serial / UDID / name, or a browser
         #[arg(long, short = 'd')]
         device: Option<String>,
+        /// Print the result as JSON
         #[arg(long)]
         json: bool,
     },
@@ -297,6 +319,7 @@ enum Cmd {
         /// Run folder to compare with (default: the previous run of the same test)
         #[arg(long)]
         against: Option<PathBuf>,
+        /// Print the comparison as JSON
         #[arg(long)]
         json: bool,
     },
@@ -308,6 +331,7 @@ enum Cmd {
         /// Write the list of the feature's flows (.graphene/features/<feature>.yaml) for you to correct
         #[arg(long)]
         save: bool,
+        /// Print it as JSON
         #[arg(long)]
         json: bool,
     },
@@ -328,6 +352,7 @@ enum Cmd {
         /// Where the added rule is written down, e.g. "Requirements, page 4"
         #[arg(long, requires = "add")]
         source: Option<String>,
+        /// Print the rules as JSON
         #[arg(long)]
         json: bool,
     },
@@ -351,10 +376,15 @@ fn main() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
+    // (Asked for by any command that has it: a script reading JSON gets its error as JSON too.)
+    let json = std::env::args().skip(1).any(|a| a == "--json");
     match real_main(cli) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("error: {e:#}");
+            if json {
+                println!("{}", json!({"status": "error", "error": format!("{e:#}")}));
+            }
             std::process::exit(2);
         }
     }
@@ -593,6 +623,41 @@ fn flow_notes(data: &RunData) -> Vec<String> {
         .collect()
 }
 
+/// When the words given to `graphene test` are no steps at all but the name of saved tests ("Gift cards" for a feature
+/// of that name), what to run instead. Nothing is run by itself: the tests named may pay or send.
+fn names_saved_tests(cfg: &Config, scenario: &str) -> Option<String> {
+    let text = scenario.trim();
+    // (Paths and sentences are left to the scenario.)
+    if text.is_empty() || text.len() > 80 || text.contains(['/', '\\', '.', ',', '"', '\'']) {
+        return None;
+    }
+    if !scenario::compile(text).actions().is_empty() {
+        return None;
+    }
+    let dir = cfg.resolve(&cfg.flows.dir);
+    let quoted = if text.contains(' ') { format!("\"{text}\"") } else { text.to_string() };
+    let how = "`graphene test` takes steps in plain words, such as: open the app, tap \"Sign in\", verify \"Welcome\" is shown.";
+    match flow::pick(&dir, &[PathBuf::from(text)]) {
+        Ok(files) if files.len() == 1 => {
+            Some(format!("\"{text}\" is the name of a saved test, not steps. Run it with:\n  graphene run {quoted}\n\n{how}"))
+        }
+        Ok(files) if !files.is_empty() => Some(format!(
+            "\"{text}\" names {} saved tests, not steps. Run them with:\n  graphene run {quoted}\n(`graphene list` lists them all.)\n\n{how}",
+            files.len()
+        )),
+        // Several tests have the words: the list to choose from.
+        Err(e) if flow::says_all(&dir, text) && !agent::configured(&cfg.ai) => Some(format!("{e:#}\n\n{how}")),
+        _ => None,
+    }
+}
+
+/// The saved tests, and how to run them.
+fn saved_list(tests: &str) -> String {
+    format!(
+        "Saved tests:\n\n{tests}\nRun one:        graphene run <name>\nRun a feature:  graphene run \"<feature>\"\nRun them all:   graphene run all\n"
+    )
+}
+
 fn real_main(mut cli: Cli) -> Result<i32> {
     if let Cmd::Run { opts, .. } | Cmd::Test { opts, .. } | Cmd::Smoke { opts } | Cmd::Explore { opts, .. } = &cli.cmd {
         if opts.headed {
@@ -602,7 +667,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
     }
     let cfg = Config::load(cli.config.as_deref())?;
     // `run --split`: one graphene per device takes flows from a shared queue, longest first (see queue.rs).
-    if let Cmd::Run { env, .. } = &cli.cmd {
+    if let Cmd::Run { env, .. } | Cmd::Test { env, .. } = &cli.cmd {
         util::give_vars(env)?;
     }
     if let Cmd::Run { update_screenshots: true, .. } = &cli.cmd {
@@ -622,10 +687,8 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                     dir.display()
                 );
             }
-            println!(
-                "Saved tests:\n\n{tests}\nRun one:        graphene run <name>\nRun a feature:  graphene run \"<feature>\"\nRun them all:   graphene run all"
-            );
-            // (Nothing was tested: not a success, for a script that forgot to say what to run.)
+            println!("{}\nNothing was run: name what to run.", saved_list(&tests));
+            // (Nothing was tested: not a success, for a script that forgot to say what to run. `graphene list` is 0.)
             return Ok(2);
         }
         *paths = if paths.is_empty() { vec![dir] } else { flow::pick(&dir, paths)? };
@@ -647,8 +710,8 @@ fn real_main(mut cli: Cli) -> Result<i32> {
     match cli.cmd {
         Cmd::Init { harness, force, verbose } => {
             for h in &harness {
-                if h != "all" && !integrate::HARNESSES.contains(&h.as_str()) {
-                    anyhow::bail!("unknown harness `{h}` (choose from {} or all)", integrate::HARNESSES.join(", "));
+                if h != "all" && h != "none" && !integrate::HARNESSES.contains(&h.as_str()) {
+                    anyhow::bail!("unknown harness `{h}` (choose from {}, all or none)", integrate::HARNESSES.join(", "));
                 }
             }
             let root = std::env::current_dir()?;
@@ -657,7 +720,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             for l in &log {
                 // The file list only on request: the summary below says where things are.
                 let t = l.trim_start();
-                if verbose || t.starts_with("detected") || t.starts_with("note") {
+                if verbose || t.starts_with("detected") || t.starts_with("note") || t.starts_with("left") {
                     println!("{l}");
                 }
             }
@@ -674,6 +737,16 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Doctor => doctor(&cfg),
+        Cmd::List => {
+            let dir = cfg.resolve(&cfg.flows.dir);
+            let tests = flow::list_saved(&dir);
+            if tests.is_empty() {
+                println!("There are no saved tests in {} yet. Save one there as a YAML flow or a scenario in words (.md).", dir.display());
+            } else {
+                print!("{}", saved_list(&tests));
+            }
+            Ok(0)
+        }
         Cmd::Devices { json } => {
             let d = device::list_devices();
             if json {
@@ -758,7 +831,14 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             s.variant = None;
             finish(&cfg, s, &opts, results)
         }
-        Cmd::Test { scenario, ai, opts } => {
+        Cmd::Test { scenario, ai, opts, .. } => {
+            if !ai {
+                if let Some(say) = names_saved_tests(&cfg, &scenario) {
+                    anyhow::bail!("{say}");
+                }
+            }
+            // Before a device is claimed: a scenario that cannot run says so at once, with or without one.
+            runner::check_scenario(&scenario, &cfg.ai, ai)?;
             let name = opts.name.clone().unwrap_or_else(|| util::short(&scenario, 48));
             let mut s = start(&cfg, &opts, &name, "scenario")?;
             let r = runner::run_scenario(&mut s, &name, opts.feature.clone(), &scenario, ai);
@@ -1083,11 +1163,17 @@ fn setup_capture(cfg: &Config, device: Option<&str>) -> Result<i32> {
 
 fn doctor(cfg: &Config) -> Result<i32> {
     let ok = |b: bool| if b { "✓" } else { "✗" };
+    // What only phone apps need is no fault in a project that tests a web app alone.
+    let web_only = cfg.app.web.is_some() && cfg.app.android.is_none() && cfg.app.ios.is_none();
+    let phone = |b: bool| if !b && web_only { "-" } else { ok(b) };
     println!("graphene {}", env!("CARGO_PKG_VERSION"));
+    if web_only {
+        println!("  (this project tests a web app: what is marked - is for phone apps only)");
+    }
     let adb = device::android::available();
-    println!("{} adb (Android){}", ok(adb), if adb { "" } else { " — install Android platform-tools" });
+    println!("{} adb (Android){}", phone(adb), if adb { "" } else { " — install Android platform-tools" });
     let xcrun = util::which("xcrun").is_some();
-    println!("{} xcrun simctl (iOS simulators){}", ok(xcrun), if xcrun { "" } else { " — macOS + Xcode only" });
+    println!("{} xcrun simctl (iOS simulators){}", phone(xcrun), if xcrun { "" } else { " — macOS + Xcode only" });
     let (idb, companion) = (util::which("idb").is_some(), device::ios::idb_companion().is_some());
     let missing = match (idb, companion) {
         (true, true) => String::new(),
@@ -1095,7 +1181,7 @@ fn doctor(cfg: &Config) -> Result<i32> {
         (false, true) => " — idb client missing: pipx install fb-idb".into(),
         (false, false) => format!(" — {}", device::ios::IDB_INSTALL),
     };
-    println!("{} idb + idb_companion (iOS UI automation){missing}", ok(idb && companion));
+    println!("{} idb + idb_companion (iOS UI automation){missing}", phone(idb && companion));
     let (browsers, devices): (Vec<_>, Vec<_>) = device::list_devices().into_iter().partition(|d| d.platform == Platform::Web);
     let names: Vec<&str> = browsers.iter().filter(|b| !b.id.ends_with("-phone")).map(|b| b.name.as_str()).collect();
     println!(
@@ -1104,16 +1190,17 @@ fn doctor(cfg: &Config) -> Result<i32> {
         if names.is_empty() { "none — install Chrome, Edge, Brave or Chromium".into() } else { names.join(", ") }
     );
     println!(
-        "{} devices: {}",
-        ok(!devices.is_empty()),
+        "{} phones, emulators and simulators: {}",
+        phone(!devices.is_empty()),
         if devices.is_empty() {
-            "none".to_string()
+            "none running".to_string()
         } else {
             devices.iter().map(|d| format!("{} [{}]", d.name, d.platform)).collect::<Vec<_>>().join(", ")
         }
     );
-    let found = config::CONFIG_NAMES.iter().any(|n| cfg.root.join(n).is_file());
-    println!("{} config: {}", ok(found), if found { cfg.root.display().to_string() } else { "not found (run `graphene init`)".into() });
+    let found = config::CONFIG_NAMES.iter().map(|n| cfg.root.join(n)).find(|p| p.is_file());
+    let config = found.as_ref().map_or("not found (run `graphene init`)".into(), |p| p.display().to_string());
+    println!("{} config: {config}", ok(found.is_some()));
     let app = |p| match cfg.app_id(p) {
         Some(id) if id == integrate::EXAMPLE_APP => format!("✗ {id} is the example: put your app's id in the config"),
         id => id.unwrap_or_else(|| "-".into()),
@@ -1126,7 +1213,7 @@ fn doctor(cfg: &Config) -> Result<i32> {
         let ca = network::proxy::ca_dir().join("graphene-ca.pem");
         println!(
             "{} HTTPS CA: {}",
-            ok(ca.is_file()),
+            phone(ca.is_file()),
             if ca.is_file() { ca.display().to_string() } else { "not created yet (`graphene ca`)".into() }
         );
     }
@@ -1153,5 +1240,41 @@ fn doctor(cfg: &Config) -> Result<i32> {
     let out = cfg.output_root();
     let writable = std::fs::create_dir_all(&out).is_ok();
     println!("{} output: {}", ok(writable), out.display());
+    if !cfg.legacy_dirs.is_empty() {
+        println!(
+            "  older folders in use instead of .graphene/: {} (kept while they are there; move what you need out of them to switch)",
+            cfg.legacy_dirs.iter().map(|d| format!("{d}/")).collect::<Vec<_>>().join(", ")
+        );
+    }
     Ok(if devices.is_empty() && browsers.is_empty() { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_that_only_name_saved_tests_lead_to_graphene_run() {
+        let root = std::env::temp_dir().join(format!("graphene-names-{}", std::process::id()));
+        let flows = root.join(".graphene/flows");
+        std::fs::create_dir_all(&flows).unwrap();
+        for (stem, name) in [("cart-add", "Cart: add an item"), ("cart-remove", "Cart: remove an item")] {
+            let flow = format!("name: \"{name}\"\nfeature: Cart\nsteps:\n  - tap: \"Cart\"\n");
+            std::fs::write(flows.join(format!("{stem}.yaml")), flow).unwrap();
+        }
+        std::fs::write(root.join(".graphene/graphene.yaml"), "project: Demo\n").unwrap();
+        let cfg = Config::load(Some(&root.join(".graphene/graphene.yaml"))).unwrap();
+
+        let say = names_saved_tests(&cfg, "Cart").unwrap();
+        assert!(say.contains("names 2 saved tests") && say.contains("graphene run Cart"), "{say}");
+        let say = names_saved_tests(&cfg, "cart-add").unwrap();
+        assert!(say.contains("is the name of a saved test") && say.contains("graphene run cart-add"), "{say}");
+        // Steps, sentences and words that name nothing are a scenario, as before.
+        assert!(names_saved_tests(&cfg, "tap Cart").is_none());
+        assert!(names_saved_tests(&cfg, "open the app, verify 'Cart' is shown").is_none());
+        assert!(names_saved_tests(&cfg, "wishlist").is_none());
+        // One word in common ("the", "an") names no test.
+        assert!(names_saved_tests(&cfg, "make sure an onboarding feels friendly").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

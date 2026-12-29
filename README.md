@@ -189,7 +189,7 @@ steps:
 Run it:
 
 ```sh
-graphene run            # list your tests
+graphene list           # list your tests
 graphene run login      # run one: its file name, or a part of it that no other test has
 graphene run "Cart"     # run every test of a feature (or with a tag)
 graphene run all        # run them all
@@ -298,6 +298,7 @@ There are two ways. Most people want the first.
 graphene init                           # Claude Code, Codex, Cursor, Gemini CLI and OpenCode
 graphene init --harness claude          # or only one of them
 graphene init --harness antigravity     # Antigravity
+graphene init --harness none            # no AI: only graphene's own files
 ```
 
 Restart the agent so that it finds graphene. If it does not, see the [manual setup for each agent](docs/integrations.md#manual-setup).
@@ -466,7 +467,8 @@ This is our own measurement, and your app and computer will give other numbers. 
 | `graphene devices` | Lists devices | No |
 | `graphene smoke` | Opens the app and checks the first screen | No |
 | `graphene test "…"` | Runs a test written in plain English | Only if a step is unclear and you set up a model, or with `--ai` |
-| `graphene run <name>` | Runs saved tests by name, feature or tag, `all` of them, or files and folders. Without a name: lists them | Only for unclear plain-English files with a model set up, or with `--ai` |
+| `graphene list` | Lists your saved tests | No |
+| `graphene run <name>` | Runs saved tests by name, feature or tag, `all` of them, or files and folders | Only for unclear plain-English files with a model set up, or with `--ai` |
 | `graphene explore` | Taps through the app by itself | No |
 | `graphene inspect` | Lists what is on the screen | No |
 | `graphene coverage` | Says what of a feature has no test yet | No |

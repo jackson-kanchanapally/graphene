@@ -61,19 +61,31 @@ fn write_new(path: &Path, content: &str, force: bool, log: &mut Vec<String>) -> 
     Ok(())
 }
 
-/// Merge `{ <key>: { graphene: entry } }` into a JSON config file.
+/// Merge `{ <key>: { graphene: entry } }` into a JSON config file. A file graphene cannot read as plain JSON (one
+/// with comments or trailing commas, as Cursor, OpenCode and VS Code allow) is left as it is, never replaced: the
+/// entry to add is named instead.
 fn merge_json(path: &Path, key: &str, entry: Value, log: &mut Vec<String>) -> Result<()> {
-    let mut root: Value =
-        if path.exists() { serde_json::from_str(&std::fs::read_to_string(path)?).unwrap_or_else(|_| json!({})) } else { json!({}) };
-    if !root.is_object() {
-        root = json!({});
-    }
-    let obj = root.as_object_mut().unwrap();
+    let leave = |why: &str, log: &mut Vec<String>| {
+        let add = serde_json::to_string(&json!({ key: { "graphene": entry.clone() } })).unwrap_or_default();
+        log.push(format!("  left      {} as it is ({why}): add graphene to it yourself: {add}", path.display()));
+        Ok(())
+    };
+    let mut root: Value = if path.exists() {
+        match serde_json::from_str(&std::fs::read_to_string(path)?) {
+            Ok(v) => v,
+            Err(_) => return leave("not plain JSON: comments or trailing commas?", log),
+        }
+    } else {
+        json!({})
+    };
+    let Some(obj) = root.as_object_mut() else { return leave("its top level is not an object", log) };
     let section = obj.entry(key).or_insert_with(|| json!({}));
-    if !section.is_object() {
-        *section = json!({});
+    let Some(section) = section.as_object_mut() else { return leave(&format!("its `{key}` is not an object"), log) };
+    if section.get("graphene") == Some(&entry) {
+        log.push(format!("  kept      {}", path.display()));
+        return Ok(());
     }
-    section.as_object_mut().unwrap().insert("graphene".into(), entry);
+    section.insert("graphene".into(), entry);
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -141,6 +153,16 @@ const WEB_TOOLS: &[(&str, u16)] = &[
 /// The same for documentation: the website of a project that is something else, as often as not.
 const SITE_TOOLS: &[(&str, u16)] = &[("@docusaurus/core", 3000), ("vitepress", 5173), ("@11ty/eleventy", 8080)];
 
+/// Tools whose command is not called as their package is.
+const SCRIPT_NAMES: &[(&str, &str)] = &[
+    ("ng", "@angular/cli"),
+    ("vue-cli-service", "@vue/cli-service"),
+    ("ember", "ember-cli"),
+    ("remix", "@remix-run/dev"),
+    ("docusaurus", "@docusaurus/core"),
+    ("eleventy", "@11ty/eleventy"),
+];
+
 /// The web app in a folder, told from its files; with `site`, a documentation site. `rel` is the folder relative to
 /// the project's.
 fn web_project(dir: &Path, rel: &str, site: bool) -> Option<WebProject> {
@@ -157,15 +179,24 @@ fn web_project(dir: &Path, rel: &str, site: bool) -> Option<WebProject> {
         // (An app for phones may have a page in a browser too; that is for its developers to say.)
         let phone = deps.iter().any(|d| ["react-native", "expo", "@capacitor/core", "@ionic/react"].contains(d));
         let one_of = |tools: &[(&str, u16)]| tools.iter().find(|(t, _)| deps.contains(t)).map(|(_, port)| *port);
-        let docs = one_of(SITE_TOOLS);
-        let tool = if site { docs } else { one_of(WEB_TOOLS).filter(|_| docs.is_none()) };
+        let script = ["dev", "start", "serve", "develop"].into_iter().find(|s| p["scripts"][s].is_string());
+        // A tool installed for the whole of a monorepo is named only in the script that runs it: `"dev": "vite"`.
+        let runs = |tools: &[(&str, u16)]| {
+            let line = p["scripts"][script?].as_str()?;
+            line.split_whitespace().find_map(|w| {
+                let w = w.rsplit('/').next().unwrap_or(w);
+                let package = SCRIPT_NAMES.iter().find(|(name, _)| *name == w).map_or(w, |(_, package)| package);
+                tools.iter().find(|(t, _)| *t == package).map(|(_, port)| *port)
+            })
+        };
+        let docs = one_of(SITE_TOOLS).or_else(|| runs(SITE_TOOLS));
+        let tool = if site { docs } else { one_of(WEB_TOOLS).or_else(|| runs(WEB_TOOLS)).filter(|_| docs.is_none()) };
         // A server of its own that has pages to show.
         let own = || {
             let pages = ["public", "views", "static", "index.html"].iter().any(|f| has(f));
             let server = deps.iter().any(|d| ["express", "koa", "fastify", "hono", "@hapi/hapi"].contains(d));
             (pages && server && !site).then_some(3000)
         };
-        let script = ["dev", "start", "serve", "develop"].into_iter().find(|s| p["scripts"][s].is_string());
         if let (false, Some(usual), Some(script)) = (phone, tool.or_else(own), script) {
             let config = ["vite.config.ts", "vite.config.js", "vite.config.mjs", "astro.config.mjs", "nuxt.config.ts"].map(read).join("\n");
             let port = port_in(p["scripts"][script].as_str().unwrap_or_default()).or_else(|| port_in(&config)).unwrap_or(usual);
@@ -407,8 +438,10 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
     write_new(&ws.join("examples/flows/login.yaml"), EXAMPLE_FLOW, force, &mut log)?;
     write_new(&ws.join("examples/scenarios/checkout.md"), EXAMPLE_SCENARIO, force, &mut log)?;
 
-    let all = harnesses.is_empty() || harnesses.iter().any(|h| h == "all");
-    let want = |h: &str| all && h != "antigravity" || harnesses.iter().any(|x| x == h);
+    // `none`: no file for any AI harness (graphene works without one).
+    let none = harnesses.iter().any(|h| h == "none");
+    let all = !none && (harnesses.is_empty() || harnesses.iter().any(|h| h == "all"));
+    let want = |h: &str| !none && (all && h != "antigravity" || harnesses.iter().any(|x| x == h));
 
     if want("claude") {
         merge_json(&root.join(".mcp.json"), "mcpServers", json!({"type": "stdio", "command": cmd, "args": ["mcp"]}), &mut log)?;
@@ -430,7 +463,7 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
         let p = root.join("opencode.json");
         let existed = p.exists();
         merge_json(&p, "mcp", json!({"type": "local", "command": [cmd, "mcp"], "enabled": true}), &mut log)?;
-        if !existed {
+        if !existed && p.exists() {
             let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
             v["$schema"] = json!("https://opencode.ai/config.json");
             std::fs::write(&p, serde_json::to_string_pretty(&v)? + "\n")?;
@@ -456,14 +489,20 @@ pub fn init(root: &Path, harnesses: &[String], force: bool) -> Result<Vec<String
         // AGENTS.md: read by Codex, OpenCode, pi, Antigravity, Cursor, and others.
         upsert_marked(&root.join("AGENTS.md"), AGENTS_SECTION, &mut log)?;
     }
-    if harnesses.iter().any(|h| h == "antigravity") {
+    if !none && harnesses.iter().any(|h| h == "antigravity") {
         let home = crate::util::home_dir().unwrap_or_default();
         // Antigravity app/IDE.
         merge_json(&home.join(".gemini/antigravity/mcp_config.json"), "mcpServers", server.clone(), &mut log)?;
         // Antigravity CLI: its own MCP config, plus a global skill so `/graphene` works in any folder.
         merge_json(&home.join(".gemini/config/mcp_config.json"), "mcpServers", server.clone(), &mut log)?;
         write_new(&home.join(".gemini/config/skills/graphene/SKILL.md"), SKILL, force, &mut log)?;
+    } else if none {
+        log.push(
+            "  note      no AI harness files written (--harness none): `graphene init --harness claude` (or another) adds them later"
+                .to_string(),
+        );
     } else if all {
+        log.push("  note      no AI harness? `graphene init --harness none` writes only graphene's own files".to_string());
         log.push("  note      Antigravity uses global config; run `graphene init --harness antigravity` to add graphene (MCP + /graphene) for the Antigravity app and CLI".to_string());
     }
 
@@ -494,6 +533,57 @@ const HARNESS_FILES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("graphene-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_config_that_is_not_plain_json_is_left_as_it_is() {
+        let d = folder("jsonc");
+        let f = d.join("mcp.json");
+        let entry = json!({"command": "graphene", "args": ["mcp"]});
+        for text in ["{\n  // mine\n  \"mcpServers\": {\"other\": {}},\n}\n", "[1]", "{\"mcpServers\": \"x\"}"] {
+            std::fs::write(&f, text).unwrap();
+            let mut log = vec![];
+            merge_json(&f, "mcpServers", entry.clone(), &mut log).unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+            assert!(log[0].contains("left") && log[0].contains("\"graphene\""), "{log:?}");
+        }
+        // Plain JSON keeps what it has.
+        std::fs::write(&f, "{\"a\": 1, \"mcpServers\": {\"other\": {}}}").unwrap();
+        merge_json(&f, "mcpServers", entry.clone(), &mut vec![]).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v, json!({"a": 1, "mcpServers": {"other": {}, "graphene": entry}}));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn harness_none_writes_only_graphenes_own_folder() {
+        let d = folder("none");
+        init(&d, &["none".into()], false).unwrap();
+        let files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(files, [".graphene"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_web_tool_named_only_in_a_script_is_found() {
+        let d = folder("hoisted");
+        for (script, url) in [
+            ("vite", Some("http://localhost:5173")),
+            ("NODE_ENV=dev npx vite --port 4000", Some("http://localhost:4000")),
+            ("ng serve", Some("http://localhost:4200")),
+            ("node worker.js", None),
+        ] {
+            std::fs::write(d.join("package.json"), json!({"scripts": {"dev": script}}).to_string()).unwrap();
+            assert_eq!(web_project(&d, "", false).map(|w| w.url).as_deref(), url, "{script}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn init_writes_slash_commands_for_every_harness() {

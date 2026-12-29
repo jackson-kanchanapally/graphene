@@ -609,7 +609,7 @@ fn candidates(cfg: &Config, platform: Option<Platform>, device: Option<&str>) ->
     // (A browser is of no use for testing an app on a phone.)
     if devices.is_empty() || picks.is_empty() && wanted.is_none() && devices.iter().all(|d| d.platform == Platform::Web) {
         bail!(
-            "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). Run `graphene doctor` for details."
+            "no devices found. Start an Android emulator (`adb devices`) or boot an iOS simulator (`xcrun simctl boot <name>`). For a web app, set `app.web.url` in graphene.yaml or pass `--app http://localhost:3000`. Run `graphene doctor` for details."
         );
     }
     if picks.is_empty() {
@@ -644,15 +644,21 @@ pub fn connect_claimed(
     let (picks, named) = candidates(cfg, platform, device)?;
     let mut busy = vec![];
     for info in picks.into_iter().take(if named { 1 } else { usize::MAX }) {
-        // (Every run has a browser of its own: many can use the same one at once.)
-        static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let id = match info.platform {
-            Platform::Web => format!("web-{}-{}", std::process::id(), RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
-            _ => info.id.clone(),
-        };
-        match crate::claim::take(&id, &info.name, run) {
+        // (Every run has a browser of its own: many can use the same one at once, and none needs a claim.)
+        if info.platform == Platform::Web {
+            return Ok((open(info, cfg)?, crate::claim::Claim::none()));
+        }
+        match crate::claim::take(&info.id, &info.name, run) {
             Ok(claim) => return Ok((open(info, cfg)?, claim)),
-            Err(e) => busy.push(e.to_string()),
+            Err(e) if e.downcast_ref::<crate::claim::Busy>().is_some() => busy.push(e.to_string()),
+            // Not that the device is in use: the folder of claims cannot be written.
+            Err(e) => {
+                return Err(e.context(format!(
+                    "could not note that this run uses {} in {} (where graphene keeps which device each run uses)",
+                    info.name,
+                    crate::claim::dir().display()
+                )));
+            }
         }
     }
     if named {

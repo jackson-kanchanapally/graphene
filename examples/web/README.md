@@ -4,7 +4,7 @@ A page with no server and no dependencies, and tests for it. With graphene and C
 
 ```sh
 cd examples/web
-graphene run                       # the list of tests
+graphene list                      # the list of tests
 graphene run all                   # all of them, in a browser without a window
 graphene run all --headed          # watch it
 graphene run all -d chrome-phone   # in a window the size of a phone's

@@ -223,7 +223,7 @@ fn tools() -> Value {
         ),
         tool(
             "graphene_explore",
-            "Explore the app autonomously without test cases (taps through screens, fills inputs, finds crashes/UI/API issues). Also updates the screen map (graphene/map.md: each screen, its elements and how to reach it), from which flows can be written without driving the app.",
+            "Explore the app autonomously without test cases (taps through screens, fills inputs, finds crashes/UI/API issues). Also updates the screen map (.graphene/map.md: each screen, its elements and how to reach it), from which flows can be written without driving the app.",
             json!({
                 "max_actions": {"type": "integer"},
                 "focus": {"type": "array", "items": {"type": "string"}, "description": "Keywords to prioritise, e.g. the feature name"},
@@ -893,7 +893,7 @@ impl Server {
                         compiled.plan()
                     ));
                 }
-                let mut steps = lead.clone();
+                let mut steps = runner::with_values(s, lead.clone())?;
                 if !matches!(steps.first(), Some(Action::Launch { .. })) {
                     steps.insert(0, Action::Launch { clear_state: false });
                 }
