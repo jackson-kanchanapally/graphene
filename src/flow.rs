@@ -1191,6 +1191,30 @@ pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// The saved tests that are called `text` in full, in any case and without punctuation: all of a feature, or one by its
+/// file name, id or name.
+pub fn called(tests: &[Saved], text: &str) -> Vec<PathBuf> {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let want = plain(text);
+    let of = |f: &dyn Fn(&Saved) -> bool| tests.iter().filter(|t| f(t)).map(|t| t.path.clone()).collect::<Vec<_>>();
+    let feature = of(&|t| !want.is_empty() && plain(&t.feature) == want);
+    let one = of(&|t| t.is(text));
+    if feature.len() > 1 || one.is_empty() { feature } else { one }
+}
+
+/// The shortest thing to type after `graphene run` for exactly these tests, or nothing when it takes more than one word.
+pub fn word_for(dir: &Path, files: &[PathBuf]) -> Option<String> {
+    let real = |l: &[PathBuf]| l.iter().map(|p| p.canonicalize().unwrap_or(p.clone())).collect::<std::collections::BTreeSet<_>>();
+    let first = read_saved(files.first()?.clone());
+    let mut words = vec!["all".to_string(), first.feature.clone()];
+    if files.len() == 1 {
+        let name = first.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        words = vec![first.stem.clone(), name];
+    }
+    let want = real(files);
+    words.into_iter().find(|w| !w.is_empty() && !w.starts_with('-') && pick(dir, &[w.into()]).is_ok_and(|f| real(&f) == want))
+}
+
 /// The name of a run of every saved test.
 pub const ALL_TESTS: &str = "all-tests";
 
@@ -1579,6 +1603,7 @@ steps:
     fn a_project_without_tests_lists_none() {
         let dir = std::env::temp_dir().join(format!("graphene-no-flows-{}", std::process::id()));
         assert_eq!(list_saved(&dir, Paint::PLAIN), "");
+        assert_eq!(word_for(&dir, &[]), None);
         let why = pick(&dir, &[PathBuf::from("login")]).unwrap_err().to_string();
         assert!(why.contains("no saved tests"), "{why}");
     }

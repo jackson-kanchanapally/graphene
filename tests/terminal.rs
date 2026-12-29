@@ -64,3 +64,19 @@ fn a_theme_is_kept_for_the_person() {
     let (code, out, err) = graphene(&dir, &["list"], &[]);
     assert!(code == 0 && out.contains("Add to the cart") && err.contains("\"bluish\" is no colour"), "{err}");
 }
+
+#[test]
+fn a_saved_test_asked_for_as_steps_is_named() {
+    let dir = project("hint");
+    std::fs::write(dir.join("flows/check-cart.yaml"), "name: Look at the cart\nsteps:\n  - launch\n").unwrap();
+    // (Before any device is looked for.)
+    let (code, out, err) = graphene(&dir, &["test", "check cart'"], &[]);
+    assert!(code == 2 && out.is_empty(), "{err}");
+    assert!(
+        err.starts_with("error: \"check cart\" is the name of a saved test, not steps. Run it with:\n  graphene run \"check cart\"\n"),
+        "{err}"
+    );
+    // Without a terminal nobody is asked to choose.
+    let (code, out, _) = graphene(&dir, &["run"], &[]);
+    assert!(code == 2 && out.contains("Nothing was run: name what to run."), "{out}");
+}

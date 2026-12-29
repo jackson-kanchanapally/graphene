@@ -834,3 +834,33 @@ fn personal_data_in_failed_calls_is_not_saved() {
     assert!(all.iter().any(|(_, t)| t.contains("robin@example.com")));
     assert!(!all.iter().any(|(_, t)| t.contains("hunter-22") || t.contains("abcdefghij")));
 }
+
+#[test]
+fn only_what_failed_is_run_again_until_it_passes() {
+    let Some(dir) = shop("failed") else { return };
+    let _ = std::fs::remove_dir_all(dir.join(".graphene/runs"));
+    let gift = |button: &str| {
+        let flow =
+            format!("name: Gift card\nfeature: Gift\nsteps:\n  - launch\n  - assert_visible: {{ text: \"{button}\", timeout: 1s }}\n");
+        std::fs::write(dir.join("flows/gift.yaml"), flow).unwrap();
+    };
+    gift("Pay by gift card");
+    let (code, text) = graphene(&dir, &["run", "--failed", "-d", "chrome"]);
+    assert!(code == 2 && text.contains("no test has a result yet"), "{text}");
+    let (code, text) = graphene(&dir, &["run", "cart", "gift", "-d", "chrome"]);
+    assert!(code == 1 && text.contains("2 tests"), "{text}");
+
+    let (code, text) = graphene(&dir, &["run", "--failed", "-d", "chrome"]);
+    assert!(code == 1 && text.contains("Running again:\n  gift  failed\n") && text.contains("1 test,"), "{text}");
+    // Of another feature nothing failed, and nothing is run.
+    let (code, text) = graphene(&dir, &["run", "cart", "--failed", "-d", "chrome"]);
+    assert!(code == 0 && text.contains("nothing to run again") && !text.contains('▶'), "{text}");
+
+    gift("Desk lamp");
+    let (code, text) = graphene(&dir, &["run", "--failed", "-d", "chrome"]);
+    assert!(code == 0 && text.contains("PASSED"), "{text}");
+    let (code, text) = graphene(&dir, &["run", "--failed", "--json"]);
+    let said: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(code == 0 && said["status"] == "nothing_to_run", "{text}");
+    let _ = std::fs::remove_file(dir.join("flows/gift.yaml"));
+}

@@ -201,6 +201,20 @@ What a test needs runs before it. When that did not pass, the test is not run, a
 
 At the end, the run and its PDF have every flow of the feature with its result: passed, failed, not run, no test, or left out and why. `graphene run all` does the same for the whole app.
 
+### Only what failed
+
+`graphene run --failed` runs the tests that did not pass when they last ran, whichever runs that was in: a test stays among them until it passes. So after three failures you can mend and run one alone, and the other two are still known. It says why each is run:
+
+```text
+$ graphene run --failed
+Running again:
+  cart-remove    failed
+  close-account  not run, as what it needs had failed
+  open-account   needed by close-account
+```
+
+What a test `needs` runs before it also when it had passed. A test that failed with a device setting (`--variants dark`) runs with it again. `graphene run "Cart" --failed` and `--tags smoke --failed` look among those tests only. When nothing failed, nothing is run and the exit code is 0.
+
 ## Rules: what is right, not only what the app does
 
 A test written from the app's code expects what the code does. If the code is wrong, so is the test, and it passes. So write down what is right, in plain words, in the feature's list:

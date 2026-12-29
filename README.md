@@ -220,7 +220,11 @@ graphene list           # list your tests
 graphene run login      # run one: its file name, or a part of it that no other test has
 graphene run "Cart"     # run every test of a feature (or with a tag)
 graphene run all        # run them all
+graphene run --failed   # run only what did not pass last time
+graphene run            # choose from a menu
 ```
+
+In the menu, type to search, press Tab to mark several tests and Enter to run them. Each test shows how it last went.
 
 This uses no AI. If a part of a name fits several tests, graphene lists them and runs none. A path works too: `graphene run tests/login.yaml`.
 
@@ -496,7 +500,7 @@ This is our own measurement, and your app and computer will give other numbers. 
 | `graphene test "…"` | Runs a test written in plain English (`--save` keeps it) | Only if a step is unclear and you set up a model, or with `--ai` |
 | `graphene new` | Helps you write a test step by step | No |
 | `graphene list` | Lists your saved tests | No |
-| `graphene run <name>` | Runs saved tests by name, feature or tag, `all` of them, or files and folders | Only for unclear plain-English files with a model set up, or with `--ai` |
+| `graphene run <name>` | Runs saved tests by name, feature or tag, `all` of them, or files and folders. `--failed` runs those that did not pass last time; without a name you choose from a menu | Only for unclear plain-English files with a model set up, or with `--ai` |
 | `graphene explore` | Taps through the app by itself | No |
 | `graphene inspect` | Lists what is on the screen | No |
 | `graphene coverage` | Says what of a feature has no test yet | No |

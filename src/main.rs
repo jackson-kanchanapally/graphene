@@ -8,6 +8,7 @@
 #[macro_use]
 mod output;
 
+mod again;
 mod agent;
 mod analysis;
 mod author;
@@ -33,6 +34,7 @@ mod known;
 mod map;
 mod matrix;
 mod mcp;
+mod menu;
 mod network;
 mod publish;
 mod queue;
@@ -141,9 +143,13 @@ enum Cmd {
     /// Run saved tests, without AI: `graphene run login` runs one, `graphene run "Cart"` a feature, `graphene run all` all (`graphene list` lists them)
     Run {
         /// A test's name (or a part of it), a feature, a tag, `all`, or files and folders: YAML flows (graphene's or
-        /// Maestro's) and plain-English scenarios (.md/.txt). Nothing: list the saved tests
+        /// Maestro's) and plain-English scenarios (.md/.txt). Nothing: choose from the saved tests in a terminal,
+        /// else list them
         #[arg(value_name = "TEST")]
         paths: Vec<PathBuf>,
+        /// Only the tests that did not pass when they last ran, and the tests those need
+        #[arg(long)]
+        failed: bool,
         /// Run everything once per device setting: normal, dark, large-text, larger-text, small-text, landscape
         #[arg(long, value_delimiter = ',')]
         variants: Vec<String>,
@@ -675,6 +681,9 @@ fn print_summary(
         eprintln!("\n{}", list.trim_end());
     }
     eprintln!();
+    if p.on() && data.meta.flow_runs.iter().any(|r| !r.passed) {
+        eprintln!("  {} {}", p.muted(&format!("{:<14}", "Failed, again")), p.accent("graphene run --failed"));
+    }
     next_steps(&data.findings, book, dir, pdf);
 }
 
@@ -770,7 +779,19 @@ fn flow_notes(data: &RunData) -> Vec<String> {
 /// When the words given to `graphene test` are no steps at all but the name of saved tests ("Gift cards" for a feature
 /// of that name), what to run instead. Nothing is run by itself: the tests named may pay or send.
 fn names_saved_tests(cfg: &Config, scenario: &str) -> Option<String> {
-    let text = scenario.trim();
+    // (A quote left over from typing is no part of the name.)
+    let text = scenario.trim().trim_matches(['"', '\'', '“', '”', '’', '`']).trim_end_matches(['.', '!', '?']).trim();
+    let dir = cfg.resolve(&cfg.flows.dir);
+    // Words that would be one tap ("check balance", "open settings") and are the whole name of saved tests: the tests are
+    // meant. (With quotes inside it says what to tap.)
+    if let [flow::Action::Tap(at)] = scenario::compile(text).actions().as_slice() {
+        let tests = flow::saved(&dir);
+        let files = flow::called(&tests, text);
+        if !files.is_empty() && !text.contains(['"', '\'']) {
+            let on = at.any.clone().unwrap_or_default();
+            return Some(run_instead(&dir, text, &files, &format!("To tap it on the screen instead: graphene test \"tap '{on}'\"")));
+        }
+    }
     // (Paths and sentences are left to the scenario.)
     if text.is_empty() || text.len() > 80 || text.contains(['/', '\\', '.', ',', '"', '\'']) {
         return None;
@@ -778,21 +799,60 @@ fn names_saved_tests(cfg: &Config, scenario: &str) -> Option<String> {
     if !scenario::compile(text).actions().is_empty() {
         return None;
     }
-    let dir = cfg.resolve(&cfg.flows.dir);
-    let quoted = if text.contains(' ') { format!("\"{text}\"") } else { text.to_string() };
     let how = "`graphene test` takes steps in plain words, such as: open the app, tap \"Sign in\", verify \"Welcome\" is shown.";
     match flow::pick(&dir, &[PathBuf::from(text)]) {
-        Ok(files) if files.len() == 1 => {
-            Some(format!("\"{text}\" is the name of a saved test, not steps. Run it with:\n  graphene run {quoted}\n\n{how}"))
-        }
-        Ok(files) if !files.is_empty() => Some(format!(
-            "\"{text}\" names {} saved tests, not steps. Run them with:\n  graphene run {quoted}\n(`graphene list` lists them all.)\n\n{how}",
-            files.len()
-        )),
+        Ok(files) if !files.is_empty() => Some(run_instead(&dir, text, &files, how)),
         // Several tests have the words: the list to choose from.
         Err(e) if flow::says_all(&dir, text) && !agent::configured(&cfg.ai) => Some(format!("{e:#}\n\n{how}")),
         _ => None,
     }
+}
+
+/// That `text` names these saved tests, and how to run them.
+fn run_instead(dir: &std::path::Path, text: &str, files: &[PathBuf], how: &str) -> String {
+    if files.len() == 1 {
+        return format!("\"{text}\" is the name of a saved test, not steps. Run it with:\n  graphene run {}\n\n{how}", shell_word(text));
+    }
+    // One of a feature's tests may have the feature's name.
+    let own = files.iter().find(|f| flow::read_saved((*f).clone()).is(text)).and_then(|f| flow::word_for(dir, std::slice::from_ref(f)));
+    let own = own.map(|w| format!("Only the one of that name:\n  graphene run {}\n", shell_word(&w))).unwrap_or_default();
+    format!(
+        "\"{text}\" names {} saved tests, not steps. Run them with:\n  graphene run {}\n{own}(`graphene list` lists them all.)\n\n{how}",
+        files.len(),
+        shell_word(text)
+    )
+}
+
+/// A word as it is typed in a shell.
+fn shell_word(w: &str) -> String {
+    let simple = |c: char| c.is_alphanumeric() || "-_./:@%+=,".contains(c);
+    if !w.is_empty() && w.chars().all(simple) { w.into() } else { format!("\"{}\"", w.replace(['"', '$', '`', '\\'], "")) }
+}
+
+/// Run what was chosen in the menu, as if it had been typed after the command. (In this program's place, so that Ctrl-C,
+/// several devices and the exit code are those of any run.)
+fn run_chosen(dir: &std::path::Path, chosen: menu::Choice) -> Result<i32> {
+    let words: Vec<String> = match chosen {
+        menu::Choice::Nothing => {
+            println!("Nothing was run.");
+            return Ok(2);
+        }
+        menu::Choice::Failed => vec!["--failed".into()],
+        menu::Choice::Tests(files) => match flow::word_for(dir, &files) {
+            Some(w) => vec![w],
+            None => files.iter().map(|f| near(f)).collect(),
+        },
+    };
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    let p = term::out();
+    let typed = given.iter().chain(&words).map(|w| shell_word(w)).collect::<Vec<_>>().join(" ");
+    println!("{} {}", p.accent("›"), p.strong(&format!("graphene {typed}")));
+    let mut run = std::process::Command::new(std::env::current_exe()?);
+    run.args(given).args(words);
+    #[cfg(unix)]
+    return Err(std::os::unix::process::CommandExt::exec(&mut run).into());
+    #[cfg(not(unix))]
+    Ok(run.status()?.code().unwrap_or(2))
 }
 
 /// The saved tests, and how to run them.
@@ -848,7 +908,7 @@ fn home() {
                 ));
             }
             if !tests.is_empty() {
-                first.push(("Run the saved tests", "graphene run all"));
+                first.push(("Choose tests to run", "graphene run"));
                 first.push(("List them", "graphene list"));
             }
         }
@@ -937,7 +997,37 @@ fn real_main(mut cli: Cli) -> Result<i32> {
     }
     // (Several names are run in the order they are given.)
     let mut one_name = true;
-    if let Cmd::Run { paths, tags, exclude_tags, .. } = &mut cli.cmd {
+    if let Cmd::Run { failed: true, paths, tags, exclude_tags, variants, opts, .. } = &mut cli.cmd {
+        one_name = paths.len() <= 1;
+        let dir = cfg.resolve(&cfg.flows.dir);
+        let among = if !paths.is_empty() {
+            Some(flow::collect_files(&flow::pick(&dir, paths)?))
+        } else {
+            (!tags.is_empty() || !exclude_tags.is_empty()).then(|| flow::collect_files(&[dir]))
+        };
+        let again = again::failed(&cfg, among.map(|f| flow::with_tags(f, tags, exclude_tags)).as_deref())?;
+        if again.files.is_empty() {
+            if opts.json {
+                println!("{}", json!({"status": "nothing_to_run", "flows": []}));
+            } else {
+                println!("{}", term::out().line("✓ Every test that was run passed when it last ran: nothing to run again."));
+            }
+            return Ok(0);
+        }
+        // (One device's part of a run: the whole run has said it.)
+        if !opts.json && std::env::var_os("GRAPHENE_DEVICE_LABEL").is_none() {
+            let (p, wide) = (term::err(), again.list.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(0));
+            eprintln!("Running again:");
+            for (test, why) in &again.list {
+                eprintln!("  {}  {}", p.accent(&format!("{test:<wide$}")), p.muted(why));
+            }
+        }
+        if variants.is_empty() {
+            *variants = again.variants;
+        }
+        // (Chosen already: what a test needs may have other tags.)
+        (*paths, *tags, *exclude_tags) = (again.files, vec![], vec![]);
+    } else if let Cmd::Run { paths, tags, exclude_tags, opts, .. } = &mut cli.cmd {
         one_name = paths.len() <= 1;
         let dir = cfg.resolve(&cfg.flows.dir);
         if paths.is_empty() && tags.is_empty() && exclude_tags.is_empty() {
@@ -947,6 +1037,11 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                     "there are no saved tests in {} yet. Write one step by step with `graphene new`, save one there as a YAML flow (an example: .graphene/examples/flows/login.yaml), or try `graphene test \"open the app and verify 'Welcome' is shown\"`. If there should be some, run graphene in the app's project folder",
                     dir.display()
                 );
+            }
+            if !opts.json && menu::possible() {
+                if let Some(chosen) = menu::choose(&cfg)? {
+                    return run_chosen(&dir, chosen);
+                }
             }
             println!("{}\nNothing was run: name what to run.", saved_list(&tests));
             // (Nothing was tested: not a success, for a script that forgot to say what to run. `graphene list` is 0.)
@@ -1620,6 +1715,17 @@ mod tests {
         assert!(say.contains("names 2 saved tests") && say.contains("graphene run Cart"), "{say}");
         let say = names_saved_tests(&cfg, "cart-add").unwrap();
         assert!(say.contains("is the name of a saved test") && say.contains("graphene run cart-add"), "{say}");
+        // A quote left over from typing, and words that would also be a tap ("check…"), when they are the whole name.
+        assert!(names_saved_tests(&cfg, " cart-add' ").unwrap().contains("graphene run cart-add"));
+        let flow = "name: \"Balance\"\nfeature: Check balance\nsteps:\n  - tap: \"Cart\"\n";
+        std::fs::write(flows.join("check-balance.yaml"), flow).unwrap();
+        let say = names_saved_tests(&cfg, "check balance'").unwrap();
+        assert!(say.contains("Run it with:\n  graphene run \"check balance\"") && say.contains("\"tap 'balance'\""), "{say}");
+        std::fs::write(flows.join("refused.yaml"), flow.replace("\"Balance\"", "Refused")).unwrap();
+        let say = names_saved_tests(&cfg, "check balance").unwrap();
+        assert!(say.contains("names 2 saved tests") && say.contains("of that name:\n  graphene run check-balance.yaml"), "{say}");
+        assert!(names_saved_tests(&cfg, "check 'balance'").is_none() && names_saved_tests(&cfg, "check balance is shown").is_none());
+        assert!(names_saved_tests(&cfg, "check the balance").is_none(), "nearly a name is a step");
         // Steps, sentences and words that name nothing are a scenario, as before.
         assert!(names_saved_tests(&cfg, "tap Cart").is_none());
         assert!(names_saved_tests(&cfg, "open the app, verify 'Cart' is shown").is_none());

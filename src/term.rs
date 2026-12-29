@@ -322,11 +322,16 @@ fn ansi_on_windows() -> bool {
 
 /// How many columns the terminal has.
 pub fn width() -> usize {
-    columns().filter(|w| *w > 0).unwrap_or(80)
+    size().0
+}
+
+/// Its columns and rows.
+pub fn size() -> (usize, usize) {
+    window().filter(|(w, h)| *w > 0 && *h > 0).unwrap_or((80, 24))
 }
 
 #[cfg(unix)]
-fn columns() -> Option<usize> {
+fn window() -> Option<(usize, usize)> {
     #[repr(C)]
     #[derive(Default)]
     struct Size {
@@ -341,11 +346,11 @@ fn columns() -> Option<usize> {
     const ASK: std::ffi::c_ulong = if cfg!(any(target_os = "linux", target_os = "android")) { 0x5413 } else { 0x4008_7468 };
     let mut s = Size::default();
     // SAFETY: the terminal's size is written to `s`, which has the layout of `struct winsize`; what is no terminal fails.
-    [2, 1].into_iter().find(|fd| unsafe { ioctl(*fd, ASK, &mut s as *mut Size) } == 0).map(|_| s.cols as usize)
+    [2, 1].into_iter().find(|fd| unsafe { ioctl(*fd, ASK, &mut s as *mut Size) } == 0).map(|_| (s.cols as usize, s.rows as usize))
 }
 
 #[cfg(windows)]
-fn columns() -> Option<usize> {
+fn window() -> Option<(usize, usize)> {
     #[repr(C)]
     #[derive(Default)]
     struct Info {
@@ -364,7 +369,8 @@ fn columns() -> Option<usize> {
     let mut i = Info::default();
     // SAFETY: `i` has the layout of CONSOLE_SCREEN_BUFFER_INFO; what is no console fails.
     let ok = [-12i32, -11].into_iter().any(|w| unsafe { GetConsoleScreenBufferInfo(GetStdHandle(w as u32), &mut i) } != 0);
-    ok.then(|| (i.window[2] - i.window[0] + 1).max(0) as usize)
+    let long = |a: i16, b: i16| (b - a + 1).max(0) as usize;
+    ok.then(|| (long(i.window[0], i.window[2]), long(i.window[1], i.window[3])))
 }
 
 /// How wide the text of a page is at most: lines across a whole wide screen are hard to follow.
@@ -704,7 +710,7 @@ fn wrapped(l: &str, max: usize) -> String {
 }
 
 /// `s` in at most `max` columns.
-fn fit(s: &str, max: usize) -> String {
+pub fn fit(s: &str, max: usize) -> String {
     if columns_of(s) <= max {
         return s.into();
     }
