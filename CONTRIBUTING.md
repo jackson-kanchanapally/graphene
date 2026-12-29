@@ -36,6 +36,7 @@ graphene must work for every app. Do not tune a check, a word list or a default 
 | Network capture & triage | `src/network/` |
 | Findings, fix prompts, findings.md | `src/findings.rs` |
 | PDF | `src/report/` |
+| Terminal look and themes | `src/term.rs` |
 | MCP server | `src/mcp.rs` |
 | `graphene init` | `src/integrate.rs`, `integrations/` |
 

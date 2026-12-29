@@ -21,6 +21,16 @@ const LIGHT: [&[(f32, f32)]; 3] = [
 const SHADE: [&[(f32, f32)]; 2] =
     [&[(192.0, 636.0), (670.0, 361.0), (670.0, 548.0), (352.0, 728.0)], &[(670.0, 361.0), (838.0, 263.0), (838.0, 457.0)]];
 
+/// What of the mark is at a point (0 to 1 across and down): its light part, its shade, or nothing. For the terminal.
+pub fn tone(x: f32, y: f32) -> Option<bool> {
+    let (x, y) = (x * MARK.0, y * MARK.1);
+    let inside = |shape: &&[(f32, f32)]| {
+        let sides = (0..shape.len()).map(|i| (shape[i], shape[(i + 1) % shape.len()]));
+        sides.filter(|(a, b)| (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0).count() % 2 == 1
+    };
+    if LIGHT.iter().any(inside) { Some(true) } else { SHADE.iter().any(inside).then_some(false) }
+}
+
 /// `a` with a share of `b` in it.
 pub fn mix(a: Rgb, b: Rgb, share: f32) -> Rgb {
     let m = |x: f32, y: f32| x + (y - x) * share;

@@ -18,6 +18,7 @@ use crate::findings::{self, Category, Finding, FindingStore, Owner, PromptContex
 use crate::flow::{Action, Dir};
 use crate::network::{self, Exchange, NetworkCapture};
 use crate::record;
+use crate::term;
 use crate::ui::{self, Selector};
 use crate::util;
 
@@ -116,6 +117,14 @@ pub struct RunMeta {
     /// passed nor failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unfinished: Vec<String>,
+}
+
+/// A step that has begun, and what was logged since.
+struct Begun {
+    index: usize,
+    what: String,
+    at: Instant,
+    said: Vec<String>,
 }
 
 /// One run of one flow file.
@@ -353,6 +362,8 @@ pub struct Session {
     pub not_passed: Vec<crate::flow::Saved>,
     /// Lines held back while a sub-flow runs: one line says it passed, or all are shown when it did not (see runner.rs).
     folded: std::cell::RefCell<Option<Vec<String>>>,
+    /// The step being done, when it is shown in a terminal.
+    begun: std::cell::RefCell<Option<Begun>>,
     /// This process's hold on the device (see claim.rs), let go when the session is dropped.
     _claim: crate::claim::Claim,
 }
@@ -517,6 +528,7 @@ impl Session {
             finished: false,
             quiet: false,
             folded: std::cell::RefCell::new(None),
+            begun: std::cell::RefCell::new(None),
             expected_failures: vec![],
             not_passed: vec![],
             _claim: claim,
@@ -546,10 +558,34 @@ impl Session {
         if self.quiet {
             return;
         }
+        // (In a terminal a step is written when it is done, with what was said meanwhile under it.)
+        if let Some(b) = self.begun.borrow_mut().as_mut() {
+            term::doing_note(msg);
+            b.said.push(msg.to_string());
+            return;
+        }
         match self.folded.borrow_mut().as_mut() {
             Some(held) => held.push(msg.to_string()),
             None => eprintln!("{msg}"),
         }
+    }
+
+    /// Say which step is being done: as a line, or in a terminal as the row that moves until [`Self::step_ends`].
+    fn step_begins(&self, index: usize, what: &str) {
+        if self.quiet || !term::err().on() {
+            self.log(&format!("  {index:>3}. {what}"));
+            return;
+        }
+        self.step_ends('·');
+        term::doing(&index.to_string(), what);
+        *self.begun.borrow_mut() = Some(Begun { index, what: what.to_string(), at: Instant::now(), said: vec![] });
+    }
+
+    fn step_ends(&self, sign: char) {
+        let Some(b) = self.begun.borrow_mut().take() else { return };
+        term::still();
+        self.log(&term::err().step(sign, &b.index.to_string(), &b.what, b.at.elapsed()));
+        b.said.iter().for_each(|l| self.log(l));
     }
 
     /// Hold back the lines logged from now, until [`Self::unfold`]. False when they are held already (a sub-flow in a
@@ -2082,7 +2118,7 @@ impl Session {
         }
         let started_ms = util::now_ms();
         let t0 = Instant::now();
-        self.log(&format!("  {index:>3}. {}", ui::plain_step(&desc)));
+        self.step_begins(index, &ui::plain_step(&desc));
         // What the screen looked like before, if it was read recently: tells settle() whether the action did anything.
         let before = self.cache.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_millis(2000)).map(|(_, els)| layout(els));
         if action.mutates() {
@@ -2107,6 +2143,7 @@ impl Session {
         let mut res = self.exec(action);
         // (What came of a step that was cut off says nothing about the app.)
         if util::stopping() {
+            self.step_ends('–');
             return self.stopped_at(desc);
         }
         marks.push(("action", Instant::now()));
@@ -2272,6 +2309,13 @@ impl Session {
             s.duration_ms = t0.elapsed().as_millis() as u64;
             s.findings = new_findings.clone();
         }
+        self.step_ends(if !failed {
+            '✓'
+        } else if excused {
+            '·'
+        } else {
+            '✗'
+        });
         if failed {
             let mark = if excused { "·" } else { "✗" };
             self.log(&format!("       {mark} {}", res.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default()));

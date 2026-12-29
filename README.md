@@ -506,10 +506,11 @@ This is our own measurement, and your app and computer will give other numbers. 
 | `graphene verify GF-…` | Checks whether an issue is fixed | No |
 | `graphene compare` | Compares two runs | No |
 | `graphene report` | Writes a PDF | No |
+| `graphene theme` | Shows the terminal's colour themes, or keeps one: `graphene theme midnight` | No |
 | `graphene publish` | Sends results to GitHub, Jira or Slack | No |
 | `graphene mcp` | Lets a coding agent use graphene (the agent starts it) | The agent does |
 
-`graphene <command> --help` lists every option.
+`graphene` alone shows your project, its last run and what to do next. `graphene <command> --help` lists every option. The [terminal's colours](docs/configuration.md#the-terminals-look) are yours to choose.
 
 ## When something does not work
 

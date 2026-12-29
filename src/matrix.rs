@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::device::{self, DeviceInfo, Platform};
 use crate::findings::{Category, FindingStore, Severity, fingerprint, issue_key};
 use crate::session::{Flaky, FlowRun, RunData, RunMeta, StepStatus};
-use crate::util;
+use crate::{term, util};
 
 /// Is this `--device` value a list of devices (or `all`)?
 pub fn is_multi(spec: Option<&str>) -> bool {
@@ -129,7 +129,12 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
     let exe = std::env::current_exe()?;
     let base_args = args_without_device();
     let has_json = base_args.iter().any(|a| a == "--json");
-    if !json_out {
+    if !json_out && term::err().on() {
+        let what = format!("{} devices{}", devices.len(), if split { ", flows split between them" } else { "" });
+        let mut about = vec![what.as_str()];
+        about.extend(devices.iter().map(|d| d.name.as_str()));
+        eprintln!("\n{}\n", term::err().header(&about));
+    } else if !json_out {
         eprintln!(
             "graphene · {} devices{}: {}",
             devices.len(),
@@ -140,6 +145,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
     let _server = if devices.iter().any(|d| d.platform == Platform::Web) { device::web::shared_server(cfg)? } else { None };
     let mut handles = vec![];
     let mut pids = vec![];
+    let wide = devices.iter().map(|d| d.name.chars().count()).max().unwrap_or(0);
     for (i, d) in devices.iter().enumerate() {
         let mut args = base_args.clone();
         args.extend(["-d".into(), d.id.clone(), "-p".into(), d.platform.to_string()]);
@@ -168,7 +174,9 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
             if let Some(e) = err {
                 for line in std::io::BufReader::new(e).lines().map_while(Result::ok) {
                     if !quiet {
-                        eprintln!("[{label}] {line}");
+                        let p = term::err();
+                        let pad = " ".repeat(if p.on() { wide - label.chars().count() } else { 0 });
+                        eprintln!("{}{pad} {}", p.muted(&format!("[{label}]")), p.line(&line));
                     }
                 }
             }
@@ -247,6 +255,14 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
                 _ => "⚠️",
             };
             let status = if status == "error" && util::stopping() { "stopped" } else { status };
+            let p = term::err();
+            if p.on() {
+                let (role, sign, words) = term::status(status);
+                let name = format!("{:<28}", r["device"].as_str().unwrap_or(""));
+                let found = p.muted(&format!("{} findings", r["findings"]));
+                eprintln!("  {} {} {} {found}", p.as_a(role, sign), p.strong(&name), p.as_a(role, &format!("{words:<20}")));
+                continue;
+            }
             eprintln!("{icon} {:<28} {:<20} {} findings", r["device"].as_str().unwrap_or(""), status, r["findings"]);
         }
         if split {
@@ -255,7 +271,13 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
                 "passed_with_issues" => "🟡",
                 _ => "❌",
             };
-            eprintln!("\n{icon} whole suite: {}", data.meta.status.to_uppercase());
+            let p = term::err();
+            if p.on() {
+                let (role, _, words) = term::status(&data.meta.status);
+                eprintln!("\n  {}  whole suite", p.badge(role, &words.to_uppercase()));
+            } else {
+                eprintln!("\n{icon} whole suite: {}", data.meta.status.to_uppercase());
+            }
         }
         for e in &data.meta.errors {
             eprintln!("  ✗ {e}");
@@ -275,7 +297,7 @@ pub fn run(cfg: &Config, devices: Vec<DeviceInfo>, json_out: bool, pdf: bool, sp
         if let Some(g) = crate::coverage::after_run(&dir) {
             eprintln!("\n{}", crate::ui::plain_step(&g));
         }
-        let list = crate::findings::by_test(&data.findings, &crate::test_names(&data));
+        let list = crate::findings::by_test(&data.findings, &crate::test_names(&data), term::err());
         if !list.is_empty() {
             eprintln!("\n{}", list.trim_end());
         }

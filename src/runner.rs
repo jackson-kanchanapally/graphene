@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::flow::{self, Action, Block, Flow};
 use crate::scenario;
 use crate::session::{FlowRun, Session, SetupState, StepOutcome, StuckStep};
+use crate::term;
 
 /// How often `repeat: { while: … }` goes round when its condition never changes.
 const MOST_ROUNDS: u32 = 200;
@@ -90,6 +91,7 @@ fn run_block(s: &mut Session, b: &Block) -> StepOutcome {
     // (A sub-flow that passes is one line: its steps are shown only when one fails.)
     let first = s.steps.len() + 1;
     let folding = label.is_some() && b.steps.len() > 1 && s.fold();
+    let t0 = std::time::Instant::now();
     if let (Some(l), true) = (label, b.steps.len() > 1) {
         s.log(&format!("     {l}"));
     }
@@ -99,7 +101,11 @@ fn run_block(s: &mut Session, b: &Block) -> StepOutcome {
         let name = label.unwrap_or_default();
         let name = name.strip_prefix("Run ").unwrap_or(name);
         let steps = if last > first { format!("{first}-{last}") } else { format!("{first}") };
-        s.unfold(out.ok.then(|| format!("  {steps:>3}. {name}  ✓")));
+        let p = term::err();
+        let many = if last > first { format!("{name} ({} steps)", last - first + 1) } else { name.to_string() };
+        s.unfold(
+            out.ok.then(|| if p.on() { p.step('✓', &first.to_string(), &many, t0.elapsed()) } else { format!("  {steps:>3}. {name}  ✓") }),
+        );
     }
     out
 }
@@ -142,6 +148,7 @@ fn run_block_steps(s: &mut Session, b: &Block, label: Option<&str>) -> StepOutco
 fn not_run(s: &mut Session, f: &Flow, why: String) -> FlowResult {
     s.set_flow(Some(f.name.clone()), f.feature.clone());
     if !s.quiet {
+        term::gap();
         eprintln!("▶ {}\n       – not run: {why}", f.name);
     }
     for a in &f.steps {
@@ -176,6 +183,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
         s.begin_flow_vars(f.imported.then_some(crate::compat::FIND_MS));
     }
     if !s.quiet {
+        term::gap();
         eprintln!(
             "▶ {}{}{}",
             f.name,
@@ -421,6 +429,7 @@ pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: 
     }
     s.set_flow(Some(name.into()), feature);
     if !s.quiet {
+        term::gap();
         eprintln!("▶ {name}  (AI agent: {})", s.cfg.ai.model);
     }
     // Start from the app's launch screen unless the scenario handles it.

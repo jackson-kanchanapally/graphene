@@ -1,7 +1,7 @@
 //! PDF report built from a run folder and `report.pdf` in the config.
 //! Section order, fields, branding and text all come from config.
 
-mod brand;
+pub(crate) mod brand;
 pub mod pdf;
 
 use anyhow::{Context, Result, bail};

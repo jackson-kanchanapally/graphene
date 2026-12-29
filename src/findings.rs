@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::network::redact::in_markdown;
+use crate::term::{self, Paint};
 use crate::ui::plain_step;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -776,7 +777,7 @@ const POINTS_SHOWN: usize = 10;
 /// The findings at the end of a run, in plain words: by test, in the order the tests ran, the worst first in each,
 /// with who can fix it and what it is made of (the places a screen differs from its design). `tests` are the names of
 /// the tests that ran, in order. Empty when there are none.
-pub fn by_test(findings: &[Finding], tests: &[String]) -> String {
+pub fn by_test(findings: &[Finding], tests: &[String], p: Paint) -> String {
     if findings.is_empty() {
         return String::new();
     }
@@ -801,30 +802,40 @@ pub fn by_test(findings: &[Finding], tests: &[String]) -> String {
     let id_width = findings.iter().map(|f| f.id.chars().count()).max().unwrap_or(0);
     // (Columns: id, severity ("critical"), who can fix it ("unclear"), what it is.)
     let indent = " ".repeat(2 + id_width + 2 + 8 + 2 + 7 + 2);
-    let mut out = String::from("Findings\n");
+    let mut out = p.strong("Findings") + "\n";
     for test in order {
         let mut fs: Vec<&Finding> = findings.iter().filter(|f| f.flow.as_deref() == test).collect();
         if fs.is_empty() {
             continue;
         }
         fs.sort_by_key(|f| (f.severity, f.id.clone()));
-        let _ = writeln!(out, "\n{}", test.unwrap_or("Not in one test"));
+        let _ = writeln!(out, "\n{}", p.strong(test.unwrap_or("Not in one test")));
         for f in fs {
             let who = f.owner.who();
             let new = if f.regression { "  (new since the last run)" } else { "" };
-            let _ = writeln!(out, "  {:<id_width$}  {:<8}  {:<7}  {}{new}", f.id, f.severity.as_str(), who, f.title);
-            for p in f.points.iter().take(POINTS_SHOWN) {
-                let _ = writeln!(out, "{indent}- {p}");
+            let severity = f.severity.as_str();
+            let _ = writeln!(
+                out,
+                "  {}  {}  {}  {}{}",
+                p.accent(&format!("{:<id_width$}", f.id)),
+                p.as_a(term::severity(severity), &format!("{severity:<8}")),
+                p.muted(&format!("{who:<7}")),
+                f.title,
+                p.as_a(term::Role::Warn, new)
+            );
+            for point in f.points.iter().take(POINTS_SHOWN) {
+                let _ = writeln!(out, "{indent}{} {point}", p.muted("-"));
             }
             if f.points.len() > POINTS_SHOWN {
-                let _ = writeln!(out, "{indent}… and {} more: graphene results {}", f.points.len() - POINTS_SHOWN, f.id);
+                let more = format!("… and {} more: ", f.points.len() - POINTS_SHOWN);
+                let _ = writeln!(out, "{indent}{}{}", p.muted(&more), p.accent(&format!("graphene results {}", f.id)));
             }
             match (&f.backend, &f.fix_prompt_file) {
                 (Some(b), _) if f.owner == Owner::Backend => {
-                    let _ = writeln!(out, "{indent}server logs: {}", b.request_file);
+                    let _ = writeln!(out, "{indent}{}", p.muted(&format!("server logs: {}", b.request_file)));
                 }
-                (_, Some(p)) => {
-                    let _ = writeln!(out, "{indent}fix prompt: {p}");
+                (_, Some(file)) => {
+                    let _ = writeln!(out, "{indent}{}", p.muted(&format!("fix prompt: {file}")));
                 }
                 _ => {}
             }
@@ -979,7 +990,7 @@ mod tests {
         new.regression = true;
         let slow = mk("GF-10", None, 1, Severity::Low, Owner::Client, "Slow app launch");
         // ("Cart" ran after "Sign in"; the findings come in any order.)
-        let text = by_test(&[design, api, slow, new], &["Sign in".into(), "Cart".into(), "Sign in".into()]);
+        let text = by_test(&[design, api, slow, new], &["Sign in".into(), "Cart".into(), "Sign in".into()], Paint::PLAIN);
         let lines: Vec<&str> = text.lines().collect();
         let point = |k: usize| format!("{}- Text: app \"A{k}\", design \"B{k}\"", " ".repeat(2 + 5 + 2 + 8 + 2 + 7 + 2));
         let mut want = vec![
@@ -1001,6 +1012,6 @@ mod tests {
             "  GF-10  low       app      Slow app launch".into(),
         ]);
         assert_eq!(lines, want);
-        assert_eq!(by_test(&[], &["Cart".into()]), "", "nothing to list: nothing printed");
+        assert_eq!(by_test(&[], &["Cart".into()], Paint::PLAIN), "", "nothing to list: nothing printed");
     }
 }

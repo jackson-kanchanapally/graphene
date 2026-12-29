@@ -13,7 +13,7 @@ use crate::flow::Action;
 use crate::scenario;
 use crate::session::{Session, StartOptions};
 use crate::ui::Selector;
-use crate::{record, runner, util};
+use crate::{record, runner, term, util};
 
 /// The most lines of a screen shown at once; `more` shows the rest.
 const SHOWN: usize = 40;
@@ -157,13 +157,13 @@ pub fn write(cfg: &Config, o: Options, input: &mut dyn BufRead, out: &mut dyn Wr
 
 impl Author<'_> {
     fn say(&mut self, t: &str) -> Result<()> {
-        writeln!(self.out, "{t}")?;
+        writeln!(self.out, "{}", term::out().text(t))?;
         Ok(())
     }
 
     /// A line typed by the person; `None` when there will be no more.
     fn ask(&mut self, what: &str) -> Result<Option<String>> {
-        write!(self.out, "{what}")?;
+        write!(self.out, "{}", term::out().prompt(what))?;
         self.out.flush()?;
         let mut l = String::new();
         Ok((self.input.read_line(&mut l)? > 0).then(|| l.trim().to_string()))
@@ -253,8 +253,10 @@ impl Author<'_> {
         self.say("")?;
         for (n, label, kind) in &rows[..shown] {
             let new = if !self.seen.is_empty() && !self.seen.contains(label) { '+' } else { ' ' };
-            let line = format!("{new} {n:>3}  {label:<wide$}  {kind}");
-            self.say(line.trim_end())?;
+            let p = term::out();
+            let new = p.as_a(term::Role::Pass, &new.to_string());
+            let line = format!("{new} {}  {label:<wide$}  {}", p.accent(&format!("{n:>3}")), p.muted(kind));
+            writeln!(self.out, "{}", line.trim_end())?;
         }
         if rows.is_empty() {
             self.say("Nothing on this screen has a name. Press Enter to look again.")?;

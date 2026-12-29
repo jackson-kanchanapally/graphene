@@ -18,6 +18,7 @@ use crate::config::Config;
 use crate::coverage::{features_dir, plain};
 use crate::flow::{self, TestCase, get_text};
 use crate::session::RunData;
+use crate::term::{self, Paint, Role};
 use crate::{scenario, util};
 
 /// What people approved, beside the lists. Written by `graphene rules`; the lists themselves stay as they were typed.
@@ -486,33 +487,38 @@ fn in_words(check: &str) -> String {
 }
 
 /// The rules as a list, the same in a terminal and for an agent.
-pub fn list(rules: &[RuleState]) -> String {
+pub fn list(rules: &[RuleState], p: Paint) -> String {
     let mut s = String::new();
     let mut feature = "";
     let several = rules.iter().any(|r| r.feature != rules[0].feature);
     for r in rules {
         if several && feature != r.feature {
-            let _ = writeln!(s, "{}", r.feature);
+            let _ = writeln!(s, "{}", p.strong(&r.feature));
             feature = &r.feature;
         }
-        let _ = writeln!(s, "  {} {}  {}", if r.confirmed { "✓" } else { "?" }, r.id, r.rule);
-        let state = if r.confirmed { "confirmed".to_string() } else { format!("NOT CONFIRMED: {}", r.why) };
-        let of = if r.tests.is_empty() { "NO TEST checks it".into() } else { format!("checked by {}", r.tests.join(", ")) };
-        let _ = writeln!(s, "       {state} · source: {} · {of}", r.source);
+        let (sign, role) = if r.confirmed { ("✓", Role::Pass) } else { ("?", Role::Warn) };
+        let _ = writeln!(s, "  {} {}  {}", p.as_a(role, sign), p.accent(&r.id), r.rule);
+        let state = if r.confirmed { p.muted("confirmed") } else { p.as_a(role, &format!("NOT CONFIRMED: {}", r.why)) };
+        let of = if r.tests.is_empty() {
+            p.as_a(Role::Warn, "NO TEST checks it")
+        } else {
+            p.muted(&format!("checked by {}", r.tests.join(", ")))
+        };
+        let _ = writeln!(s, "       {state}{}{of}", p.muted(&format!(" · source: {} · ", r.source)));
     }
     s
 }
 
 impl Overview {
-    pub fn text(&self) -> String {
-        let mut s = list(&self.rules);
+    pub fn text(&self, p: Paint) -> String {
+        let mut s = list(&self.rules, p);
         if self.rules.is_empty() {
             s.push_str("There are no rules yet: nothing says what is right, apart from the app itself.\n");
         }
         if !self.without_rule.is_empty() {
             let _ = writeln!(s, "\n{} without a rule (what they expect is not confirmed):", count(self.without_rule.len(), "test"));
             for u in &self.without_rule {
-                let _ = writeln!(s, "  {}  expects: {}", u.test, util::short(&u.expected, 110));
+                let _ = writeln!(s, "  {}  {}{}", p.accent(&u.test), p.muted("expects: "), util::short(&u.expected, 110));
             }
         }
         for b in &self.broken {
@@ -806,7 +812,7 @@ pub fn add(
     let typed = person.is_some();
     if let Some(input) = person {
         let mut ask = |out: &mut dyn std::io::Write, what: &str| -> Result<String> {
-            write!(out, "{what}")?;
+            write!(out, "{}", term::out().prompt(what))?;
             out.flush()?;
             let mut l = String::new();
             input.read_line(&mut l)?;
@@ -920,14 +926,15 @@ pub fn review(cfg: &Config, feature: &str, input: &mut dyn BufRead, out: &mut dy
     let open: Vec<RuleState> = overview(cfg, Some(feature)).rules.into_iter().filter(|r| !r.confirmed).collect();
     let tests = tests(cfg);
     let mut line = |out: &mut dyn std::io::Write, ask: &str| -> Result<Option<String>> {
-        write!(out, "{ask}")?;
+        write!(out, "{}", term::out().prompt(ask))?;
         out.flush()?;
         let mut l = String::new();
         Ok((input.read_line(&mut l)? > 0).then(|| l.trim().to_string()))
     };
     for (i, r) in open.iter().enumerate() {
-        writeln!(out, "\n{} of {}  {}: {}", i + 1, open.len(), r.id, r.rule)?;
-        writeln!(out, "  {}", r.why)?;
+        let p = term::out();
+        writeln!(out, "\n{}  {}: {}", p.muted(&format!("{} of {}", i + 1, open.len())), p.accent(&r.id), p.strong(&r.rule))?;
+        writeln!(out, "  {}", p.as_a(Role::Warn, &r.why))?;
         for t in tests.iter().filter(|t| r.tests.contains(&t.stem)) {
             writeln!(out, "  {} checks:", t.stem)?;
             for c in &t.checks {
@@ -1077,7 +1084,7 @@ mod tests {
         assert_eq!(approve_named(&cfg, "cart", &["all".into()]).unwrap(), 2);
         assert!(now(&cfg, "pay.yaml").confirmed, "{:?}", now(&cfg, "pay.yaml"));
         let all = overview(&cfg, Some("cart"));
-        assert!(all.rules.iter().all(|r| r.confirmed) && all.without_rule.is_empty(), "{}", all.text());
+        assert!(all.rules.iter().all(|r| r.confirmed) && all.without_rule.is_empty(), "{}", all.text(Paint::PLAIN));
         let _ = std::fs::remove_dir_all(&cfg.root);
 
         // Without a list there is one after.

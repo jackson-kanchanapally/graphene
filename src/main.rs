@@ -43,6 +43,7 @@ mod runner;
 mod scenario;
 mod security;
 mod session;
+mod term;
 mod ui;
 mod util;
 mod verify;
@@ -399,6 +400,11 @@ enum Cmd {
         #[arg(long, hide = true)]
         once: bool,
     },
+    /// The colours graphene uses in the terminal: show the themes, or choose one
+    Theme {
+        /// The theme to use from now on (default: show them all)
+        name: Option<String>,
+    },
     /// Run the MCP server on stdio (used by AI harnesses)
     Mcp,
 }
@@ -409,7 +415,15 @@ fn main() {
     #[cfg(any(feature = "ai", feature = "proxy", feature = "js", feature = "design"))]
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cli = Cli::parse();
+    if let Some(wrong) = term::init() {
+        eprintln!("note: {wrong}");
+    }
+    // `graphene` alone: where things stand. (A script gets the help, and its exit code.)
+    if std::env::args_os().len() == 1 && term::out().on() {
+        home();
+        return;
+    }
+    let cli = read_args();
     // (Asked for by any command that has it: a script reading JSON gets its error as JSON too.)
     let json = std::env::args().skip(1).any(|a| a == "--json");
     match real_main(cli) {
@@ -424,11 +438,25 @@ fn main() {
     }
 }
 
+/// The arguments, with `--help` and mistakes in the theme's colours.
+fn read_args() -> Cli {
+    use clap::{ColorChoice, CommandFactory, FromArgMatches};
+    let p = if term::out().on() { term::out() } else { term::err() };
+    let choice = match std::env::var("GRAPHENE_COLOR").as_deref() {
+        Ok("always") => ColorChoice::Always,
+        Ok("never") => ColorChoice::Never,
+        _ => ColorChoice::Auto,
+    };
+    let matches = Cli::command().styles(term::clap_styles(p)).color(choice).get_matches();
+    Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+}
+
 fn start(cfg: &Config, o: &RunOpts, default_name: &str, mode: &str) -> Result<Session> {
     let mut cfg = cfg.clone();
     if let Some(m) = o.screenshots {
         cfg.evidence.screenshots = m;
     }
+    let busy = term::busy("Getting the app and its device ready");
     let mut s = Session::start(
         cfg,
         StartOptions {
@@ -442,10 +470,17 @@ fn start(cfg: &Config, o: &RunOpts, default_name: &str, mode: &str) -> Result<Se
             no_network: o.no_network,
         },
     )?;
+    drop(busy);
     s.quiet = false;
     if !o.json {
-        eprintln!("graphene · {} · {} ({}) · {}", s.meta.platform, s.meta.device, s.meta.os_version, s.app);
-        eprintln!("run folder: {}", s.dir.display());
+        let p = term::err();
+        if p.on() {
+            eprintln!("\n{}", p.header(&[&format!("{} {}", s.meta.device, s.meta.os_version), &s.meta.platform, &s.app]));
+            eprintln!("  {}", p.muted(&format!("run folder: {}", near(&s.dir))));
+        } else {
+            eprintln!("graphene · {} · {} ({}) · {}", s.meta.platform, s.meta.device, s.meta.os_version, s.app);
+            eprintln!("run folder: {}", s.dir.display());
+        }
         for n in &s.meta.notes {
             eprintln!("note: {n}");
         }
@@ -453,13 +488,23 @@ fn start(cfg: &Config, o: &RunOpts, default_name: &str, mode: &str) -> Result<Se
     Ok(s)
 }
 
+/// A path as short as it can be typed from here.
+fn near(p: &std::path::Path) -> String {
+    let here = std::env::current_dir().ok().and_then(|d| d.canonicalize().ok());
+    let full = p.canonicalize().unwrap_or(p.to_path_buf());
+    let short = here.and_then(|d| full.strip_prefix(d).ok().map(|s| s.display().to_string())).filter(|s| !s.is_empty());
+    short.unwrap_or_else(|| p.display().to_string())
+}
+
 fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Value>) -> Result<i32> {
+    let busy = term::busy("Writing the results");
     let data = s.finish()?;
     let pdf = if o.pdf {
         Some(report::build(cfg, report::ReportInput { data: &data, run_dir: &s.dir, feature: o.feature.as_deref() }, None)?)
     } else {
         None
     };
+    drop(busy);
     // A device's part of a combined run is not in the workbook (the combined run is).
     let book = if data.meta.part { None } else { workbook::path(cfg) };
     print_summary(&data, &s.dir, pdf.as_deref(), book.as_deref(), o.json, flows);
@@ -568,6 +613,7 @@ fn print_summary(
         return;
     }
     eprintln!();
+    let p = term::err();
     let icon = match data.meta.status.as_str() {
         "passed" => "✅",
         "passed_with_issues" => "🟡",
@@ -577,17 +623,34 @@ fn print_summary(
     let tests = test_names(data);
     let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let ran = if tests.is_empty() { String::new() } else { format!("{}, ", count(tests.len(), "test")) };
-    eprintln!(
-        "{icon} {} — {ran}{}, {} ({:.1}s)",
-        if util::stopping() { "STOPPED".into() } else { data.meta.status.to_uppercase() },
-        count(data.steps.len(), "step"),
-        count(data.findings.len(), "finding"),
-        data.meta.duration_ms as f64 / 1000.0
-    );
+    if p.on() {
+        let status = if util::stopping() { "stopped" } else { data.meta.status.as_str() };
+        let (role, _, words) = term::status(status);
+        let took = term::seconds(std::time::Duration::from_millis(data.meta.duration_ms));
+        let of = format!("{ran}{}, {}, {took}", count(data.steps.len(), "step"), count(data.findings.len(), "finding"));
+        eprintln!("{}\n\n  {}  {}", p.rule(), p.badge(role, &words.to_uppercase()), of.replace(", ", &p.muted(" · ")));
+        let table = tests_table(data, p);
+        if !table.is_empty() {
+            eprintln!("{table}");
+        }
+    } else {
+        eprintln!(
+            "{icon} {} — {ran}{}, {} ({:.1}s)",
+            if util::stopping() { "STOPPED".into() } else { data.meta.status.to_uppercase() },
+            count(data.steps.len(), "step"),
+            count(data.findings.len(), "finding"),
+            data.meta.duration_ms as f64 / 1000.0
+        );
+    }
     if util::stopping() {
+        term::gap();
         eprintln!("Not a result: {}.", data.meta.errors.join("; "));
     }
-    for n in flow_notes(data) {
+    let notes = flow_notes(data);
+    if p.on() && !notes.is_empty() {
+        eprintln!();
+    }
+    for n in notes {
         eprintln!("{n}");
     }
     let idle = data.not_run();
@@ -607,12 +670,35 @@ fn print_summary(
         eprintln!("\n{}", ui::plain_step(&g));
     }
     // (The findings last, where the eye ends: by test, each in plain words.)
-    let list = findings::by_test(&data.findings, &tests);
+    let list = findings::by_test(&data.findings, &tests, p);
     if !list.is_empty() {
         eprintln!("\n{}", list.trim_end());
     }
     eprintln!();
     next_steps(&data.findings, book, dir, pdf);
+}
+
+/// How each test of a run of several went. Of a long run those that passed are only counted.
+fn tests_table(data: &RunData, p: term::Paint) -> String {
+    const MOST: usize = 12;
+    let runs = &data.meta.flow_runs;
+    if runs.len() < 2 {
+        return String::new();
+    }
+    let long = runs.len() > MOST;
+    let name = |r: &session::FlowRun| {
+        let again = if r.attempt > 1 { ", again" } else { "" };
+        if r.variant.is_empty() { format!("{}{again}", r.name) } else { format!("{} [{}]{again}", r.name, r.variant) }
+    };
+    let mut out = String::new();
+    for r in runs.iter().filter(|r| !long || !r.passed) {
+        out += &format!("\n{}", p.step(if r.passed { '✓' } else { '✗' }, "", &name(r), std::time::Duration::from_millis(r.duration_ms)));
+    }
+    if long {
+        let passed = runs.iter().filter(|r| r.passed).count();
+        out += &format!("\n  {} {passed} tests passed", p.as_a(term::Role::Pass, "✓"));
+    }
+    out
 }
 
 /// The tests a run ran, by name, in order.
@@ -634,6 +720,21 @@ pub(crate) fn next_steps(
     pdf: Option<&std::path::Path>,
 ) {
     let worst = findings.iter().min_by_key(|f| (f.severity, f.id.clone()));
+    let p = term::err();
+    if p.on() {
+        let row = |what: &str, value: &str| eprintln!("  {} {}", p.muted(&format!("{what:<14}")), p.accent(value));
+        if let Some(f) = worst {
+            row("Look closer", &format!("graphene results {}", f.id));
+        }
+        if let Some(b) = book {
+            row("Every result", &near(b));
+        }
+        row("Run folder", &near(dir));
+        if let Some(f) = pdf {
+            row("PDF", &near(f));
+        }
+        return eprintln!();
+    }
     if let Some(f) = worst {
         eprintln!("One finding in full, with its fix prompt:  graphene results {}", f.id);
     }
@@ -696,12 +797,123 @@ fn names_saved_tests(cfg: &Config, scenario: &str) -> Option<String> {
 
 /// The saved tests, and how to run them.
 fn saved_list(tests: &str) -> String {
+    let p = term::out();
+    if p.on() {
+        let how =
+            [("Run one", "graphene run <name>"), ("Run a feature", "graphene run \"<feature>\""), ("Run them all", "graphene run all")];
+        return format!("{}\n\n{tests}\n{}", p.strong("Saved tests"), commands(p, &how));
+    }
     format!(
         "Saved tests:\n\n{tests}\nRun one:        graphene run <name>\nRun a feature:  graphene run \"<feature>\"\nRun them all:   graphene run all\n"
     )
 }
 
+/// What to type for what.
+fn commands(p: term::Paint, rows: &[(&str, &str)]) -> String {
+    rows.iter().map(|(what, how)| format!("  {} {}\n", p.muted(&format!("{what:<24}")), p.accent(how))).collect()
+}
+
+/// `graphene` alone in a terminal: the project, its tests and its last run, and what can be done.
+fn home() {
+    let p = term::out();
+    let mut about = vec![format!("{} {}", p.as_a(term::Role::Brand, "graphene"), p.muted(env!("CARGO_PKG_VERSION")))];
+    let mut first = vec![];
+    match Config::load(None) {
+        Err(e) => about.push(p.line(&format!("✗ {e:#}"))),
+        Ok(cfg) => {
+            let set_up = config::CONFIG_NAMES.iter().any(|n| cfg.root.join(n).is_file());
+            let tests = flow::saved(&cfg.resolve(&cfg.flows.dir));
+            if set_up {
+                let mut features: Vec<&str> = tests.iter().map(|t| t.feature.as_str()).filter(|f| !f.is_empty()).collect();
+                features.sort();
+                features.dedup();
+                let of = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+                let mut has = of(tests.len(), "saved test");
+                if !features.is_empty() {
+                    has += &format!(" in {}", of(features.len(), "feature"));
+                }
+                about.push(format!("{}{}", p.strong(&cfg.project_name()), p.muted(&format!(" · {has}"))));
+            } else {
+                about.push(p.muted("not set up in this folder yet"));
+                first.push(("Set it up here", "graphene init"));
+            }
+            if let Some(d) = report::latest_run(&cfg, None).ok().and_then(|d| RunData::load(&d).ok()) {
+                let (role, sign, words) = term::status(&d.meta.status);
+                let when = d.meta.started_at.get(..16).unwrap_or(&d.meta.started_at).replace('T', " ");
+                about.push(format!(
+                    "{} {}{}",
+                    p.muted("last run"),
+                    p.as_a(role, &format!("{sign} {words}")),
+                    p.muted(&format!(" · {} · {when}", d.meta.name))
+                ));
+            }
+            if !tests.is_empty() {
+                first.push(("Run the saved tests", "graphene run all"));
+                first.push(("List them", "graphene list"));
+            }
+        }
+    }
+    let mark = term::mark(p, 8);
+    let above = (mark.len() - about.len().min(mark.len())) / 2;
+    println!();
+    for (i, m) in mark.iter().enumerate() {
+        println!("  {m}   {}", i.checked_sub(above).and_then(|i| about.get(i)).map_or("", String::as_str));
+    }
+    print!("\n{}\n{}", p.strong("Test"), commands(p, &first));
+    let test = [
+        ("Describe a test", "graphene test \"open the app, tap 'Sign in'\""),
+        ("Write one step by step", "graphene new"),
+        ("Let graphene explore", "graphene explore"),
+    ];
+    let read = [("The last run", "graphene results"), ("A PDF of it", "graphene report"), ("What is not tested", "graphene coverage")];
+    let set = [("Check the setup", "graphene doctor"), ("Colours", "graphene theme"), ("Every command", "graphene --help")];
+    print!("{}\n{}\n{}\n{}\n{}\n", commands(p, &test), p.strong("Results"), commands(p, &read), p.strong("Setup"), commands(p, &set));
+}
+
+/// Show the themes as they look here, or keep one as the person's.
+fn theme(name: Option<&str>) -> Result<i32> {
+    use term::Role::*;
+    let sample = |p: term::Paint| {
+        format!(
+            "    {}  {}  {}  {}  {}  {}",
+            p.as_a(Pass, "✓ passed"),
+            p.as_a(Warn, "! medium"),
+            p.as_a(Fail, "✗ failed"),
+            p.as_a(Info, "⚑ low"),
+            p.accent("graphene run cart"),
+            p.muted("0.4s")
+        )
+    };
+    let p = term::out();
+    if let Some(n) = name {
+        let t = term::choose(n)?;
+        println!("{} The theme is now {}: {}.", p.as_a(Pass, "✓"), p.strong(t.name), t.about);
+        if p.on() {
+            println!("\n{}", sample(p.of(t)));
+        }
+        if std::env::var_os("GRAPHENE_THEME").is_some_and(|v| !v.is_empty()) {
+            println!("\n{}", p.line("note: GRAPHENE_THEME is set in this terminal, and goes before it."));
+        }
+        return Ok(0);
+    }
+    println!("{}\n", p.strong("Themes"));
+    for t in &term::THEMES {
+        let used = t.name == term::current();
+        println!("  {} {}  {}", if used { p.as_a(Pass, "●") } else { " ".into() }, p.strong(&format!("{:<10}", t.name)), p.muted(t.about));
+        if p.on() {
+            println!("{}\n", sample(p.of(t)));
+        }
+    }
+    println!("{}", p.line("Choose one: `graphene theme <name>`"));
+    println!("Your own colours: {}", p.accent(&term::file().display().to_string()));
+    Ok(0)
+}
+
 fn real_main(mut cli: Cli) -> Result<i32> {
+    // (The look is the person's: it needs no project, and none that is in order.)
+    if let Cmd::Theme { name } = &cli.cmd {
+        return theme(name.as_deref());
+    }
     if let Cmd::Run { opts, .. } | Cmd::Test { opts, .. } | Cmd::Smoke { opts } | Cmd::Explore { opts, .. } = &cli.cmd {
         if opts.headed {
             // SAFETY: no other thread has been started yet. (The environment, for the runs on several browsers.)
@@ -729,7 +941,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
         one_name = paths.len() <= 1;
         let dir = cfg.resolve(&cfg.flows.dir);
         if paths.is_empty() && tags.is_empty() && exclude_tags.is_empty() {
-            let tests = flow::list_saved(&dir);
+            let tests = flow::list_saved(&dir, term::out());
             if tests.is_empty() {
                 anyhow::bail!(
                     "there are no saved tests in {} yet. Write one step by step with `graphene new`, save one there as a YAML flow (an example: .graphene/examples/flows/login.yaml), or try `graphene test \"open the app and verify 'Welcome' is shown\"`. If there should be some, run graphene in the app's project folder",
@@ -822,7 +1034,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             for (n, _) in &w.secrets {
                 println!("\nFor later runs: {}", util::missing_var_help(n));
             }
-            print!("\nRun it now, to see that it passes? [Y]es, [n]o: ");
+            print!("{}", term::out().prompt("\nRun it now, to see that it passes? [Y]es, [n]o: "));
             std::io::Write::flush(&mut std::io::stdout())?;
             let mut l = String::new();
             let answered = std::io::BufRead::read_line(&mut typed, &mut l)? > 0;
@@ -848,7 +1060,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
         }
         Cmd::List => {
             let dir = cfg.resolve(&cfg.flows.dir);
-            let tests = flow::list_saved(&dir);
+            let tests = flow::list_saved(&dir, term::out());
             if tests.is_empty() {
                 println!("There are no saved tests in {} yet. Write one step by step: graphene new", dir.display());
             } else {
@@ -857,7 +1069,9 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Devices { json } => {
+            let busy = term::busy("Looking for devices");
             let d = device::list_devices();
+            drop(busy);
             if json {
                 println!("{}", serde_json::to_string_pretty(&claim::with_holders(&d))?);
             } else if d.is_empty() {
@@ -865,7 +1079,9 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             } else {
                 for x in d {
                     let busy = claim::holder(&x.id).map(|h| format!("  · in use by \"{}\" (process {})", h.run, h.pid)).unwrap_or_default();
-                    println!("{:<40} {:<8} {:<10} {} ({}){busy}", x.id, x.platform, x.kind, x.name, x.os_version);
+                    let p = term::out();
+                    let (id, kind) = (p.accent(&format!("{:<40}", x.id)), p.muted(&format!("{:<8} {:<10}", x.platform, x.kind)));
+                    println!("{id} {kind} {} {}{}", x.name, p.muted(&format!("({})", x.os_version)), p.as_a(term::Role::Warn, &busy));
                 }
             }
             Ok(0)
@@ -1113,10 +1329,11 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 None => report::latest_run(&cfg, None)?,
             };
             flowreport::ensure(&cfg, &run);
+            let p = term::out();
             match (finding, flow) {
-                (_, Some(which)) => println!("{}", std::fs::read_to_string(flowreport::find(&run, &which)?.0)?),
-                (Some(id), None) => println!("{}", analysis::finding_text(&run, &id)?),
-                (None, None) => println!("{}", analysis::run_text(&run)?),
+                (_, Some(which)) => println!("{}", p.markdown(&std::fs::read_to_string(flowreport::find(&run, &which)?.0)?)),
+                (Some(id), None) => println!("{}", p.markdown(&analysis::finding_text(&run, &id)?)),
+                (None, None) => println!("{}", p.markdown(&analysis::run_text(&run)?)),
             }
             Ok(0)
         }
@@ -1134,7 +1351,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                     )?
                 );
             } else {
-                println!("{}", o.message);
+                println!("{}", term::out().text(&o.message));
             }
             Ok(if o.status == "verified" { 0 } else { 1 })
         }
@@ -1159,7 +1376,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&c)?);
             } else {
-                println!("{}", c.markdown());
+                println!("{}", term::out().markdown(&c.markdown()));
             }
             Ok(if c.now_failing.is_empty() { 0 } else { 1 })
         }
@@ -1175,7 +1392,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&c)?);
             } else {
-                println!("{}", c.markdown().trim_end());
+                println!("{}", term::out().markdown(c.markdown().trim_end()));
                 if let (Some(f), None) = (&c.feature, &c.checklist) {
                     println!("\nTo say what its flows are: graphene coverage \"{f}\" --save writes a list to correct.");
                 }
@@ -1213,7 +1430,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&all)?);
                 return Ok(0);
             }
-            print!("{}", all.text());
+            print!("{}", all.text(term::out()));
             let Some(f) = &feature else {
                 println!("\nOne feature, and its rules to approve: graphene rules \"<feature>\"");
                 return Ok(0);
@@ -1227,6 +1444,7 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Figma { port, once } => figma::serve(&cfg, port, once),
+        Cmd::Theme { name } => theme(name.as_deref()),
         Cmd::Mcp => {
             mcp::serve(cfg)?;
             Ok(0)
@@ -1282,14 +1500,30 @@ fn doctor(cfg: &Config) -> Result<i32> {
     // What only phone apps need is no fault in a project that tests a web app alone.
     let web_only = cfg.app.web.is_some() && cfg.app.android.is_none() && cfg.app.ios.is_none();
     let phone = |b: bool| if !b && web_only { "-" } else { ok(b) };
-    println!("graphene {}", env!("CARGO_PKG_VERSION"));
+    // (Each line by its sign; what to do about one that is missing stands back.)
+    let p = term::out();
+    macro_rules! row {
+        ($($a:tt)*) => {{
+            let l = format!($($a)*);
+            let (what, hint) = l.split_at(l.find(" — ").filter(|_| p.on()).unwrap_or(l.len()));
+            // (What is optional is no fault.)
+            let what = if p.on() && hint.starts_with(" — optional") { what.replacen('✗', "-", 1) } else { what.to_string() };
+            println!("{}{}", p.line(&what), p.muted(&if p.on() { hint.replace('`', "") } else { hint.into() }));
+        }};
+    }
+    if p.on() {
+        println!("{}\n", p.header(&[env!("CARGO_PKG_VERSION")]));
+    } else {
+        println!("graphene {}", env!("CARGO_PKG_VERSION"));
+    }
+    let busy = term::busy("Looking for tools and devices");
     if web_only {
-        println!("  (this project tests a web app: what is marked - is for phone apps only)");
+        row!("  (this project tests a web app: what is marked - is for phone apps only)");
     }
     let adb = device::android::available();
-    println!("{} adb (Android){}", phone(adb), if adb { "" } else { " — install Android platform-tools" });
+    row!("{} adb (Android){}", phone(adb), if adb { "" } else { " — install Android platform-tools" });
     let xcrun = util::which("xcrun").is_some();
-    println!("{} xcrun simctl (iOS simulators){}", phone(xcrun), if xcrun { "" } else { " — macOS + Xcode only" });
+    row!("{} xcrun simctl (iOS simulators){}", phone(xcrun), if xcrun { "" } else { " — macOS + Xcode only" });
     let (idb, companion) = (util::which("idb").is_some(), device::ios::idb_companion().is_some());
     let missing = match (idb, companion) {
         (true, true) => String::new(),
@@ -1297,15 +1531,16 @@ fn doctor(cfg: &Config) -> Result<i32> {
         (false, true) => " — idb client missing: pipx install fb-idb".into(),
         (false, false) => format!(" — {}", device::ios::IDB_INSTALL),
     };
-    println!("{} idb + idb_companion (iOS UI automation){missing}", phone(idb && companion));
+    row!("{} idb + idb_companion (iOS UI automation){missing}", phone(idb && companion));
     let (browsers, devices): (Vec<_>, Vec<_>) = device::list_devices().into_iter().partition(|d| d.platform == Platform::Web);
+    drop(busy);
     let names: Vec<&str> = browsers.iter().filter(|b| !b.id.ends_with("-phone")).map(|b| b.name.as_str()).collect();
-    println!(
+    row!(
         "{} browsers (web apps): {}",
         ok(!names.is_empty()),
         if names.is_empty() { "none — install Chrome, Edge, Brave or Chromium".into() } else { names.join(", ") }
     );
-    println!(
+    row!(
         "{} phones, emulators and simulators: {}",
         phone(!devices.is_empty()),
         if devices.is_empty() {
@@ -1316,33 +1551,33 @@ fn doctor(cfg: &Config) -> Result<i32> {
     );
     let found = config::CONFIG_NAMES.iter().map(|n| cfg.root.join(n)).find(|p| p.is_file());
     let config = found.as_ref().map_or("not found (run `graphene init`)".into(), |p| p.display().to_string());
-    println!("{} config: {config}", ok(found.is_some()));
+    row!("{} config: {config}", ok(found.is_some()));
     let app = |p| match cfg.app_id(p) {
         Some(id) if id == integrate::EXAMPLE_APP => format!("✗ {id} is the example: put your app's id in the config"),
         id => id.unwrap_or_else(|| "-".into()),
     };
-    println!("  android app: {}", app(Platform::Android));
-    println!("  ios app:     {}", app(Platform::Ios));
-    println!("  web app:     {}", app(Platform::Web));
+    row!("  android app: {}", app(Platform::Android));
+    row!("  ios app:     {}", app(Platform::Ios));
+    row!("  web app:     {}", app(Platform::Web));
     #[cfg(feature = "proxy")]
     {
         let ca = network::proxy::ca_dir().join("graphene-ca.pem");
-        println!(
+        row!(
             "{} HTTPS CA: {}",
             phone(ca.is_file()),
             if ca.is_file() { ca.display().to_string() } else { "not created yet (`graphene ca`)".into() }
         );
     }
-    println!("  API capture: {:?}", cfg.network.capture);
+    row!("  API capture: {:?}", cfg.network.capture);
     if let Some(n) = network::macproxy::recover() {
-        println!("  {n}");
+        row!("  {n}");
     }
     for d in devices.iter().filter(|d| d.platform == Platform::Ios && d.kind == "simulator") {
         let ready = network::macproxy::ca_marker(&d.id).is_file();
-        println!("{} iOS API capture on {}{}", ok(ready), d.name, if ready { "" } else { " — run `graphene setup-capture` once" });
+        row!("{} iOS API capture on {}{}", ok(ready), d.name, if ready { "" } else { " — run `graphene setup-capture` once" });
     }
     let ai = agent::configured(&cfg.ai);
-    println!(
+    row!(
         "{} built-in AI agent ({} / {}){}",
         ok(ai),
         cfg.ai.provider,
@@ -1355,9 +1590,9 @@ fn doctor(cfg: &Config) -> Result<i32> {
     );
     let out = cfg.output_root();
     let writable = std::fs::create_dir_all(&out).is_ok();
-    println!("{} output: {}", ok(writable), out.display());
+    row!("{} output: {}", ok(writable), out.display());
     if !cfg.legacy_dirs.is_empty() {
-        println!(
+        row!(
             "  older folders in use instead of .graphene/: {} (kept while they are there; move what you need out of them to switch)",
             cfg.legacy_dirs.iter().map(|d| format!("{d}/")).collect::<Vec<_>>().join(", ")
         );

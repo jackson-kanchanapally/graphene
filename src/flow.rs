@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::device::Key;
+use crate::term::Paint;
 use crate::ui::Selector;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1099,11 +1100,11 @@ pub fn says_all(dir: &Path, text: &str) -> bool {
         })
 }
 
-fn list(tests: &[&Saved]) -> String {
+fn list(tests: &[&Saved], p: Paint) -> String {
     let wide = tests.iter().map(|t| t.stem.chars().count()).max().unwrap_or(0);
     let line = |t: &&Saved| {
-        let feature = if t.feature.is_empty() { String::new() } else { format!("  [{}]", t.feature) };
-        format!("  {:<wide$}  {}{feature}", t.stem, t.name).trim_end().to_string() + "\n"
+        let feature = if t.feature.is_empty() { String::new() } else { p.muted(&format!("  [{}]", t.feature)) };
+        format!("  {}  {}{feature}", p.accent(&format!("{:<wide$}", t.stem)), t.name).trim_end().to_string() + "\n"
     };
     tests.iter().map(line).collect()
 }
@@ -1111,12 +1112,12 @@ fn list(tests: &[&Saved]) -> String {
 /// The same for choosing between a few, with their tags: they tell the one that pays from the one that stops before.
 fn choices(tests: &[&Saved]) -> String {
     let tags = |t: &&Saved| if t.tags.is_empty() { String::new() } else { format!("  ({})", t.tags.join(", ")) };
-    list(tests).lines().zip(tests).map(|(l, t)| format!("{l}{}\n", tags(t))).collect()
+    list(tests, Paint::PLAIN).lines().zip(tests).map(|(l, t)| format!("{l}{}\n", tags(t))).collect()
 }
 
 /// The saved tests in `dir`, for choosing one.
-pub fn list_saved(dir: &Path) -> String {
-    list(&saved(dir).iter().collect::<Vec<_>>())
+pub fn list_saved(dir: &Path, p: Paint) -> String {
+    list(&saved(dir).iter().collect::<Vec<_>>(), p)
 }
 
 /// What `graphene run <what>` means: files and folders as they are, `all`, and names of the saved tests in `dir`. A
@@ -1178,7 +1179,7 @@ pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 let best = tests.iter().map(|t| found(t, &nearly)).max().unwrap_or(0);
                 let close = of(&|t| best > 0 && found(t, &nearly) == best);
                 if close.is_empty() || close.len() > 12 {
-                    bail!("there is no test \"{text}\". The saved tests:\n{}", list(&tests.iter().collect::<Vec<_>>()));
+                    bail!("there is no test \"{text}\". The saved tests:\n{}", list(&tests.iter().collect::<Vec<_>>(), Paint::PLAIN));
                 }
                 let run = if let [one] = close[..] { format!("\nRun it: graphene run {}", one.stem) } else { "\nName one of them.".into() };
                 bail!("there is no test \"{text}\", so nothing was run. Did you mean:\n{}{run}", choices(&close))
@@ -1577,7 +1578,7 @@ steps:
     #[test]
     fn a_project_without_tests_lists_none() {
         let dir = std::env::temp_dir().join(format!("graphene-no-flows-{}", std::process::id()));
-        assert_eq!(list_saved(&dir), "");
+        assert_eq!(list_saved(&dir, Paint::PLAIN), "");
         let why = pick(&dir, &[PathBuf::from("login")]).unwrap_err().to_string();
         assert!(why.contains("no saved tests"), "{why}");
     }

@@ -119,3 +119,38 @@ Tokens and webhook URLs are never read from `graphene.yaml`: they come from the 
 | `sign_off` | Tested by, Reviewed by, Date | Signature lines |
 
 Sections: `cover`, `summary`, `environment`, `custom`, `flows`, `backend_issues`, `sign_off` by default. `flows` is a section for each test, on a page of its own: its test case, why it failed, its steps, its issues and its screenshots. The summary lists the tests with their page, and leads to them when clicked. An issue of low severity gives the command for its fix prompt instead of the prompt. Also available, for the whole run at once: `test_steps`, `findings`, `fix_prompts`, `screenshots`.
+
+## The terminal's look
+
+In a terminal graphene writes in greys and keeps colour for what it says: passed, failed, how severe. While a step runs, the last row shows it and its time.
+
+```sh
+graphene theme             # the themes, as they look in your terminal
+graphene theme midnight    # use one from now on
+```
+
+| Theme | |
+|---|---|
+| `graphene` | The default: greys, as in the logo. Made for dark and light backgrounds |
+| `midnight` | Brighter, for dark backgrounds |
+| `paper` | Deeper, for light backgrounds |
+| `colorblind` | Blue for passed and orange for failed, instead of green and red |
+| `terminal` | The sixteen colours your terminal is set to |
+| `mono` | No colour, only bold and dim |
+
+The theme is yours, not the project's: it is kept in `~/.graphene/theme.yaml`, where you can also change single colours of it:
+
+```yaml
+theme: midnight
+colors:              # brand, strong, muted, accent, pass, warn, fail, info
+  accent: "#FF9E64"  # or a colour of your terminal: red, bright-blue, gray, default
+  pass: bright-blue
+```
+
+| Variable | |
+|---|---|
+| `GRAPHENE_THEME` | The theme for this terminal only |
+| `NO_COLOR` | Any value: no colours |
+| `GRAPHENE_COLOR` | `never`: plain text, as in a file. `always`: colours also in a file or a pipe |
+
+Output that goes to a file, a pipe, CI or an AI agent is plain text without colours, and `--json` is always JSON. Every colour comes with a sign or a word that says the same.

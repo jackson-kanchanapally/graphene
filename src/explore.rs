@@ -55,6 +55,7 @@ pub fn explore(s: &mut Session, o: ExploreOptions) -> ExploreResult {
 fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
     s.set_flow(Some("Exploration".into()), s.feature.clone());
     if !s.quiet {
+        crate::term::gap();
         eprintln!(
             "▶ Exploring (max {} actions, depth {}, {} min){}",
             o.max_actions,

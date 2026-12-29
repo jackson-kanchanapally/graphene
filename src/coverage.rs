@@ -747,7 +747,7 @@ impl Coverage {
             let _ = writeln!(s, "  {mark} {:<wide$}  {what}{of}{note}", f.flow);
         }
         if !self.rules.is_empty() {
-            let _ = write!(s, "\nRules:\n{}", rules::list(&self.rules));
+            let _ = write!(s, "\nRules:\n{}", rules::list(&self.rules, crate::term::Paint::PLAIN));
         }
         if !self.untouched.is_empty() {
             s.push_str("\nOn screen during these tests, and never used by any test:\n");

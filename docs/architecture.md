@@ -24,6 +24,7 @@ Around a run:
 | `security.rs` | Scans app logs and API traffic for secrets, card numbers, plain HTTP and secrets in URLs |
 | `network/redact.rs` | Takes secrets and personal data (`network.redact_fields`) out of a call before it is saved or shown |
 | `matrix.rs` | Runs one command on several devices as child processes and combines their runs; with `run --split`, combines them into one result (flaky flows, one compare for the whole suite) |
+| `term.rs` | The terminal's look: themes, painting a line by the sign it begins with, the row that moves while a step runs. `eprintln!` goes through it (`output.rs`). Only terminals get it: text is painted as it is written, never where it is made or kept |
 | `mcp.rs` | The MCP server: sessions with ids, and tool calls on their own threads so agents on different devices run in parallel |
 | `claim.rs` | Device claims shared by every graphene process (`~/.graphene/claims/`), so runs from different harnesses never drive the same device |
 | `queue.rs` | The work queue of `run --split`: flows ordered longest first by earlier run times, taken by whichever device is free; a failed flow is queued once more for another device |
