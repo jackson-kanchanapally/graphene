@@ -131,7 +131,7 @@ graphene theme midnight    # use one from now on
 
 | Theme | |
 |---|---|
-| `graphene` | The default: greys, and the logo's green for passed. Made for dark and light backgrounds |
+| `graphene` | The default: greys, as in the logo. Made for dark and light backgrounds |
 | `midnight` | Brighter, for dark backgrounds |
 | `paper` | Deeper, for light backgrounds |
 | `colorblind` | Blue for passed and orange for failed, instead of green and red |

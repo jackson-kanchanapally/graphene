@@ -87,7 +87,7 @@ use Color::{Ansi, Own};
 pub const THEMES: [Theme; 6] = [
     Theme {
         name: "graphene",
-        about: "greys, and the logo's green for passed; on dark and light backgrounds",
+        about: "greys, as in the logo; on dark and light backgrounds",
         back: Back::Any,
         colors: [Own, Own, hex(0x7C7C85), hex(0x4A82C4), hex(0x2B8F55), hex(0xB07A1E), hex(0xD9534F), hex(0x2F8A9C)],
     },
@@ -867,19 +867,18 @@ pub fn gap() {
 
 /// graphene's mark, `rows` high, from the shapes the reports draw it with. Each character is 2×2 dots.
 pub fn mark(p: Paint, rows: usize) -> Vec<String> {
-    use crate::report::brand::{Part, part_at};
     const DOTS: [char; 16] = [' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█'];
-    // (A character is twice as high as it is wide, and the mark 173×200.)
-    let cols = (rows as f32 * 2.0 * 173.2 / 200.0).round() as usize;
-    let part = |x: usize, y: usize| part_at((x as f32 + 0.5) / (cols * 2) as f32, (y as f32 + 0.5) / (rows * 2) as f32);
+    // (A character is twice as high as it is wide, and the mark 838×960.)
+    let cols = (rows as f32 * 2.0 * 838.0 / 960.0).round() as usize;
+    let tone = |x: usize, y: usize| crate::report::brand::tone((x as f32 + 0.5) / (cols * 2) as f32, (y as f32 + 0.5) / (rows * 2) as f32);
     (0..rows)
         .map(|r| {
             (0..cols)
                 .map(|c| {
-                    let at = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| part(c * 2 + dx, r * 2 + dy));
+                    let at = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| tone(c * 2 + dx, r * 2 + dy));
                     let dots = at.iter().enumerate().filter(|(_, t)| t.is_some()).map(|(i, _)| 1 << i).sum::<usize>();
-                    let check = at.iter().filter(|t| **t == Some(Part::Check)).count();
-                    let role = if check * 2 > at.iter().flatten().count() { Pass } else { Brand };
+                    let light = at.iter().filter(|t| **t == Some(true)).count();
+                    let role = if light * 2 >= at.iter().flatten().count() { Brand } else { Muted };
                     if dots == 0 { " ".into() } else { p.as_a(role, &DOTS[dots].to_string()) }
                 })
                 .collect()
