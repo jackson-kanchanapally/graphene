@@ -3,6 +3,8 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.0.0] - 2026-12-30
 ### Added
 - **`graphene run --failed` runs only what did not pass.** Each test counts by its own last result, so one that failed stays among them until it passes, also when other tests ran since. The tests it needs run first, and a test that failed with a device setting runs with that setting. It combines with names, features and `--tags`.
 - **`graphene run` alone lets you choose** in a terminal: the saved tests by feature, each with how it last went. Type to search, Tab marks several, Enter runs them, and the last row always says what Enter would run. A script, a pipe and `--json` get the list as before.
@@ -57,6 +59,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `graphene run <feature>` runs all tests of the feature, also when one of them has the feature's name (`login.yaml` is that one alone), and a word of the feature's name is enough where only one feature has it.
 
 ### Fixed
+- graphene builds with Rust 1.85 again, the oldest version it promises to build with.
 - **A value typed from a variable stays out of the files when its field was never seen.** A step that was not reached because an earlier one failed, or whose field never came, was listed in `run.json`, `junit.xml` and the test's result file with the value itself, unless the variable had a name such as `APP_PASSWORD`. Now it is listed as `${LOGIN_PW}`. A password field that appears a moment late is masked like any other.
 - **A saved test keeps the row you named.** `tap 'Add' next to 'Mug'` was saved as "the second Add", which was another product's button once a row was added above it. An element an AI agent picks by its number is saved by the text beside it too, where only one place on the screen has that text. When the row is gone, the test says so and presses no other button.
 - `graphene test … --save` saves the test when another one has its name, with a number (`add-a-lamp-2.yaml`), as `graphene new` does. It was left in the run folder, with exit code 0. The same test is not saved twice, and when a password was typed, the variable to set for the next run is named.

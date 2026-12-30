@@ -1,10 +1,9 @@
 name: Release
 
-# A tag `v1.2.3` is built for every system and released once all of them are. A branch `release-*` is only built.
+# A tag such as `v1.0.0` is built for every system, and released once all of them are.
 on:
   push:
-    tags: ["v*"]
-    branches: ["release-*"]
+    tags: ["v[0-9]*"]
 
 permissions:
   contents: read
@@ -68,7 +67,6 @@ jobs:
 
   release:
     needs: build
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
