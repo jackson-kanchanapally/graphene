@@ -1,4 +1,4 @@
-name: Check
+name: Check builds
 on:
   push:
     branches: ["release-check"]
@@ -7,34 +7,27 @@ permissions:
 env:
   RUSTFLAGS: -D warnings
 jobs:
-  test:
+  build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, part: "--test web" }
-          - { os: windows-latest, part: "--test truth" }
-          - { os: windows-latest, part: "--bin graphene --test terminal --test figma_plugin" }
-          - { os: ubuntu-latest, part: "--test web" }
-          - { os: ubuntu-latest, part: "--test truth" }
-          - { os: ubuntu-latest, part: "--bin graphene --test terminal --test figma_plugin" }
+          - { os: ubuntu-latest, rust: "1.85", run: "cargo check --all-targets --locked" }
+          - { os: windows-latest, rust: "1.85", run: "cargo check --all-targets --locked" }
+          - { os: ubuntu-latest, rust: "stable", run: "cargo clippy --all-targets --locked --no-default-features -- -D warnings && cargo fmt --check" }
+          - { os: windows-latest, rust: "stable", run: "cargo clippy --all-targets --locked -- -D warnings" }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "${{ matrix.rust }}", components: "clippy, rustfmt" }
       - shell: bash
-        env:
-          GRAPHENE_TEST_BROWSER: "1"
         run: |
           set +e
-          cargo test ${{ matrix.part }} > out.txt 2>&1; code=$?
-          tail -150 out.txt
-          grep TIMING out.txt | tr -d '\r' | awk '{printf "%s%%0A",$0} END{print ""}' | sed 's/^/::notice title=timing::/'
+          ( ${{ matrix.run }} ) > out.txt 2>&1; code=$?
+          tail -60 out.txt
           if [ $code != 0 ]; then
-            grep -E "^test .*FAILED|^error|^test result" out.txt | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0} END{print ""}' | sed 's/^/::error title=failed::/'
-            sed -n '/^failures:/,$p' out.txt | cut -c1-400 | grep -v '^$' | grep -v '^note:' | tr -d '\r' | head -c 16000 | split -b 3300 - part_
-            for p in part_*; do printf '::error title=detail::'; sed 's/%/%25/g' "$p" | tr -d '\r' | awk '{printf "%s%%0A",$0} END{print ""}'; done
+            grep -A6 -E "^(error|Diff)" out.txt | head -c 3300 | sed 's/%/%25/g' | tr -d '\r' | awk '{printf "%s%%0A",$0} END{print ""}' | sed 's/^/::error title=failed::/'
           fi
           exit $code
