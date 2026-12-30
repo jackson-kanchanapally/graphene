@@ -1,7 +1,10 @@
 <div align="center">
 
 <p>
-  <img src="assets/graphene-logo.png" alt="graphene" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/graphene-logo-dark.svg" />
+    <img src="assets/logo/graphene-logo-light.svg" alt="graphene" width="420" />
+  </picture>
 </p>
 
 **Test your web, Android and iOS app by describing it. Get back the bugs, the proof, and the fix.**

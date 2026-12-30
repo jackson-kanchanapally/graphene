@@ -479,6 +479,44 @@ impl PageRef<'_> {
         self.ops.push_str(" h f Q\n");
     }
 
+    /// A filled shape written as in SVG (`M`, `L`, `H`, `V`, `Q` and `Z`, all absolute), `scale` times its size, with its
+    /// origin at `at` (from the left, from the top).
+    pub fn outline(&mut self, d: &str, at: (f32, f32), scale: f32, fill: Rgb) {
+        let _ = write!(self.ops, "q {} {} {} rg {scale} 0 0 {} {} {} cm", fill.0, fill.1, fill.2, -scale, at.0, self.h - at.1);
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut rest = d;
+        while let Some(command) = rest.chars().next() {
+            let tail = &rest[command.len_utf8()..];
+            let end = tail.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(tail.len());
+            let spaced = tail[..end].replace('-', " -");
+            let n: Vec<f32> = spaced.split([' ', ',']).filter_map(|v| v.parse().ok()).collect();
+            rest = &tail[end..];
+            let _ = match (command, &n[..]) {
+                ('M' | 'L', &[to_x, to_y]) => {
+                    (x, y) = (to_x, to_y);
+                    write!(self.ops, " {x} {y} {}", if command == 'M' { "m" } else { "l" })
+                }
+                ('H', &[to]) => {
+                    x = to;
+                    write!(self.ops, " {x} {y} l")
+                }
+                ('V', &[to]) => {
+                    y = to;
+                    write!(self.ops, " {x} {y} l")
+                }
+                // A PDF has only curves with two handles.
+                ('Q', &[cx, cy, to_x, to_y]) => {
+                    let near = |from: f32, c: f32| from + (c - from) * 2.0 / 3.0;
+                    let handles = (near(x, cx), near(y, cy), near(to_x, cx), near(to_y, cy));
+                    (x, y) = (to_x, to_y);
+                    write!(self.ops, " {} {} {} {} {x} {y} c", handles.0, handles.1, handles.2, handles.3)
+                }
+                _ => write!(self.ops, " h"),
+            };
+        }
+        self.ops.push_str(" f Q\n");
+    }
+
     pub fn rect(&mut self, x: f32, top: f32, w: f32, h_: f32, fill: Option<Rgb>, stroke: Option<(Rgb, f32)>) {
         let y = self.h - top - h_;
         if let Some(c) = fill {
