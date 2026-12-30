@@ -57,6 +57,8 @@ Anywhere a step targets an element:
 | `{ any: "Total", says: "$24.00" }` | an element with this value, in its own text or beside its name. `24` is the same as `$24.00`, and not the same as `$24.50`. When it has another value the error says which, and the issue is the app's |
 | `{ text: "Pay", enabled: true }` | only in that state: `enabled`, `checked`, `selected`, `focused` |
 
+A plain text is found inside a longer one only as whole numbers and words: `"2 items"` is not in "12 items", `"Total $15"` not in "Total $15.50" (it is in "Total $15.00"), and `"Paid"` not in "Unpaid". The end of a word may be missing: `"Pay"` finds "Payment". `contains` takes any part, letter by letter.
+
 Quotes match however they are written: `"It's here"` finds “It’s here”. A key graphene does not know (`txt` for `text`) stops the test before it starts, with the closest one that exists. So does a `timeout` that is no time.
 
 ## Steps

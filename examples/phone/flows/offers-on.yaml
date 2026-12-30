@@ -1,0 +1,8 @@
+name: Turn the offers on
+steps:
+  - launch: { clear_state: true }
+  - tap: Settings
+  - assert_visible: { text: Email me offers, checked: false }
+  - tap: Email me offers
+  - assert_visible: { text: Email me offers, checked: true }
+  - assert_visible: Offers are on

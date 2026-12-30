@@ -1,0 +1,8 @@
+name: The app remembers the offers
+setup: offers-on
+steps:
+  - launch
+  - tap: Settings
+  - assert_visible: Offers are on
+  - tap: Email me offers
+  - assert_visible: Offers are off

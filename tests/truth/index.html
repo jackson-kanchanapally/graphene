@@ -1,0 +1,73 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Corner shop</title>
+<style>
+  body { font: 16px sans-serif; margin: 12px } button { padding: 12px } li { margin: 8px 0 }
+  .off { position: absolute; left: -9999px } .none { display: none } .hidden { visibility: hidden } .clear { opacity: 0 }
+  .tiny { width: 0; height: 0; overflow: hidden } .card { border: 1px solid #999; padding: 8px; margin: 8px 0 }
+  dialog { width: 260px } .far { margin-top: 2400px }
+</style>
+<h1>Corner shop</h1>
+<p id="count">12 items</p>
+<p>Order 1204: <span id="status">Unpaid</span></p>
+<p>Sensor <span>Disconnected</span></p>
+<p id="total">Total <b>$15.50</b></p>
+<p>Delivery <s>$4.00</s> <b>$3.00</b></p>
+<p id="phones">“It’s here”, says Zoë</p>
+
+<!-- What the page has and nobody sees. -->
+<p class="none">Order placed</p><p class="hidden">Payment refused</p><p class="clear">Coupon added</p>
+<p class="off">Only for screen readers</p><div class="tiny">Zero stock</div>
+<details><summary>Returns</summary><p>Within 30 days</p></details>
+
+<label>Name <input id="name" value="Zoë"></label>
+<label>Email <input id="email" type="email" placeholder="you@example.com"></label>
+<label>Password <input type="password" id="password"></label>
+<label><input type="checkbox" id="gift" checked> Gift wrap</label>
+<label><input type="checkbox" id="news"> Newsletter</label>
+<label>Delivery <select id="delivery"><option>Standard</option><option>Express</option></select></label>
+<p><button id="pay" disabled>Pay</button> <button id="more">More</button> <button id="slow">Refresh</button>
+  <button id="nothing">Help</button> <button id="terms">Terms</button></p>
+<p id="said"></p>
+
+<div class="card"><h3>Lamp</h3><p>$28</p><button onclick="add('Lamp')">Add to cart</button></div>
+<div class="card"><h3>Rug</h3><p>Sold out</p></div>
+<div class="card"><h3>Mug</h3><p>$12</p><button onclick="add('Mug')">Add to cart</button></div>
+<ul id="cart"></ul>
+
+<table>
+  <tr><th>Order</th><th>State</th><th></th></tr>
+  <tr><td>1201</td><td>Shipped</td><td><button onclick="say('Tracking 1201')">Track</button></td></tr>
+  <tr><td>1202</td><td>Cancelled</td><td></td></tr>
+  <tr><td>1203</td><td>Shipped</td><td><button onclick="say('Tracking 1203')">Track</button></td></tr>
+</table>
+<div role="tablist"><button role="tab" aria-selected="true">Reviews</button><button role="tab" aria-selected="false">Questions</button></div>
+<div role="switch" tabindex="0" aria-checked="false" id="dark" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') != 'true')">Dark mode</div>
+<label><input type="radio" name="pay" checked> Card</label> <label><input type="radio" name="pay"> Cash</label>
+<iframe srcdoc="<p>Chat with us</p><button onclick=&quot;this.textContent='Chat is open'&quot;>Open chat</button>" width="300" height="90"></iframe>
+<div id="host"></div>
+<p>Weight 1,250 g, or 2.75 lb</p><p>Rated 4.5 of 5</p><p>Sale ends at 18:30</p><p>Discount -10%</p><p>Balance -$20.00</p>
+<p><button>Sign in</button>Forgot it?<b>New</b><i>Members</i></p>
+<p style="color:#fff;background:#fff">White on white</p>
+<img alt="A red lamp" width="40" height="40" src="data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==">
+<p><button id="toast">Copy link</button> <button id="double" ondblclick="say('Opened twice')">Photo</button>
+  <button id="late">Load reviews</button> <button id="broken">Save</button> <button id="flip">Follow</button></p>
+
+<dialog id="d"><p>These are the terms</p><button onclick="d.close()">Close</button></dialog>
+<p class="far">The end of the page</p>
+<script>
+  const say = t => said.textContent = t;
+  const add = what => cart.insertAdjacentHTML('beforeend', `<li>1 × ${what} <button onclick="this.parentNode.remove()">Remove</button></li>`);
+  more.onclick = () => count.textContent = '13 items';
+  slow.onclick = () => { say('Loading…'); setTimeout(() => say('Up to date'), 500) };
+  terms.onclick = () => d.showModal();
+  host.attachShadow({ mode: 'open' }).innerHTML = '<p>Shadow text</p><button>Shadow button</button>';
+  host.shadowRoot.querySelector('button').onclick = () => say('Shadow pressed');
+  toast.onclick = () => { say('Link copied'); setTimeout(() => say(''), 1500) };
+  late.onclick = () => setTimeout(() => say('3 reviews'), 700);
+  broken.onclick = () => setTimeout(() => say('Could not save'), 300);
+  flip.onclick = () => flip.textContent = flip.textContent == 'Follow' ? 'Unfollow' : 'Follow';
+  gift.onchange = () => say(gift.checked ? 'Wrapped' : 'Not wrapped');
+  delivery.onchange = () => say('Sent by ' + delivery.value);
+</script>

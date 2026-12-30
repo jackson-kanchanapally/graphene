@@ -1252,7 +1252,13 @@ pub fn pick(dir: &Path, what: &[PathBuf]) -> Result<Vec<PathBuf>> {
     for w in what {
         let text = w.to_string_lossy();
         // (A path that is not there is reported as such when it is read.)
-        if w.exists() || w.components().count() > 1 || w.extension().is_some() {
+        // ("Card / cash" and "Version 2.0" may be the names of tests.)
+        let mut named = || {
+            let same = |s: &str| plain(s) == plain(&text);
+            let tests = tests.get_or_insert_with(|| saved(dir));
+            !plain(&text).is_empty() && tests.iter().any(|t| same(&t.name) || same(&t.feature) || t.tags.iter().any(|x| same(x)))
+        };
+        if w.exists() || (w.components().count() > 1 || w.extension().is_some()) && (dir.join(w).is_file() || !named()) {
             let saved = dir.join(w);
             out.push(if !w.exists() && saved.is_file() { saved } else { w.clone() });
             continue;
@@ -1554,6 +1560,8 @@ mod tests {
         assert!(e.contains("gift  Activate a card  [Gift cards]  (pays)") && e.contains("Run it: graphene run gift"), "{e}");
         assert!(!e.contains("orders"), "only the close ones: {e}");
         assert_eq!(pick(&["other/login.yaml"]).unwrap(), ["login"], "a path stays one");
+        std::fs::write(dir.join("either.yaml"), "name: Card / cash 2.0\nsteps: [launch]\n").unwrap();
+        assert_eq!(pick(&["Card / cash 2.0"]).unwrap(), ["either"], "and a name with a slash is one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

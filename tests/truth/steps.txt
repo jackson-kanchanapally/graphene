@@ -1,0 +1,173 @@
+# Steps on tests/truth/index.html, each run as a test of its own: `yes` must pass, `no` must fail.
+# A `no` that passes is the worst graphene can do; a `yes` that fails is a false alarm. Add a line for every one found.
+# Steps before the last are separated by ` ; ` and have to pass. A line that begins with `say` is in plain English.
+
+## Texts and numbers
+yes assert_visible: Corner shop
+yes assert_visible: corner SHOP
+yes assert_visible: 12 items
+yes assert_visible: Total $15.50
+yes assert_visible: $15.50
+yes assert_visible: "It's here"
+yes assert_visible: Unpaid
+yes assert_visible: { any: Total, says: $15.50 }
+yes assert_visible: { any: Total, says: 15.50 }
+yes assert_visible: 15.50
+yes assert_visible: { matches: "\\d+ items" }
+no assert_visible: Corner shops
+no assert_visible: 2 items
+no assert_visible: 1 items
+no assert_visible: 13 items
+no assert_visible: 12 items left
+no assert_visible: Total $15
+no assert_visible: Total $1
+no assert_visible: $5.50
+no assert_visible: Order 120
+no assert_visible: Order 12
+no assert_visible: Paid
+no assert_visible: connected
+no assert_visible: { any: Total, says: $15 }
+no assert_visible: { any: Total, says: $3.00 }
+no assert_visible: { any: Delivery, says: $4.50 }
+no assert_visible: { text: Corner }
+no assert_visible: { matches: "\\d items" }
+
+## Not there
+yes assert_not_visible: Out of stock
+yes assert_not_visible: Paid
+yes assert_not_visible: 2 items
+no assert_not_visible: 12 items
+no assert_not_visible: Unpaid
+no assert_not_visible: $15.50
+no assert_not_visible: The end of the page
+no assert_not_visible: { contains: items }
+
+## In the page, and seen by nobody
+no assert_visible: Order placed
+no assert_visible: Payment refused
+no assert_visible: Coupon added
+no assert_visible: Only for screen readers
+no assert_visible: Zero stock
+no assert_visible: Within 30 days
+no assert_visible: Express
+yes assert_not_visible: Order placed
+yes assert_not_visible: Payment refused
+yes assert_not_visible: Coupon added
+yes assert_not_visible: Within 30 days
+yes tap: Returns ; assert_visible: Within 30 days
+no tap: Terms ; tap: More
+yes tap: Terms ; assert_visible: These are the terms
+yes tap: Terms ; tap: Close ; assert_not_visible: These are the terms
+
+## States
+yes assert_visible: { text: Pay, enabled: false }
+yes assert_visible: { any: Gift wrap, checked: true }
+yes assert_visible: { any: Newsletter, checked: false }
+yes tap: Gift wrap ; assert_visible: { any: Gift wrap, checked: false }
+no assert_visible: { text: Pay, enabled: true }
+no assert_visible: { any: Gift wrap, checked: false }
+no assert_visible: { any: Newsletter, checked: true }
+no tap: Pay
+no tap: Newsletter ; assert_visible: { any: Newsletter, checked: false }
+
+## What a step brings about
+yes tap: More ; assert_visible: 13 items
+yes tap: More ; assert_not_visible: 12 items
+yes tap: Refresh ; assert_visible: Up to date
+yes tap: Refresh ; assert_not_visible: Loading…
+yes tap: { any: Add to cart, next_to: Mug } ; assert_visible: 1 × Mug
+yes tap: { any: Add to cart, next_to: Lamp } ; assert_not_visible: 1 × Mug
+yes tap: { any: Add to cart, next_to: Mug } ; tap: Remove ; assert_not_visible: 1 × Mug
+yes select: { option: Express, from: Delivery } ; assert_visible: Sent by Express
+yes scroll_to: The end of the page
+no tap: More ; assert_visible: 12 items
+no tap: Help ; assert_visible: 13 items
+no tap: Help ; assert_visible: How can we help?
+no tap: Refresh ; assert_visible: Refresh failed
+no tap: { any: Add to cart, next_to: Mug } ; assert_visible: 1 × Lamp
+no tap: { any: Add to cart, next_to: Mug } ; assert_visible: 2 × Mug
+no tap: { any: Add to cart, next_to: Rug }
+no tap: { any: Add to cart, next_to: Clock }
+no tap: Buy now
+no select: { option: Overnight, from: Delivery }
+no scroll_to: Biscuits
+
+## Fields
+yes assert_visible: { id: name, text: Zoë }
+yes input: { into: Email, text: sam@example.com } ; assert_visible: sam@example.com
+yes input: { into: Name, text: Kim, clear: true } ; assert_visible: Kim
+yes input: { into: Name, text: Kim, clear: true } ; assert_not_visible: { id: name, text: Zoë }
+no input: { into: Email, text: sam@example.com } ; assert_visible: pam@example.com
+no input: { into: Name, text: Kim, clear: true } ; assert_visible: { id: name, text: Zoë }
+no input: { into: Address, text: 1 Main Road }
+
+## The server
+no expect_api: { url_contains: /orders, timeout: 500ms }
+
+## Rows, tabs, switches, frames
+yes tap: { any: Track, next_to: "1203" } ; assert_visible: Tracking 1203
+yes tap: { any: Track, right_of: "1201" } ; assert_visible: Tracking 1201
+yes assert_visible: { text: Cancelled, right_of: "1202" }
+yes assert_visible: { any: Reviews, selected: true }
+yes tap: Dark mode ; assert_visible: { any: Dark mode, checked: true }
+yes assert_visible: { any: Card, checked: true }
+yes tap: Cash ; assert_visible: { any: Card, checked: false }
+yes assert_visible: Chat with us
+yes tap: Open chat ; assert_visible: Chat is open
+yes assert_visible: Shadow text
+yes tap: Shadow button ; assert_visible: Shadow pressed
+no tap: { any: Track, next_to: "1202" }
+no tap: { any: Track, right_of: "1202" }
+no assert_visible: { text: Shipped, right_of: "1202" }
+no assert_visible: { text: Cancelled, right_of: "1203" }
+no assert_visible: { any: Questions, selected: true }
+no assert_visible: { any: Dark mode, checked: true }
+no assert_visible: { any: Cash, checked: true }
+no tap: Open chat ; assert_visible: Open chat
+
+yes assert_visible: Forgot it?
+yes assert_visible: Members
+no assert_visible: got it?
+
+## Numbers of other kinds
+yes assert_visible: 1,250 g
+yes assert_visible: 4.5 of 5
+yes assert_visible: 18:30
+yes assert_visible: -$20.00
+no assert_visible: 250 g
+no assert_visible: 75 lb
+no assert_visible: 5 of 5
+no assert_visible: 8:30
+no assert_visible: 0%
+no assert_visible: 20 of 5
+no assert_visible: Balance $20.00
+no assert_visible: { any: Balance, says: $20.00 }
+
+## What comes and goes
+yes tap: Copy link ; assert_visible: Link copied
+yes tap: Copy link ; wait: 2s ; assert_not_visible: Link copied
+yes tap: Load reviews ; assert_visible: 3 reviews
+yes double_tap: Photo ; assert_visible: Opened twice
+yes tap: Follow ; assert_visible: Unfollow
+yes tap: Follow ; tap: Unfollow ; assert_not_visible: Unfollow
+yes tap: Save ; assert_visible: Could not save
+no tap: Photo ; assert_visible: Opened twice
+no tap: Save ; assert_visible: Saved
+no tap: Follow ; assert_visible: { text: Follow }
+no tap: Follow ; assert_visible: Follow
+no tap: Load reviews ; assert_visible: 13 reviews
+
+## In plain English
+yes say Tap More, then verify that "13 items" is shown
+yes say Verify that "Order placed" is not visible
+yes say Tap "Add to cart" next to "Mug" and check "1 × Mug" is visible
+yes say Check that the total is $15.50
+yes say Check that "Gift wrap" is checked
+no say Tap More, then verify that "12 items" is shown
+no say Verify that "Unpaid" is not visible
+no say Verify that "Paid" is shown
+no say Tap "Add to cart" next to "Mug" and check "1 × Lamp" is visible
+no say Check that the total is $15.00
+no say Check that the total is $5.50
+no say Check that "Newsletter" is checked
+no say Check that "Pay" is enabled

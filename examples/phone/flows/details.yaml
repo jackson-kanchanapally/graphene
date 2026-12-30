@@ -1,0 +1,13 @@
+name: Buy from the page of a product
+steps:
+  - launch: { clear_state: true }
+  - scroll_to: Door mat
+  - tap: Door mat
+  - assert_visible: A good door mat
+  - tap: Buy now
+  - assert_visible: Add to the cart?
+  - tap: "Yes"
+  - assert_not_visible: Add to the cart?
+  - back
+  - tap: Cart (1)
+  - assert_visible: Total $31

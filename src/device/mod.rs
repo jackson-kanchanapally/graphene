@@ -435,6 +435,10 @@ pub trait Device: Send {
     fn platform(&self) -> Platform {
         self.info().platform
     }
+    /// Why there is no phone or browser any more to test on, if so: nothing that happens then says anything of the app.
+    fn gone(&mut self) -> Option<String> {
+        None
+    }
     /// Screen size in element coordinate units.
     fn screen_size(&mut self) -> Result<(i32, i32)>;
     /// Element units per density-independent unit (dp/pt).

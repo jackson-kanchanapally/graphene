@@ -1430,3 +1430,59 @@ fn a_session_that_could_not_open_the_app_leaves_nothing_behind() {
     drop(to);
     let _ = child.wait();
 }
+
+/// The browser goes in the middle of a test, as when the computer runs out of memory: that is no bug of the app. The test
+/// begins again in a new browser, and when that goes too, it could not be run.
+#[cfg(unix)]
+#[test]
+fn a_browser_that_goes_is_no_bug_of_the_app() {
+    let Some(dir) = page("browser-gone", "<title>Shop</title><h1>Shop</h1><button style=padding:14px>Pay</button>") else { return };
+    let test = "name: Slow\nsteps:\n  - launch\n  - assert_visible: Shop\n  - wait: 4s\n  - tap: Pay\n";
+    std::fs::write(dir.join("flows/slow.yaml"), test).unwrap();
+    // Ends the browsers that this graphene started, `times` of them, each while the test waits in its third step.
+    let run = |times: usize| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphene"));
+        cmd.args(["run", "flows/slow.yaml", "-d", "chrome"]).current_dir(&dir);
+        let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let me = child.id().to_string();
+        let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let streams: [Box<dyn std::io::Read + Send>; 2] = [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
+        let readers = streams.map(|stream| {
+            let said = said.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufRead::lines(std::io::BufReader::new(stream)).map_while(Result::ok) {
+                    *said.lock().unwrap() += &(line + "\n");
+                }
+            })
+        });
+        let mut ended = 0;
+        let code = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code().unwrap_or(-1);
+            }
+            if ended < times && said.lock().unwrap().matches(". Wait ").count() > ended {
+                let list = Command::new("ps").args(["-axo", "pid=,ppid=,args="]).output().unwrap();
+                let list = String::from_utf8_lossy(&list.stdout).to_string();
+                let mine = list.lines().find_map(|l| {
+                    let mut w = l.split_whitespace();
+                    let (pid, parent) = (w.next()?, w.next()?);
+                    (parent == me && l.contains("--user-data-dir=") && !l.contains("--type=")).then_some(pid)
+                });
+                let _ = Command::new("kill").args(["-9", mine.expect("a browser runs")]).status();
+                ended += 1;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        readers.into_iter().for_each(|r| r.join().unwrap());
+        let text = said.lock().unwrap().clone();
+        (code, text)
+    };
+    let (code, text) = run(1);
+    assert!(code == 0 && text.contains("the test begins again"), "{text}");
+    let steps = newest_run(&dir)["steps"].as_array().unwrap().len();
+    assert_eq!(steps, 4, "{text}");
+    let (code, text) = run(2);
+    let run = newest_run(&dir);
+    assert!(code == 2 && text.contains("the browser was closed"), "{code}: {text}");
+    assert_eq!(run["findings"].as_array().unwrap().len(), 0, "{text}");
+}

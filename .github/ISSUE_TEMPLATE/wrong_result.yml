@@ -1,0 +1,66 @@
+name: Wrong result
+description: A test passed and should have failed, failed and should have passed, or an issue was blamed on the wrong side
+labels: [wrong-result]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A wrong result is the most serious kind of bug in a test tool, so these come first. Please leave out names, addresses and data of your app: a made-up example that goes wrong in the same way is best.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What was wrong
+      options:
+        - A test passed, and the app was broken
+        - A test failed, and the app was fine
+        - An issue was reported that is none
+        - The right issue, blamed on the wrong side (app, server, unclear)
+        - The same test passes one time and fails the next
+    validations:
+      required: true
+  - type: textarea
+    id: step
+    attributes:
+      label: The step, or the issue
+      description: The step as it is in the test, or the title of the issue.
+      placeholder: '- assert_visible: "2 items"'
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: screen
+    attributes:
+      label: What was on the screen
+      description: The texts and buttons near it, in your own words. For a web page, a few lines of HTML that show it are ideal.
+      placeholder: The page said "12 items". There was no other number on it.
+    validations:
+      required: true
+  - type: textarea
+    id: said
+    attributes:
+      label: What graphene said
+      description: The lines of this step in the terminal. `graphene results GF-001` prints everything about one issue. Check for private data before pasting.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options: [Web, Android emulator, Android device, iOS simulator, iOS device]
+    validations:
+      required: true
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often
+      options: [Every time, Most times, Now and then, Seen once]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `graphene --version`, and the version of the browser, Android or iOS.
+    validations:
+      required: true

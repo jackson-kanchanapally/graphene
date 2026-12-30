@@ -467,10 +467,21 @@ pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize)
     let feature = s.feature.clone();
     s.unreachable = None;
     let mut ran = run_file_inner(s, path, force_ai, start);
+    // The browser went, and the test with it: once more, in a new one.
+    if s.unreachable.is_some()
+        && s.steps.len() > first_step
+        && s.device.platform() == crate::device::Platform::Web
+        && s.device.gone().is_some()
+    {
+        let why = s.unreachable.take().unwrap_or_default();
+        s.log(&format!("       ({why}: the test begins again)"));
+        s.forget_steps(first_step);
+        ran = run_file_inner(s, path, force_ai, start);
+    }
     s.feature = feature;
     // The app is not there: the test could not be run, and has neither passed nor failed.
     if let Some(why) = s.unreachable.clone() {
-        s.steps.truncate(first_step - 1);
+        s.forget_steps(first_step);
         // (It may be there for the next one.)
         s.states.retain(|_, st| !matches!(st, SetupState::Failed(_)));
         ran = Err(anyhow::anyhow!(why));
@@ -566,4 +577,84 @@ pub fn smoke(s: &mut Session) -> FlowResult {
         ..Default::default()
     };
     run_flow(s, &f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::StepStatus;
+    use crate::session::fake::{Then, session};
+
+    const SHOP: &[(&str, &[&str])] = &[
+        ("shop", &["Corner shop", "[Tea]", "[Coffee]", "[Create account]"]),
+        ("cart", &["Your cart", "Total $15.50", "[Order]"]),
+        ("home", &["Phone"]),
+    ];
+
+    /// Runs this flow on the shop: the session after it, how it went, and the file as it is then.
+    fn run(name: &str, steps: &str, taps: &[(&'static str, Then)]) -> (Session, Result<FlowResult>, String) {
+        let (mut s, _) = session(&format!("runner-{name}"), SHOP, taps);
+        let file = s.cfg.root.join(format!("{name}.yaml"));
+        std::fs::write(&file, format!("name: {name}\n{steps}")).unwrap();
+        let ran = run_file(&mut s, &file, false);
+        let now = std::fs::read_to_string(&file).unwrap();
+        (s, ran, now)
+    }
+
+    fn statuses(s: &Session) -> Vec<(String, StepStatus)> {
+        s.steps.iter().skip(1).map(|s| (s.action.clone(), s.status)).collect()
+    }
+
+    fn done(mut s: Session) {
+        s.discard();
+        let _ = std::fs::remove_dir_all(&s.cfg.root);
+    }
+
+    #[test]
+    fn a_failed_step_ends_the_flow_and_what_comes_finally_is_still_done() {
+        let steps = "steps:\n  - launch\n  - assert_visible: Biscuits\n  - tap: Coffee\nfinally:\n  - tap: Tea\n";
+        let (s, ran, _) = run("finally", steps, &[]);
+        assert!(!ran.unwrap().passed);
+        let did = statuses(&s);
+        assert!(did.iter().any(|(a, st)| a.contains("Biscuits") && *st == StepStatus::Failed), "{did:?}");
+        assert!(did.iter().any(|(a, st)| a.contains("Tea") && *st == StepStatus::Passed), "{did:?}");
+        assert!(!did.iter().any(|(a, st)| a.contains("Coffee") && *st == StepStatus::Passed), "{did:?}");
+        done(s);
+    }
+
+    #[test]
+    fn an_optional_step_may_fail_and_a_condition_chooses_what_is_done() {
+        let steps = "steps:\n  - launch\n  - tap: { text: Not now, optional: true }\n  - if:\n      visible: Tea\n      steps:\n        - tap: Tea\n      else:\n        - tap: Biscuits\n  \
+                     - assert_visible: Total $15.50\n";
+        let (s, ran, _) = run("optional", steps, &[("Tea", Then::Show("cart", 20))]);
+        assert!(ran.unwrap().passed, "{:?}", statuses(&s));
+        assert!(s.findings.items.iter().all(|f| !f.title.contains("Step failed")));
+        done(s);
+    }
+
+    /// A test is changed only when its button has another name, and never to make it pass on another button.
+    #[test]
+    fn a_renamed_button_is_found_and_another_one_is_not_taken_for_it() {
+        let (s, ran, file) = run("renamed", "steps:\n  - launch\n  - tap: Create an account\n", &[]);
+        assert!(ran.unwrap().passed && file.contains("healed") && file.contains("Create account"), "{file}");
+        done(s);
+        for step in
+            ["{ text: Tea, index: 1 }", "{ text: Tea, enabled: false }", "{ any: Tea, below: Create account }", "Order", "Create a list"]
+        {
+            let steps = format!("steps:\n  - launch\n  - tap: {step}\n");
+            let (s, ran, file) = run("other", &steps, &[]);
+            assert!(!ran.unwrap().passed, "{step}: {:?}", statuses(&s));
+            assert!(!file.contains("healed"), "{file}");
+            done(s);
+        }
+    }
+
+    #[test]
+    fn a_test_whose_phone_goes_has_neither_passed_nor_failed() {
+        let (s, ran, _) = run("gone", "steps:\n  - launch\n  - tap: Tea\n  - assert_visible: Your cart\n", &[("Tea", Then::Off)]);
+        assert!(ran.unwrap_err().to_string().contains("not there any more"));
+        assert!(s.findings.items.is_empty() && s.meta.flow_runs.is_empty());
+        assert!(s.steps.iter().all(|s| s.status != StepStatus::Failed));
+        done(s);
+    }
 }

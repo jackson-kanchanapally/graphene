@@ -181,7 +181,12 @@ impl Selector {
             serde_yaml::Value::Number(n) => Ok(Selector::any(&n.to_string())),
             serde_yaml::Value::Mapping(_) => {
                 only_keys(v, KEYS)?;
-                let sel: Selector = serde_yaml::from_value(v.clone())?;
+                let mut v = v.clone();
+                // (An amount is one without quotes too: `says: 24.50`.)
+                if let Some(says) = v.get_mut("says").filter(|s| s.is_number()) {
+                    *says = serde_yaml::to_string(says)?.trim().into();
+                }
+                let sel: Selector = serde_yaml::from_value(v)?;
                 if sel.offset.is_none() && sel.describe().is_empty() {
                     anyhow::bail!("say which element: a text, or `{{ id: … }}`");
                 }
@@ -217,6 +222,11 @@ impl Selector {
             by_distance: o.by_distance,
             ..self
         }
+    }
+
+    /// The same element, on or off, enabled or not as `other` says.
+    pub fn in_state_of(self, other: &Selector) -> Selector {
+        Selector { enabled: other.enabled, checked: other.checked, selected: other.selected, focused: other.focused, ..self }
     }
 
     /// Does it say anything of the element itself, and not only where it is?
@@ -344,19 +354,65 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
     !needle.is_empty() && fold_ws(hay).contains(&needle)
 }
 
-/// Like `contains_ci`, but a number is only in a text as a number of its own: "0" is not in "$1.00", "10" not in "$10,000".
+/// Like `contains_ci`, but what begins or ends with a number or a word has it whole: "2 items" is not in "12 items", "$15"
+/// not in "$15.50", "Paid" not in "Unpaid". The end of a word may be missing ("Pay" is in "Payment"), unless only a
+/// letter or two of it is there ("No" is not in "Notes").
 fn mentions(hay: &str, needle: &str) -> bool {
-    let needle = fold_ws(needle);
-    if needle.is_empty() || !needle.chars().all(|c| c.is_ascii_digit()) {
-        return contains_ci(hay, &needle);
+    // (Labels side by side can be one text without a space: "Sign inWelcome back" has "Welcome back" as words of its own.)
+    let mut apart = String::new();
+    for c in hay.chars() {
+        if c.is_uppercase() && apart.chars().next_back().is_some_and(char::is_lowercase) {
+            apart.push(' ');
+        }
+        apart.push(c);
     }
-    let hay = fold_ws(hay);
-    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-    hay.match_indices(&needle).any(|(i, _)| {
-        let (mut before, mut after) = (hay[..i].chars().rev(), hay[i + needle.len()..].chars());
-        let (b, a) = (before.next(), after.next());
-        !(digit(b) || digit(a) || matches!(b, Some('.' | ',')) && digit(before.next()) || a == Some(',') && digit(after.next()))
-    })
+    let needle = fold_ws(needle);
+    let has = |hay: String| {
+        let there = |i: usize| begins_there(&hay[..i], &needle) && ends_there(&needle, &hay[i + needle.len()..]);
+        hay.match_indices(&needle).any(|(i, _)| there(i))
+    };
+    !needle.is_empty() && (has(fold_ws(hay)) || has(fold_ws(&apart)))
+}
+
+fn is_digit(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_ascii_digit())
+}
+
+/// (Only letters that can be small or capital: Chinese, Thai or Arabic has no spaces, or joins short words to the next.)
+fn is_letter(c: Option<char>) -> bool {
+    c.is_some_and(char::is_lowercase)
+}
+
+/// Does the number or word that `needle` begins with begin there, and not in what is before it?
+fn begins_there(before: &str, needle: &str) -> bool {
+    let mut b = before.chars().rev();
+    let (last, first) = (b.next(), needle.chars().next());
+    if is_digit(first) {
+        return !(is_digit(last) || matches!(last, Some('.' | ',')) && is_digit(b.next()));
+    }
+    !(is_letter(first) && is_letter(last))
+}
+
+/// Does the number that `needle` ends with end there, and does its last word when that is short?
+fn ends_there(needle: &str, after: &str) -> bool {
+    let mut a = after.chars();
+    let next = a.next();
+    // (YAML makes 15.5 of an amount written as 15.50 without quotes.)
+    if next == Some('0') && !is_digit(a.clone().next()) && needle.parse::<f64>().is_ok() && needle.rfind('.') == Some(needle.len() - 2) {
+        return true;
+    }
+    if is_digit(needle.chars().last()) {
+        let digits: String = a.clone().take_while(char::is_ascii_digit).collect();
+        // ("$15" is what "$15.00" says, and "30.12" is the beginning of the date 30.12.2026.)
+        let cents = || {
+            let whole = needle.rsplit(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ',')).next().unwrap_or_default();
+            let more = a.clone().skip(digits.len()).collect::<String>();
+            !whole.contains('.') && !(more.starts_with('.') && is_digit(more.chars().nth(1))) && digits.contains(|c| c != '0')
+        };
+        return !(is_digit(next) || next == Some(',') && !digits.is_empty() || next == Some('.') && !digits.is_empty() && cents());
+    }
+    let word = needle.chars().rev().take_while(|c| c.is_lowercase()).count();
+    !(matches!(word, 1 | 2) && is_letter(next))
 }
 
 /// What follows `name` in a text that has it as a word of its own: ": $24.00" for "Total" in "Total: $24.00", nothing in
@@ -371,11 +427,16 @@ fn after_name(text: &str, name: &str) -> Option<String> {
 /// What the screen says for a name: the rest of the element's own text, or else the texts right beside and below it.
 fn said(e: &Element, name: Option<&str>, els: &[Element], screen: (i32, i32)) -> Vec<String> {
     let own = |t: &str| match name {
-        Some(n) => after_name(t, n),
+        Some(n) => after_name(t, n).map(|t| t.trim_start_matches(['-', '−']).to_string()),
         None => Some(fold_ws(t)),
     };
     let trimmed = |t: String| {
-        let t = t.trim_start_matches(|c: char| c.is_whitespace() || ":-–—=(".contains(c));
+        // ("Total - $24" and "Total-$24" say $24, and "Balance -$20" says -$20.)
+        let sign = |t: &str| t.starts_with(['-', '−']) && t.chars().nth(1).is_some_and(|c| !c.is_whitespace());
+        let mut t = t.as_str();
+        while let Some(c) = t.chars().next().filter(|c| c.is_whitespace() || ":-−–—=(".contains(*c) && !sign(t)) {
+            t = &t[c.len_utf8()..];
+        }
         let t = ["is ", "are "].iter().find_map(|w| t.strip_prefix(w)).unwrap_or(t);
         t.trim_end_matches(|c: char| c.is_whitespace() || ".!)".contains(c)).to_string()
     };
@@ -539,6 +600,11 @@ fn in_line(a: (i32, i32), b: (i32, i32)) -> bool {
     (a.1.min(b.1) - a.0.max(b.0)) * 2 >= (a.1 - a.0).min(b.1 - b.0)
 }
 
+/// The same for a quarter: a button in the middle of a card is a little lower than the name on the card's first line.
+fn nearly_in_line(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.1.min(b.1) - a.0.max(b.0)) * 4 >= (a.1 - a.0).min(b.1 - b.0).max(1)
+}
+
 /// Where `e` is in the list it was taken from.
 fn index_in(e: &Element, els: &[Element]) -> Option<usize> {
     els.iter().position(|x| std::ptr::eq(x, e))
@@ -679,6 +745,18 @@ pub fn belongs_elsewhere(els: &[Element], sel: &Selector, screen: (i32, i32)) ->
         && find(els, sel, screen).is_none()
 }
 
+/// A text read from the screenshot at `hit`: does the tree know what the selector names in that very place, and has it
+/// turned it down (something lies over it, or it is another card's)? Then the picture has nothing to add.
+pub fn turned_down(els: &[Element], sel: &Selector, hit: &Rect, screen: (i32, i32)) -> bool {
+    let bare = Selector { index: None, says: None, ..sel.clone().placed_as(&Selector::default()) };
+    let there = |b: &Rect| {
+        let left = if b.x2 < crate::device::web::COVERED { 100_000 } else { 0 };
+        b.x1 + left < hit.x2 && hit.x1 < b.x2 + left && b.y1 < hit.y2 && hit.y1 < b.y2
+    };
+    let shown = |e: &Element| Element { bounds: Rect { x1: 0, y1: 0, x2: 1, y2: 1 }, ..e.clone() };
+    els.iter().any(|e| there(&e.bounds) && find(&[shown(e)], &bare, screen).is_some())
+}
+
 /// Keep what is above, below or beside the elements the selector names, the nearest first. Beside is in the same
 /// row: the check box left of a text, not a wide button further up whose middle happens to be nearer. Above and below
 /// prefer the same column.
@@ -703,12 +781,16 @@ fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &'a [Element], scree
     for (i, other, beside) in sides.iter().enumerate().filter_map(|(i, (o, f))| o.as_ref().map(|o| (i, o, f))) {
         placed = true;
         let sideways = i >= 2;
+        let anchors = find_all(els, other, screen);
+        // (What is only nearly in the row counts when nothing is in it.)
+        let in_row = |e: &Rect, a: &Rect| in_line((e.y1, e.y2), (a.y1, a.y2));
+        let empty_row =
+            sideways && !out.iter().any(|(.., e)| anchors.iter().any(|a| beside(&e.bounds, &a.bounds) && in_row(&e.bounds, &a.bounds)));
         let lined = |e: &Rect, a: &Rect| match sideways {
             _ if sel.by_distance => true,
-            true => in_line((e.y1, e.y2), (a.y1, a.y2)),
+            true => in_row(e, a) || empty_row && nearly_in_line((e.y1, e.y2), (a.y1, a.y2)),
             false => in_line((e.x1, e.x2), (a.x1, a.x2)),
         };
-        let anchors = find_all(els, other, screen);
         out = out
             .into_iter()
             .filter_map(|(off, far, e)| {
@@ -1087,6 +1169,35 @@ mod tests {
         assert_eq!(corner.touch_point(&els[0]), (80, 120));
     }
 
+    /// The name is on the first of two lines, and the button in the middle of the card.
+    #[test]
+    fn a_button_in_the_middle_of_a_card_is_right_of_its_name() {
+        let s = (420, 912);
+        let at = |text: &str, x1, y1, x2, y2, tap| Element { bounds: Rect { x1, y1, x2, y2 }, ..el(text, "", tap) };
+        let card = |name: &str, button: &str, y: i32| {
+            vec![
+                at(name, 88, y, 138, y + 17, false),
+                at(button, 284, y + 9, 384, y + 28, true),
+                at("2 items", 88, y + 19, 159, y + 36, false),
+            ]
+        };
+        let els = [card("Order 7", "Track", 189), card("Order 8", "Track", 279), card("Order 9", "Pay", 369)].concat();
+        let y = |button: &str, side: &str, name: &str| {
+            let sel: Selector = serde_yaml::from_str(&format!("{{ text: {button}, {side}: {name} }}")).unwrap();
+            find(&els, &sel, s).map(|e| e.bounds.y1)
+        };
+        assert_eq!(y("Track", "right_of", "Order 7"), Some(198));
+        assert_eq!(y("Track", "right_of", "Order 8"), Some(288));
+        assert_eq!(y("Track", "right_of", "Order 9"), None, "that card has another button");
+        assert_eq!(y("Order 8", "left_of", "Track"), Some(279));
+        assert_eq!(y("Track", "next_to", "Order 8"), Some(288));
+        // What is in the row itself goes before what is only nearly in it.
+        let mut with = els.clone();
+        with.push(at("Track", 200, 279, 260, 296, true));
+        let sel: Selector = serde_yaml::from_str("{ text: Track, right_of: Order 8 }").unwrap();
+        assert_eq!(find_all(&with, &sel, s).iter().map(|e| e.bounds.y1).collect::<Vec<_>>(), [279]);
+    }
+
     #[test]
     fn a_row_behind_a_fixed_footer_is_told() {
         let at = |text: &str, x1, y1, x2, y2| Element { bounds: Rect { x1, y1, x2, y2 }, ..el(text, "", true) };
@@ -1115,6 +1226,46 @@ mod tests {
         assert!(mentions("$100.00", "100") && mentions("Step 2 of 3", "2") && mentions("Total 0", "0"));
         assert!(!mentions("Paid $1.00", "0") && !mentions("$10,000", "10") && !mentions("$1,100", "100") && !mentions("2100", "100"));
         assert!(mentions("Payment", "pay"), "words as before");
+        let there = [
+            ("12 items", "12 items"),
+            ("You have 12 items", "12 item"),
+            ("Total $15.00", "Total $15"),
+            ("Total $15.00", "$15.00"),
+            ("On 30.12.2026", "30.12"),
+            ("At 12:30.", "12:30"),
+            ("Order 12, paid", "Order 12"),
+            ("Version 2.1.4", "Version 2.1"),
+            ("2 × Mug", "2 ×"),
+            ("Total $15.50", "15.5"),
+            ("ご注文は2件です", "注文は2件"),
+            ("आपके 2 ऑर्डर", "2 ऑर्डर"),
+            ("Login with Google", "google"),
+            ("Password Sign inWelcome back", "Welcome back"),
+            ("Paid with PayPal", "PayPal"),
+        ];
+        for (text, part) in there {
+            assert!(mentions(text, part), "{part} is in {text}");
+        }
+        let not_there = [
+            ("12 items", "2 items"),
+            ("Total $15.50", "Total $15"),
+            ("Total $15.00", "Total $1"),
+            ("Order 12", "Order 1"),
+            ("$1,500", "$1"),
+            ("$15.005", "$15.00"),
+            ("At 12:30", "2:30"),
+            ("Unpaid", "Paid"),
+            ("Disconnected", "connected"),
+            ("Inactive", "active"),
+            ("Version 2.10", "Version 2.1"),
+            ("15.51", "15.5"),
+            ("Notes", "No"),
+            ("Tea", "Te"),
+            ("Once more", "On"),
+        ];
+        for (text, part) in not_there {
+            assert!(!mentions(text, part), "{part} is not in {text}");
+        }
     }
 
     #[test]
@@ -1192,6 +1343,21 @@ mod tests {
             assert_eq!(find(total(value)).is_some(), shown, "{value}");
         }
         assert!(other_value(&els, &total("12"), screen).is_some_and(|v| v.contains("$24.00")));
+        // A minus is a sign, and a dash is not.
+        let says = |text: &str, v: &str| super::find(&[at(text, 10, 400, false)], &total(v), screen).is_some();
+        for (text, value) in [
+            ("Total -$20.00", "-20"),
+            ("Total: −$20.00", "-$20.00"),
+            ("Total - $20.00", "$20.00"),
+            ("Total-$20.00", "$20.00"),
+            ("Total – $20", "20"),
+        ] {
+            assert!(says(text, value), "{text:?} says {value}");
+            let other = value.strip_prefix('-').map_or_else(|| format!("-{value}"), str::to_string);
+            assert!(!says(text, &other), "{text:?} does not say {other}");
+        }
+        let beside = [at("Total", 10, 400, false), at("-$20.00", 200, 400, false)];
+        assert!(super::find(&beside, &total("-20"), screen).is_some() && super::find(&beside, &total("20"), screen).is_none());
     }
 
     #[test]

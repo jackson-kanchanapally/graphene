@@ -32,7 +32,7 @@ $ graphene test "open the app, enter 'qa@example.com' into Email, tap Login and 
 
 graphene drives your app in a browser or on an emulator, simulator or phone, and checks every step for crashes, broken API calls, UI glitches and accessibility gaps. Each issue comes with a screenshot and is sorted into **client** issues, which get a ready-to-paste fix prompt, and **backend** issues, which get the exact request and response.
 
-It is one program of about 12 MB, with nothing to add to your app, no app to install on the device and no telemetry. It works with any app: native, React Native, Expo, Flutter, or a website made with anything.
+It is one program of about 16 MB, with nothing to add to your app, no app to install on the device and no telemetry. It works with any app: native, React Native, Expo, Flutter, or a website made with anything.
 
 ## Contents
 
@@ -544,6 +544,7 @@ This is our own measurement, and your app and computer will give other numbers. 
 - [Every setting](docs/configuration.md)
 - [AI agents, CI and team tools](docs/integrations.md)
 - [API capture and security checks](docs/network.md)
+- [Trying graphene on your own app, and telling us where it is wrong](docs/try-it.md)
 - [How graphene is built](docs/architecture.md)
 
 ## Contributing

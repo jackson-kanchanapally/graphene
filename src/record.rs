@@ -478,6 +478,17 @@ pub fn flow_file(name: &str, feature: Option<&str>, header: &str, steps: &[Value
     out
 }
 
+/// May `e`, which has another name than the selector says, be what it means? Only in the place and the state that it says:
+/// "Add" next to "Rug" is not the "Add" of the mug when the rug is sold out, and "the second Add" is not the only one left.
+pub fn may_be(e: &Element, sel: &Selector, els: &[Element], screen: (i32, i32)) -> bool {
+    let stated = [sel.enabled, sel.checked, sel.selected, sel.focused].iter().any(Option::is_some);
+    let mut here = stable_selector(e, els, screen).in_state_of(sel);
+    if sel.has_place() {
+        here = here.placed_as(sel);
+    }
+    sel.index.is_none() && (!(sel.has_place() || stated) || ui::find(els, &here, screen).is_some_and(|f| f.bounds == e.bounds))
+}
+
 /// The element a step meant, when its selector no longer matches: the selector's attributes one at a time
 /// (an id that stayed while the text changed, or the other way round), then a close text match. Only a single,
 /// clear candidate counts, and none that `another` knows to be something else.
@@ -852,6 +863,27 @@ mod tests {
         }
         // What was there beside it when the flow passed is something else.
         assert!(heal(&els, &Selector::any("Create an account"), SCREEN, |e| e.id == "signup").is_none());
+        // Nor is it one in another place or state, or the only one left of several.
+        let text = |t: &str, y: i32| Element { clickable: false, class: "Text".into(), joins: 1, ..el(t, "", 10, y) };
+        let add = |t: &str, y: i32| Element { joins: 2, ..el(t, "", 10, y) };
+        let cards = |b: &str| {
+            vec![
+                text("Rug", 10),
+                Element { joins: 2, ..text("Sold out", 60) },
+                text("Mug", 200),
+                Element { joins: 2, ..text("$12", 250) },
+                add(b, 300),
+            ]
+        };
+        let next_to = |to: &str| Selector { next_to: Some(Box::new(Selector::any(to))), ..Selector::any("Add to cart") };
+        for (label, to, may) in [("Add to cart", "Rug", false), ("Add to basket", "Rug", false), ("Add to my cart", "Mug", true)] {
+            let els = cards(label);
+            assert_eq!(may_be(&els[4], &next_to(to), &els, SCREEN), may, "{label:?} next to {to}");
+        }
+        let els = cards("Add to cart");
+        assert!(!may_be(&els[4], &Selector { index: Some(1), ..Selector::any("Add to cart") }, &els, SCREEN));
+        assert!(!may_be(&els[4], &Selector { enabled: Some(false), ..Selector::any("Add to card") }, &els, SCREEN));
+        assert!(may_be(&els[4], &Selector::any("Add to card"), &els, SCREEN));
     }
 
     #[test]

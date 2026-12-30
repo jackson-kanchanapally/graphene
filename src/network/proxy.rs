@@ -130,6 +130,20 @@ impl Ca {
     }
 }
 
+/// What it guards stays usable after a panic elsewhere: one broken connection must not end the capture.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The simulator of a process (see `process_simulator`).
+type Simulator = Option<Option<String>>;
+
+/// How long the simulator of a process is remembered.
+const PID_KNOWN: Duration = Duration::from_secs(60);
+
+/// How many hosts' certificates are kept.
+const HOSTS_KEPT: usize = 500;
+
 struct Ctx {
     ca: Option<Ca>,
     store: Arc<Mutex<Vec<Exchange>>>,
@@ -142,7 +156,7 @@ struct Ctx {
     simulators_only: Arc<AtomicBool>,
     simulator: Arc<Mutex<Option<String>>>,
     /// Process id → the simulator it runs in (see `process_simulator`).
-    sim_pids: Mutex<HashMap<u32, Option<Option<String>>>>,
+    sim_pids: Mutex<HashMap<u32, (Instant, Simulator)>>,
     port: u16,
 }
 
@@ -162,13 +176,18 @@ impl Ctx {
     /// program and parents with `ps`.)
     fn client(&self, client_port: u16) -> Client {
         let Some(pid) = loopback_client_pid(client_port, self.port) else { return Client::Mac };
-        let known = self.sim_pids.lock().unwrap().get(&pid).cloned();
+        // (Not for long: the number of a process that ended is given to another one.)
+        let known = {
+            let mut pids = lock(&self.sim_pids);
+            pids.retain(|_, (at, _)| at.elapsed() < PID_KNOWN);
+            pids.get(&pid).map(|(_, sim)| sim.clone())
+        };
         let sim = known.unwrap_or_else(|| {
             let sim = process_simulator(pid);
-            self.sim_pids.lock().unwrap().insert(pid, sim.clone());
+            lock(&self.sim_pids).insert(pid, (Instant::now(), sim.clone()));
             sim
         });
-        let own = self.simulator.lock().unwrap().clone();
+        let own = lock(&self.simulator).clone();
         classify(sim, own.as_deref(), self.port, super::macproxy::capture_port)
     }
 }
@@ -233,7 +252,7 @@ fn parse_lsof_pid(out: &str, own: u32) -> Option<u32> {
 
 impl Ctx {
     fn server_cfg(&self, host: &str) -> Result<Arc<rustls::ServerConfig>> {
-        if let Some(c) = self.server_cfgs.lock().unwrap().get(host) {
+        if let Some(c) = lock(&self.server_cfgs).get(host) {
             return Ok(c.clone());
         }
         let ca = self.ca.as_ref().context("no CA")?;
@@ -244,7 +263,12 @@ impl Ctx {
             .with_single_cert(chain, key)?;
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let cfg = Arc::new(cfg);
-        self.server_cfgs.lock().unwrap().insert(host.to_string(), cfg.clone());
+        let mut kept = lock(&self.server_cfgs);
+        if kept.len() >= HOSTS_KEPT {
+            kept.clear();
+        }
+        kept.insert(host.to_string(), cfg.clone());
+        drop(kept);
         Ok(cfg)
     }
 }
@@ -417,7 +441,7 @@ fn handle_client(s: TcpStream, ctx: Arc<Ctx>) -> Result<()> {
             Client::Mac => false,
             Client::Other(port) => return tunnel(s, "127.0.0.1", port),
         };
-    if ours && ctx.faults.lock().unwrap().offline {
+    if ours && lock(&ctx.faults).offline {
         // Close without answering: to the app this looks like no network.
         let _ = s.shutdown(Shutdown::Both);
         return Ok(());
@@ -567,7 +591,7 @@ fn exchange(
         ..Default::default()
     };
 
-    let faults = if record { ctx.faults.lock().unwrap().clone() } else { Faults::default() };
+    let faults = if record { lock(&ctx.faults).clone() } else { Faults::default() };
     if faults.latency_ms > 0 {
         std::thread::sleep(Duration::from_millis(faults.latency_ms));
     }
@@ -577,7 +601,7 @@ fn exchange(
         ex.injected = true;
         ex.resp_body = body.clone();
         ex.duration_ms = t0.elapsed().as_millis() as u64;
-        ctx.store.lock().unwrap().push(ex);
+        lock(&ctx.store).push(ex);
         client.write_all(
             format!("HTTP/1.1 {status} Simulated\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
         )?;
@@ -645,7 +669,7 @@ fn exchange(
             }
             out.push_str("\r\n");
             if record {
-                ctx.store.lock().unwrap().push(ex);
+                lock(&ctx.store).push(ex);
             }
             client.write_all(out.as_bytes())?;
             if faults.kbps > 0 {
@@ -673,7 +697,7 @@ fn exchange(
             ex.status = 0;
             ex.error = Some(e.to_string());
             if record {
-                ctx.store.lock().unwrap().push(ex);
+                lock(&ctx.store).push(ex);
             }
             let msg = format!("graphene proxy: upstream error: {e}");
             let _ = client.write_all(

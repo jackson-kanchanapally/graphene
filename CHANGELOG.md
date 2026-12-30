@@ -3,6 +3,26 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
+### Added
+- **A list of right and wrong steps that every version has to get right** (`tests/truth`): over a hundred, each run in a real browser, wide and as a phone. And an example app for iPhone and Android with planted bugs (`examples/phone`), which `tests/phones.rs` builds and tests on a simulator and an emulator.
+- A form for reporting a wrong result, and [a guide](docs/try-it.md) for trying graphene on your own app.
+
+### Changed
+- **A plain text is found in a longer one only as whole numbers and words.** `assert_visible: "2 items"` passed on "12 items", `"Total $15"` on "Total $15.50" and `"Paid"` on "Unpaid". The end of a word may still be missing (`"Pay"` finds "Payment"), and `contains` takes any part, as before.
+
+### Fixed
+- **"The bank is not responding" in the app's own words is no frozen app.** Any text with "is not responding", "has stopped" or "unfortunately," was reported as Android's crash or freeze dialog, on iPhones too, and failed the test. That dialog is now known by its buttons.
+- **A button in the middle of a card is `right_of` the name on its first line.** Where a card has two lines of text, the button sits a little lower than the name, and by half a point graphene said that it was not in the same row.
+- **A step that says where its button is never gets another one.** With the rug sold out, `tap: { any: "Add to cart", next_to: "Rug" }` failed as it should, and then graphene took the mug's button for a renamed one, pressed it and changed the test to say so. A step is now healed only within the place, state and order it names.
+- **A button behind a dialog, or another card's, is not pressed because a picture shows it.** The text was found in the screenshot after the page itself had said that something lies over it.
+- **Names with accents are typed on iOS 27.** Its question whether the app may paste has the buttons the other way round, and graphene answered "Don't Allow Paste"; the step passed with an empty field. It now goes by the button's name, and a step only passes once the field shows the text.
+- **A run ends when its Android phone goes away.** It waited for ever for the phone to come back. No other adb command is waited for without a limit either.
+- A browser that is closed, or a phone that is switched off or unplugged in the middle of a test, is no longer an issue of the app: the test could not be run (exit code 2). On the web it is tried once more.
+- `says: "$20.00"` no longer passes for "Balance -$20.00", and takes an amount without quotes (`says: 24.50`).
+- `double_tap` is a double click in a desktop browser. The page got two single ones.
+- After `press: home`, the phone's home screen was checked as if it were the app.
+- A check that a password can be shown (`assert_visible: "${APP_PASSWORD}"`) no longer writes it into the run's files.
+- `graphene run "Card / cash"` finds the test of that name: a slash or a dot made it a path. `graphene inspect --app page.html` reads that page and not the phone.
 
 ## [1.0.0] - 2026-12-30
 ### Added

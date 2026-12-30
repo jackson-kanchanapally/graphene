@@ -26,6 +26,8 @@ const PHONE_SUFFIX: &str = "-phone";
 const ANSWER: Duration = Duration::from_secs(20);
 /// Elements that something lies over are this far to the left of where they are (ASIDE in web.js).
 pub const COVERED: i32 = -50_000;
+/// Two clicks at the same place are a double click when they come this soon after one another.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Frames of other sites that are looked into (advertisements can be many).
 const MAX_FRAMES: usize = 12;
 
@@ -95,7 +97,9 @@ pub fn is_copy(d: &DeviceInfo) -> bool {
 
 /// Is this the address of a web app, and not an app id?
 pub fn is_address(app: &str) -> bool {
-    ["http://", "https://", "file://"].iter().any(|s| app.starts_with(s))
+    ["http://", "https://", "file://", "localhost:", "127.0.0.1:"].iter().any(|s| app.starts_with(s))
+        // (A page of the project. No app is called that.)
+        || [".html", ".htm"].iter().any(|s| app.ends_with(s))
 }
 
 /// The address to open, as people write it: `localhost:3000`, `shop.example.com`, or a page in the project.
@@ -720,6 +724,8 @@ pub struct Web {
     /// Added to the address of the next launch.
     args: String,
     shot: Option<Vec<u8>>,
+    /// The last click: when, where, and the how manieth it was there in a row (a page is told of a double click by that).
+    clicked: Option<(Instant, (i32, i32), u8)>,
 }
 
 impl Web {
@@ -766,6 +772,7 @@ impl Web {
             open: false,
             args: String::new(),
             shot: None,
+            clicked: None,
         };
         web.browse()?;
         Ok(web)
@@ -1032,7 +1039,7 @@ impl Web {
 
     fn mouse(&self, session: &str, kind: &str, (x, y): (i32, i32), down: bool) -> Result<()> {
         let button = if kind == "mouseMoved" && !down { "none" } else { "left" };
-        let p = json!({"type": kind, "x": x, "y": y, "button": button, "buttons": u8::from(down), "clickCount": u8::from(kind != "mouseMoved")});
+        let p = json!({"type": kind, "x": x, "y": y, "button": button, "buttons": u8::from(down), "clickCount": if kind == "mouseMoved" { 0 } else { self.clicked.map_or(1, |(.., n)| n) }});
         self.ask(session, "Input.dispatchMouseEvent", p, ANSWER).map(|_| ())
     }
 
@@ -1361,6 +1368,8 @@ impl Device for Web {
             self.finger(&session, "touchStart", Some((x, y)))?;
             return self.finger(&session, "touchEnd", None);
         }
+        let again = self.clicked.filter(|(at, place, _)| *place == (x, y) && at.elapsed() < DOUBLE_CLICK);
+        self.clicked = Some((Instant::now(), (x, y), again.map_or(1, |(.., n)| n.saturating_add(1))));
         self.mouse(&session, "mouseMoved", (x, y), false)?;
         self.mouse(&session, "mousePressed", (x, y), true)?;
         self.mouse(&session, "mouseReleased", (x, y), false)
@@ -1373,6 +1382,7 @@ impl Device for Web {
             std::thread::sleep(Duration::from_millis(ms));
             return self.finger(&session, "touchEnd", None);
         }
+        self.clicked = None;
         self.mouse(&session, "mouseMoved", (x, y), false)?;
         self.mouse(&session, "mousePressed", (x, y), true)?;
         std::thread::sleep(Duration::from_millis(ms));
@@ -1465,6 +1475,7 @@ impl Device for Web {
         let cdp = self.cdp()?;
         lock(&self.state).drag = None;
         cdp.send(&session, "Input.setInterceptDrags", json!({"enabled": true}));
+        self.clicked = None;
         self.mouse(&session, "mouseMoved", from, false)?;
         self.mouse(&session, "mousePressed", from, true)?;
         for i in 1..=steps {
@@ -1648,6 +1659,12 @@ impl Device for Web {
         let url = join(&self.start, url);
         self.serve(&url)?;
         if self.open { self.go(&url) } else { self.launch_at(&url) }
+    }
+
+    fn gone(&mut self) -> Option<String> {
+        // (A page that crashes takes only its own tab along.)
+        let closed = self.browser.as_ref().is_some_and(|b| b.cdp.closed());
+        closed.then(|| "the browser was closed in the middle of the test, by somebody or for want of memory".into())
     }
 
     fn is_running(&mut self, _app: &str) -> Result<bool> {

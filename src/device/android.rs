@@ -291,7 +291,11 @@ impl Android {
     }
 
     fn raw(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = Command::new(&self.adb).arg("-s").arg(&self.info.id).args(args).output().context("failed to run adb")?;
+        // (A phone that hangs would keep the run for ever. Files can be large.)
+        let long = matches!(args.first(), Some(&("install" | "push" | "pull" | "exec-out")));
+        let limit = std::time::Duration::from_secs(if long { 900 } else { 120 });
+        let out =
+            util::output_within(Command::new(&self.adb).arg("-s").arg(&self.info.id).args(args), limit).context("failed to run adb")?;
         if !out.status.success() {
             bail!("adb {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -550,6 +554,11 @@ pub fn parse_crashes(log: &str, app: &str) -> Vec<CrashReport> {
 impl Device for Android {
     fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    fn gone(&mut self) -> Option<String> {
+        let there = self.raw(&["get-state"]).is_ok_and(|o| String::from_utf8_lossy(&o).trim() == "device");
+        (!there).then(|| format!("{} is no longer connected: it was switched off or unplugged in the middle of the test", self.info.name))
     }
 
     fn screen_size(&mut self) -> Result<(i32, i32)> {
@@ -942,7 +951,7 @@ impl Device for Android {
         let since = chrono::DateTime::from_timestamp_millis(since_ms as i64)
             .map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S.000").to_string())
             .unwrap_or_default();
-        let log = String::from_utf8_lossy(&self.raw(&["logcat", "-d", "-v", "threadtime", "-T", &since])?).to_string();
+        let log = self.shell(&format!("logcat -d -v threadtime -T '{since}'"))?;
         // threadtime: "MM-DD HH:MM:SS.mmm  PID  TID L TAG: message"
         Ok(log.lines().filter(|l| l.split_whitespace().nth(2).is_some_and(|p| self.pids.contains(p))).collect::<Vec<_>>().join("\n"))
     }
@@ -1015,7 +1024,7 @@ impl Device for Android {
 
     fn begin_crash_watch(&mut self, _app: &str) -> Result<()> {
         self.anr_seen = 0;
-        self.raw(&["logcat", "-b", "crash", "-c"]).map(|_| ())
+        self.shell("logcat -b crash -c").map(|_| ())
     }
 
     fn collect_crashes(&mut self, app: &str) -> Result<Vec<CrashReport>> {
@@ -1036,7 +1045,7 @@ impl Device for Android {
         let mut v = parse_crashes(&log, app);
         if !v.is_empty() {
             // Clear so each crash is only reported once.
-            let _ = self.raw(&["logcat", "-b", "crash", "-c"]);
+            let _ = self.shell("logcat -b crash -c");
         }
         let anrs: Vec<&str> = anr.lines().filter(|l| l.contains(&format!("ANR in {app}"))).collect();
         for l in anrs.iter().skip(self.anr_seen) {
@@ -1048,14 +1057,13 @@ impl Device for Android {
     }
 
     fn read_logs(&mut self, tags: &[String]) -> Result<String> {
-        let mut args = vec!["logcat", "-d", "-v", "threadtime", "-s"];
-        let specs: Vec<String> = tags.iter().map(|t| format!("{t}:*")).collect();
-        args.extend(specs.iter().map(String::as_str));
-        Ok(String::from_utf8_lossy(&self.raw(&args)?).to_string())
+        // (Not `adb logcat`: that waits for ever for a phone that is gone to come back.)
+        let specs: String = tags.iter().map(|t| format!(" '{}:*'", t.replace('\'', ""))).collect();
+        self.shell(&format!("logcat -d -v threadtime -s{specs}"))
     }
 
     fn clear_logs(&mut self) -> Result<()> {
-        self.raw(&["logcat", "-c"]).map(|_| ())
+        self.shell("logcat -c").map(|_| ())
     }
 
     fn set_proxy(&mut self, port: Option<u16>, _service: &str) -> Result<()> {

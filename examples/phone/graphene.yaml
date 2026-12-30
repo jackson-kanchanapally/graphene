@@ -1,0 +1,11 @@
+# One configuration, and one set of tests, for both phones.
+project: Corner Shop
+app:
+  android:
+    package: com.example.cornershop
+    apk: build/Shop.apk
+  ios:
+    bundle_id: com.example.cornershop
+    app_path: build/Shop.app
+flows:
+  dir: flows

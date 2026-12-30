@@ -265,7 +265,7 @@ pub fn lookup(cmd: &mut Command) -> Result<String> {
 }
 
 /// The output of a program that has `limit` to end. What it leaves running (as adb does its server) is not waited for.
-fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
+pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
     use std::io::Read;
     use std::process::Stdio;
     let name = cmd.get_program().to_string_lossy().to_string();
@@ -299,7 +299,7 @@ fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
             let _ = child.wait();
             bail!("`{name}` did not answer within {} s", limit.as_secs());
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

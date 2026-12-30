@@ -7,7 +7,7 @@
                            │                                      │
    scenario.rs (English→steps) · agent.rs (LLM loop) · flow.rs (YAML) · explore.rs (crawler)
                            │
-                     session.rs  ← every action goes through Session::perform
+                      session/   ← every action goes through Session::perform
        ┌───────────┬──────────┴──────┬──────────────┬──────────────┐
    device/*     checks.rs       network/*       evidence.rs     findings.rs
   (Device trait) (UI heuristics) (proxy, logcat,  (screenshots,   (triage, fix prompts,

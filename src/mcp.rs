@@ -1267,6 +1267,70 @@ mod tests {
         }
     }
 
+    /// What an agent reads and does, on a phone made of data: the server's own words for it, and what was tapped.
+    #[test]
+    fn an_agent_reads_taps_checks_and_finishes() {
+        use crate::session::fake::{Then, session};
+        let shop: &[(&str, &[&str])] = &[
+            ("shop", &["Corner shop", "[Tea]", "(Pay)", "<Password>", "12 items"]),
+            ("cart", &["Your cart", "Total $15.50", "[Order]"]),
+            ("home", &["Phone"]),
+        ];
+        let server = with_slots(&[("s1", "One"), ("s2", "Two")]);
+        let mut phones = vec![];
+        let mut folders = vec![];
+        for (i, slot) in lock(&server.slots).iter().enumerate() {
+            let (s, phone) = session(&format!("mcp-{i}"), shop, &[("Tea", Then::Show("cart", 20)), ("Order", Then::Crash(true))]);
+            folders.push(s.cfg.root.clone());
+            lock(&slot.state).session = Some(s);
+            phones.push(phone);
+        }
+        let call = |session: &str, tool: &str, mut args: Value| -> (String, bool) {
+            args["session"] = json!(session);
+            let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+            let r = server.handle(&msg).unwrap();
+            let parts = r["result"]["content"].as_array().unwrap_or_else(|| panic!("{r}")).clone();
+            (parts.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"), r["result"]["isError"] == true)
+        };
+        let (screen, _) = call("s1", "graphene_screen", json!({}));
+        assert!(["Tea", "Pay", "12 items"].iter().all(|t| screen.contains(t)), "{screen}");
+        // By the number in the list, on the phone of its own session.
+        let number: usize = screen
+            .lines()
+            .find(|l| l.contains("Tea"))
+            .unwrap()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .take(1)
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        let (said, _) = call("s1", "graphene_act", json!({"action": "tap", "element": number}));
+        assert!(said.contains("→ ok") && said.contains("Total $15.50"), "{said}");
+        assert_eq!((lock(&phones[0]).did.clone(), lock(&phones[1]).did.clone()), (vec!["tap Tea".to_string()], vec![]));
+        for (target, visible, passed) in
+            [("Total $15.50", true, true), ("Total $15", true, false), ("Tea", false, true), ("Order", false, false), ("5.50", true, false)]
+        {
+            let (said, _) = call("s1", "graphene_assert", json!({"target": target, "visible": visible, "timeout_ms": 200}));
+            assert_eq!(said.contains("→ PASSED"), passed, "{target}, visible: {visible}: {said}");
+            assert_ne!(said.contains("→ FAILED"), passed, "{said}");
+        }
+        // A crash is told in the answer to the step that made it.
+        let (said, _) = call("s1", "graphene_act", json!({"action": "tap", "target": "Order"}));
+        assert!(said.contains("FAILED") && said.contains("IllegalStateException"), "{said}");
+        // The other session: what cannot be done is not done, and a password is not repeated.
+        let (said, _) = call("s2", "graphene_act", json!({"action": "tap", "target": "Pay"}));
+        assert!(said.contains("FAILED") && said.contains("disabled"), "{said}");
+        let (said, _) = call("s2", "graphene_act", json!({"action": "type", "target": "Password", "text": "Tr0ub4dor"}));
+        assert!(said.contains("→ ok") && !said.contains("Tr0ub4dor"), "{said}");
+        assert!(lock(&phones[1]).did.contains(&"type Tr0ub4dor".to_string()));
+        let (said, wrong) = call("s2", "graphene_act", json!({"action": "tap"}));
+        assert!(wrong && said.contains("element or target is required"), "{said}");
+        for f in folders {
+            let _ = std::fs::remove_dir_all(f);
+        }
+    }
+
     #[test]
     fn a_call_on_a_finished_session_says_so() {
         let server = with_slots(&[("s1", "iPhone Air")]);

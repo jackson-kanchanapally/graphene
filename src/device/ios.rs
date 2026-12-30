@@ -132,11 +132,25 @@ fn idb_command() -> Command {
 const IDB_SERVER: &str = include_str!("idb_server.py");
 
 /// An idb error that means its companion lost the simulator (it restarted since the companion started).
-/// Where to allow the paste, when iOS asks whether the app may ("… would like to paste from “CoreSimulatorBridge”", in
-/// whatever language): the last button.
-fn paste_question(els: &[Element]) -> Option<(i32, i32)> {
+/// Where to allow the paste, when iOS asks whether the app may ("… would like to paste from “CoreSimulatorBridge”"): the
+/// button that says so, and in another language the first one since iOS 27, and the last one before.
+fn paste_question(els: &[Element], ios: u32) -> Option<(i32, i32)> {
     els.iter().find(|e| e.class == "StaticText" && e.text.contains("CoreSimulatorBridge"))?;
-    els.iter().rfind(|e| e.class == "Button").map(|e| e.bounds.center())
+    let mut buttons = els.iter().filter(|e| e.class == "Button");
+    let named = buttons.clone().find(|e| e.label().starts_with("Allow"));
+    named.or_else(|| if ios >= 27 { buttons.next() } else { buttons.next_back() }).map(|e| e.bounds.center())
+}
+
+/// Until a paste that did nothing is tried once more.
+const PASTE_AGAIN: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Has a field got another text? (That something else changed proves nothing: the keyboard may just be sliding in.)
+/// Where no field is listed, anything new on the screen has to do.
+fn was_pasted(was: &[Element], now: &[Element]) -> bool {
+    let fields = was.iter().chain(now).any(|e| e.editable);
+    let kept = |e: &&Element| if fields { e.editable } else { e.class != "Key" };
+    let before: Vec<&str> = was.iter().filter(kept).map(|e| e.text.as_str()).collect();
+    now.iter().filter(kept).any(|e| !e.text.is_empty() && !before.contains(&e.text.as_str()))
 }
 
 /// Does simctl say, asked for an app's folder, that there is no such app? (Its words for "no such file".)
@@ -481,29 +495,43 @@ impl Ios {
 
     /// Paste what is on the clipboard into the field that has the focus, and wait until it is in.
     fn paste(&mut self) -> Result<()> {
-        let was = self.idb(&["ui", "describe-all", "--json"])?;
+        let was = parse_describe_all(&self.idb(&["ui", "describe-all", "--json"])?)?;
         // (Only the long-lived idb process knows this command. It runs since the line before.)
         if !matches!(self.idb_server, Some(Some(_))) {
             bail!("idb's own Python was not found");
         }
         self.idb(&["graphene-paste"])?;
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
-        let mut asked = false;
-        while std::time::Instant::now() < until {
+        let now = std::time::Instant::now;
+        let major = self.info.os_version.split('.').next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (mut again, mut until) = (Some(now() + PASTE_AGAIN), now() + 2 * PASTE_AGAIN);
+        let (mut seen, mut tapped): (_, Option<std::time::Instant>) = (None, None);
+        while now() < until {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            let now = self.idb(&["ui", "describe-all", "--json"])?;
-            match paste_question(&parse_describe_all(&now)?) {
-                Some((x, y)) if !asked => {
-                    self.tap(x, y)?;
-                    asked = true;
+            let els = parse_describe_all(&self.idb(&["ui", "describe-all", "--json"])?)?;
+            let question = paste_question(&els, major);
+            if question.is_none() && was_pasted(&was, &els) {
+                return Ok(());
+            }
+            // (While the question slides in, iOS takes no answer: it has to stand still, and is answered again if it stays.)
+            if let Some((x, y)) = question.filter(|q| seen == Some(*q) && tapped.is_none_or(|t| t.elapsed().as_millis() > 1000)) {
+                if tapped.is_none() {
+                    until += std::time::Duration::from_secs(8);
                 }
-                Some(_) => {}
-                None if now != was => return Ok(()),
-                None => {}
+                self.tap(x, y)?;
+                tapped = Some(now());
+            }
+            seen = question;
+            // (Keys pressed while the keyboard still slides in can be lost.)
+            if question.is_none() && tapped.is_none_or(|t| t.elapsed() > PASTE_AGAIN) && again.is_some_and(|at| now() >= at) {
+                self.idb(&["graphene-paste"])?;
+                again = None;
+                until = until.max(now() + PASTE_AGAIN);
             }
         }
-        // (A field may well show nothing of what is in it.)
-        if asked { bail!("iOS asked whether the app may paste, and the question did not go away") } else { Ok(()) }
+        if seen.is_some() {
+            bail!("iOS asked whether the app may paste, and the question did not go away");
+        }
+        bail!("the text was pasted, but no field shows it")
     }
 
     /// Run the simulator's own `defaults`, which speaks to its preferences daemon.
@@ -766,6 +794,12 @@ fn hid_key(key: Key) -> &'static str {
 impl Device for Ios {
     fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    fn gone(&mut self) -> Option<String> {
+        // (Asking after a physical iPhone takes several seconds.)
+        let booted = self.sim().then(|| self.simctl(&["list", "devices", "booted"]).ok()).flatten()?;
+        (!booted.contains(&self.info.id)).then(|| format!("the simulator {} was shut down in the middle of the test", self.info.name))
     }
 
     fn screen_size(&mut self) -> Result<(i32, i32)> {
@@ -1363,6 +1397,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_paste_is_done_when_a_field_shows_it_and_not_when_the_keyboard_comes() {
+        let field = |text: &str| Element { text: text.into(), editable: true, class: "TextField".into(), ..Default::default() };
+        let other = |class: &str, text: &str| Element { text: text.into(), class: class.into(), ..Default::default() };
+        let was = [field("Your name"), field("Password")];
+        let keyboard = [field("Your name"), field("Password"), other("Key", "q"), other("Button", "shift")];
+        assert!(!was_pasted(&was, &was) && !was_pasted(&was, &keyboard));
+        // The question has just gone, and the app is not back yet.
+        assert!(!was_pasted(&was, &[other("Application", " ")]));
+        assert!(was_pasted(&was, &[field("Zoë"), field("Password")]));
+        // A web page, of which no field is listed.
+        assert!(!was_pasted(&[], &[other("Key", "q")]) && was_pasted(&[], &[other("StaticText", "Zoë")]));
+    }
+
+    #[test]
     fn finds_log_streams_left_on_this_simulator() {
         let ps = "  PID  PPID COMMAND
    10     1 launchd_sim /x/CoreSimulator/Devices/AAAA/data/launchd.plist
@@ -1503,12 +1551,19 @@ mod tests {
     #[test]
     fn the_question_whether_an_app_may_paste_is_answered_in_any_language() {
         let node = |ty: &str, label: &str, y: i32| serde_json::json!({ "type": ty, "AXLabel": label, "enabled": true, "frame": { "x": 57, "y": y, "width": 288, "height": 48 } });
-        let asked = |text: &str| {
-            let all = [node("StaticText", text, 341), node("Button", "Nicht erlauben", 464), node("Button", "Einsetzen erlauben", 520)];
-            paste_question(&parse_describe_all(&Value::Array(all.to_vec()).to_string()).unwrap())
+        let asked = |text: &str, buttons: [&str; 2], ios: u32| {
+            let all = [node("StaticText", text, 341), node("Button", buttons[0], 464), node("Button", buttons[1], 520)];
+            paste_question(&parse_describe_all(&Value::Array(all.to_vec()).to_string()).unwrap(), ios).map(|(_, y)| y)
         };
-        assert_eq!(asked("„Shop“ möchte aus „CoreSimulatorBridge“ einsetzen"), Some((201, 544)));
-        assert_eq!(asked("„Shop“ möchte deinen Standort verwenden"), None);
+        let german = "„Shop“ möchte aus „CoreSimulatorBridge“ einsetzen";
+        assert_eq!(asked(german, ["Nicht erlauben", "Einsetzen erlauben"], 26), Some(544));
+        assert_eq!(asked(german, ["Einsetzen erlauben", "Nicht erlauben"], 27), Some(488));
+        let english = "“Shop” would like to paste from “CoreSimulatorBridge”";
+        for ios in [18, 26, 27] {
+            assert_eq!(asked(english, ["Don’t Allow Paste", "Allow Paste"], ios), Some(544));
+            assert_eq!(asked(english, ["Allow Paste", "Don’t Allow Paste"], ios), Some(488));
+        }
+        assert_eq!(asked("„Shop“ möchte deinen Standort verwenden", ["Nein", "Ja"], 27), None);
     }
 
     #[test]

@@ -1,0 +1,14 @@
+name: Buy two mugs and a lamp
+steps:
+  - launch: { clear_state: true }
+  - tap: { text: Add, next_to: Coffee mug }
+  - tap: { text: Add, next_to: Coffee mug }
+  - tap: { text: Add, next_to: Desk lamp }
+  - tap: Cart (3)
+  - assert_visible: 2 × Coffee mug
+  - assert_visible: Total $64
+  - assert_visible: { text: Place order, enabled: false }
+  - input: { into: Your name, text: "Zoë O'Brien" }
+  - input: { into: Password, text: hunter-22, secret: true }
+  - tap: Place order
+  - assert_visible: "Thank you, Zoë O'Brien"

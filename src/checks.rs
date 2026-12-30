@@ -76,8 +76,10 @@ impl Checker {
             .filter(|e| e.bounds.w() > 0 && e.bounds.h() > 0 && e.bounds.y1 < screen.1 && e.bounds.y2 > 0)
             .collect();
 
-        // System crash / ANR dialogs.
-        for e in &vis {
+        // Android's own crash / ANR dialogs, known by their buttons: "The bank is not responding" is a message of the app's.
+        // (iOS has no such dialogs.)
+        let system = platform == Platform::Android && vis.iter().any(|e| e.id.contains("aerr_"));
+        for e in vis.iter().filter(|_| system) {
             let t = e.text.to_lowercase();
             if t.starts_with("system ui ") {
                 continue; // Android's own trouble
@@ -466,6 +468,26 @@ mod tests {
 
     fn el(text: &str, b: Rect, clickable: bool) -> Element {
         Element { text: text.into(), class: "TextView".into(), bounds: b, clickable, enabled: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_message_of_the_app_is_no_dialog_of_the_system() {
+        let c = Checker::new(&ChecksConfig::default());
+        let at = |y: i32| Rect { x1: 100, y1: y, x2: 900, y2: y + 100 };
+        let found = |els: &[Element], p: Platform| {
+            c.analyze(els, (1080, 2400), 3.0, p, "com.example.shop")
+                .into_iter()
+                .filter(|i| matches!(i.category, Category::Anr | Category::Crash))
+                .count()
+        };
+        let own =
+            [el("The server is not responding", at(900), false), el("Your trial has stopped", at(1100), false), el("Wait", at(1300), true)];
+        assert_eq!(found(&own, Platform::Android) + found(&own, Platform::Ios) + found(&own, Platform::Web), 0);
+        let button = |id: &str, text: &str, y: i32| Element { id: format!("android:id/{id}"), ..el(text, at(y), true) };
+        let anr = [el("Shop isn't responding", at(900), false), button("aerr_close", "Close app", 1100), button("aerr_wait", "Wait", 1300)];
+        assert_eq!(found(&anr, Platform::Android), 1);
+        let crash = [el("Shop keeps stopping", at(900), false), button("aerr_close", "Close app", 1100)];
+        assert_eq!(found(&crash, Platform::Android), 1);
     }
 
     #[test]
