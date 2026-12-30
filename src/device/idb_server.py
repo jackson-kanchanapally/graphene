@@ -7,8 +7,9 @@
 # Protocol (one JSON object per line):
 #   request:  {"args": ["ui", "tap", "10", "20", "--udid", "..."]}
 #   response: {"code": 0, "out": "...", "err": "..."}
-# One command is graphene's own, as idb has none like it:
+# Two commands are graphene's own, as idb has none like them:
 #   {"args": ["--companion-path", "...", "graphene-drag", "x1", "y1", "x2", "y2", "--udid", "..."]}
+#   {"args": ["--companion-path", "...", "graphene-paste", "--udid", "..."]}
 import argparse
 import asyncio
 import contextlib
@@ -25,11 +26,35 @@ os.dup2(2, 1)
 from idb.cli.main import main  # noqa: E402
 
 
+def send(a, events):
+    from idb.cli import _get_client
+
+    async def go():
+        async with _get_client(a, logging.getLogger("graphene")) as client:
+            await client.send_events(events)
+
+    asyncio.run(go())
+    return 0
+
+
+def paste(args):
+    """Command+V, as on a keyboard that is connected to the phone."""
+    from idb.common.types import HIDDirection, HIDKey, HIDPress
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--companion-path")
+    p.add_argument("command")
+    p.add_argument("--udid")
+    a = p.parse_args(args)
+    a.companion = None
+    command, v, down, up = 227, 25, HIDDirection.DOWN, HIDDirection.UP
+    keys = [(command, down), (v, down), (v, up), (command, up)]
+    return send(a, [HIDPress(action=HIDKey(keycode=k), direction=d) for k, d in keys])
+
 
 def drag(args):
     """Move a finger from one point to another, and let it rest there before lifting it: a list then stops where
     the finger does, instead of gliding on for 2-3 s as after `idb ui swipe`."""
-    from idb.cli import _get_client
     from idb.common.types import HIDDelay, HIDDirection, HIDPress, HIDTouch, Point
 
     p = argparse.ArgumentParser()
@@ -54,13 +79,10 @@ def drag(args):
         events += [touch(x2, y2 + dy * (i % 2)), HIDDelay(duration=0.016)]
     events.append(touch(x2, y2, HIDDirection.UP))
 
-    async def send():
-        async with _get_client(a, logging.getLogger("graphene")) as client:
-            await client.send_events(events)
+    return send(a, events)
 
-    asyncio.run(send())
-    return 0
 
+OWN = {"graphene-drag": drag, "graphene-paste": paste}
 
 proto.write(json.dumps({"ready": True}) + "\n")
 for line in sys.stdin:
@@ -71,7 +93,8 @@ for line in sys.stdin:
     try:
         args = json.loads(line)["args"]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = drag(args) if "graphene-drag" in args else main(args)
+            own = next((f for name, f in OWN.items() if name in args), main)
+            code = own(args)
     except SystemExit as e:
         code = e.code
     except BaseException as e:  # keep serving: report the failure for this command only

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use super::cdp::Cdp;
 use super::{CrashReport, Device, DeviceInfo, Element, Key, Platform, Rect, Revealed, Setting};
-use crate::config::{Config, WebApp};
-use crate::network::{Condition, Exchange, body_text};
+use crate::config::{Config, NetworkConfig, WebApp};
+use crate::network::{self, Condition, Exchange, body_text};
 use crate::util;
 
 const READ: &str = include_str!("web.js");
@@ -370,7 +370,9 @@ struct Look {
 struct Asked {
     ex: Exchange,
     kind: String,
+    /// On the browser's clock, and on this one.
     since: f64,
+    asked: Instant,
 }
 
 impl Asked {
@@ -601,9 +603,10 @@ fn on_event(cdp: &Arc<Cdp>, state: &Mutex<State>, session: &str, method: &str, p
                 req_headers: State::headers(&r["headers"]),
                 req_body: s(&r["postData"]),
                 source: "browser".into(),
+                page: s(&p["documentURL"]),
                 ..Default::default()
             };
-            st.asked.insert(key(), Asked { ex, kind: s(&p["type"]), since: at() });
+            st.asked.insert(key(), Asked { ex, kind: s(&p["type"]), since: at(), asked: Instant::now() });
         }
         "Network.responseReceived" => {
             st.answered(&key(), &p["response"]);
@@ -700,6 +703,7 @@ struct Place {
 pub struct Web {
     info: DeviceInfo,
     cfg: WebApp,
+    net: NetworkConfig,
     root: PathBuf,
     exe: PathBuf,
     /// The address of the app.
@@ -747,6 +751,7 @@ impl Web {
             agent: String::new(),
         };
         let mut web = Web {
+            net: cfg.network.clone(),
             info,
             start: address(&app.url, &cfg.root),
             cfg: app,
@@ -784,6 +789,7 @@ impl Web {
         // A new folder only this user can open: a profile someone else set up first could bring its own settings.
         let profile = crate::util::private_dir("graphene-web")?;
         std::fs::create_dir_all(profile.join("Default"))?;
+        std::fs::write(profile.join("Default/Preferences"), preferences().to_string())?;
         for (name, from) in with.into_iter().flat_map(|w| STORES.iter().map(move |s| (s, w.join(s)))).filter(|(_, p)| p.is_dir()) {
             super::copy_tree(&from, &profile.join("Default").join(name))?;
         }
@@ -1166,6 +1172,16 @@ impl Web {
 /// Kept for signing in once: what sites store, besides cookies.
 const STORES: [&str; 4] = ["Local Storage", "IndexedDB", "File System", "WebStorage"];
 
+/// Settings of the empty profile. After a login with a password that is on a list of leaked ones, as those of test accounts
+/// often are, the browser opens a window of its own ("Change your password") over the page: no tap reaches the page then,
+/// and nothing on it says why.
+fn preferences() -> Value {
+    json!({
+        "credentials_enable_service": false,
+        "profile": { "password_manager_enabled": false, "password_manager_leak_detection": false },
+    })
+}
+
 const ARGS: [&str; 18] = [
     "--remote-debugging-port=0",
     "--no-first-run",
@@ -1221,6 +1237,7 @@ fn element(row: &Value) -> Element {
         in_scroll: flag(128),
         depth: n(9).max(0) as usize,
         checked: row[10].as_bool(),
+        joins: n(11).max(0) as usize,
     }
 }
 
@@ -1282,6 +1299,18 @@ impl Device for Web {
                 r => return r,
             }
         }
+    }
+
+    fn unanswered(&mut self, since: Instant) -> Vec<String> {
+        let st = lock(&self.state);
+        let here = |session: &str| self.places.iter().any(|p| p.session == session);
+        let asks = |a: &Asked| matches!(a.kind.as_str(), "Document" | "XHR" | "Fetch") && a.asked >= since;
+        let calls = st.asked.iter().filter(|((session, _), a)| here(session) && asks(a));
+        calls
+            .map(|(_, a)| &a.ex)
+            .filter(|ex| network::is_relevant(ex, &self.net) && !network::is_report_elsewhere(ex, &self.net))
+            .map(|ex| format!("{} {}{}", ex.method, ex.host(), ex.path().split('?').next().unwrap_or("/")))
+            .collect()
     }
 
     fn at_rest(&mut self) -> bool {
@@ -1853,6 +1882,14 @@ impl Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_opens_no_window_of_its_own_about_a_password() {
+        let p = preferences();
+        for off in ["/credentials_enable_service", "/profile/password_manager_enabled", "/profile/password_manager_leak_detection"] {
+            assert_eq!(p.pointer(off), Some(&Value::Bool(false)), "{off}");
+        }
+    }
 
     #[test]
     fn addresses_as_people_write_them() {

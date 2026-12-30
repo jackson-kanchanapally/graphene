@@ -404,6 +404,11 @@ fn package(app: &str) -> Result<&str> {
     }
 }
 
+/// Does `pm path` say that there is no such app? (It names the app's files, or nothing. Any other answer says nothing.)
+fn not_installed(said: &str) -> bool {
+    said.trim() == "asked"
+}
+
 /// A word from a device listing that is safe to put in a shell line unquoted.
 fn plain_word(w: &str) -> bool {
     !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -460,6 +465,7 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Element>> {
                 password: b("password"),
                 in_scroll,
                 depth,
+                joins: depth.saturating_sub(1),
             };
             out.push(el);
             walk(c, depth + 1, in_scroll || scrollable, out);
@@ -665,15 +671,23 @@ impl Device for Android {
 
     fn launch(&mut self, app: &str, clear_state: bool) -> Result<()> {
         let app = package(app)?;
-        if clear_state {
-            self.clear_data(app)?;
-        }
         // (`monkey` finds the app's first screen by itself, but takes several times as long as `am` given its name.)
         if !self.launchers.contains_key(app) {
             let found = self.shell(&format!("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {app}; true"))?;
             let name = found.lines().last().unwrap_or_default().trim();
             let known = name.starts_with(&format!("{app}/")) && !name.contains([' ', '\'', ';', '$']);
+            // (Asked first: `monkey` tries for a long time to start an app that is not there.)
+            if !known && not_installed(&self.shell(&format!("pm path {app} 2>&1; echo asked"))?) {
+                return Err(super::NotRunning(format!(
+                    "could not launch {app}: it is not installed on {}. Install it first, or check that this is its package name.",
+                    self.info.name
+                ))
+                .into());
+            }
             self.launchers.insert(app.into(), if known { name.to_string() } else { String::new() });
+        }
+        if clear_state {
+            self.clear_data(app)?;
         }
         if let Some(name) = self.launchers.get(app).filter(|n| !n.is_empty()) {
             let start = "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000";
@@ -1156,6 +1170,14 @@ mod tests {
     #[test]
     fn escapes_text() {
         assert_eq!(escape_input("a b'c"), "a%sb'\\''c");
+    }
+
+    #[test]
+    fn an_app_that_is_not_there_is_told_from_one_that_does_not_start() {
+        assert!(not_installed("asked\n"));
+        assert!(!not_installed("package:/data/app/com.example.shop/base.apk\nasked\n"));
+        assert!(!not_installed("Error: device offline\nasked\n"));
+        assert!(!not_installed(""));
     }
 
     #[test]

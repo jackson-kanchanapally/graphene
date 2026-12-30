@@ -61,9 +61,56 @@ pub struct Selector {
     pub traits: Vec<String>,
     /// Where in the element to touch it ("90%,50%" or "10,10") instead of its middle.
     pub offset: Option<String>,
-    /// Internal: free-form shorthand.
-    #[serde(skip)]
+    /// What a plain text means: the text, description or id is this, or else contains it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub any: Option<String>,
+}
+
+/// What a selector in a flow can say.
+const KEYS: &[&str] = &[
+    "any",
+    "text",
+    "id",
+    "desc",
+    "class",
+    "contains",
+    "index",
+    "point",
+    "element",
+    "matches",
+    "id_matches",
+    "enabled",
+    "checked",
+    "selected",
+    "focused",
+    "above",
+    "below",
+    "left_of",
+    "right_of",
+    "next_to",
+    "says",
+    "child_of",
+    "has",
+    "size",
+    "traits",
+    "offset",
+];
+
+/// Refuse a key that means nothing: a misspelled one, ignored, leaves a step that takes any element at all, and a check
+/// that always passes. `known`: what can be said there.
+pub fn only_keys(v: &serde_yaml::Value, known: &[&str]) -> anyhow::Result<()> {
+    let keys = v.as_mapping().into_iter().flat_map(|m| m.keys());
+    for k in keys {
+        let k = k.as_str().map_or_else(|| format!("{k:?}"), str::to_string);
+        if known.contains(&k.as_str()) {
+            continue;
+        }
+        let alike = |n: &&str| crate::record::edit_ratio(&k, n);
+        let near = known.iter().max_by(|a, b| alike(a).total_cmp(&alike(b))).filter(|n| alike(n) >= 0.6);
+        let near = near.map_or_else(String::new, |n| format!(", did you mean `{n}`?"));
+        anyhow::bail!("unknown key `{k}`{near} (known here: {})", known.join(", "));
+    }
+    Ok(())
 }
 
 /// A step's description as people read it, without the selectors' syntax: `Tap text="Home"` → `Tap "Home"`,
@@ -132,7 +179,14 @@ impl Selector {
         match v {
             serde_yaml::Value::String(s) => Ok(Selector::any(s)),
             serde_yaml::Value::Number(n) => Ok(Selector::any(&n.to_string())),
-            serde_yaml::Value::Mapping(_) => Ok(serde_yaml::from_value(v.clone())?),
+            serde_yaml::Value::Mapping(_) => {
+                only_keys(v, KEYS)?;
+                let sel: Selector = serde_yaml::from_value(v.clone())?;
+                if sel.offset.is_none() && sel.describe().is_empty() {
+                    anyhow::bail!("say which element: a text, or `{{ id: … }}`");
+                }
+                Ok(sel)
+            }
             other => anyhow::bail!("invalid selector: {other:?}"),
         }
     }
@@ -272,7 +326,13 @@ impl Selector {
 
 /// Lowercase with every run of whitespace (newlines from wrapped labels included) as one space.
 pub fn fold_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    // (An iPhone makes "it’s" of a typed "it's", as many apps do in their own texts: nobody means one and not the other.)
+    let quote = |c: char| match c {
+        '‘' | '’' => '\'',
+        '“' | '”' => '"',
+        c => c,
+    };
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().chars().map(quote).collect()
 }
 
 fn eq_ci(a: &str, b: &str) -> bool {
@@ -383,10 +443,11 @@ pub fn other_value(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Optio
         all.truncate(3);
         return (!all.is_empty()).then(|| format!("says {}", all.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" and ")));
     }
-    let e = *find_all(els, &named, screen).first()?;
+    let all = find_all(els, &named, screen);
+    let e = *all.iter().find(|e| sel.checked.is_some() && e.checked.is_some()).or(all.first())?;
     [
         (sel.enabled, e.enabled, "enabled", "disabled"),
-        (sel.checked, e.checked.unwrap_or(false), "checked", "not checked"),
+        (sel.checked.filter(|_| e.checked.is_some()), e.checked.unwrap_or(false), "checked", "not checked"),
         (sel.selected, e.selected, "selected", "not selected"),
     ]
     .into_iter()
@@ -461,7 +522,8 @@ fn fits(e: &Element, sel: &Selector, els: &[Element], screen: (i32, i32)) -> boo
     };
     sel.traits.iter().all(is)
         && flag(sel.enabled, e.enabled)
-        && flag(sel.checked, e.checked.unwrap_or(false))
+        // (A label says nothing of being on or off. To Maestro everything that is not on is off.)
+        && sel.checked.is_none_or(|w| if sel.by_distance { e.checked.unwrap_or(false) == w } else { e.checked == Some(w) })
         && flag(sel.selected, e.selected)
         && flag(sel.focused, focused)
         && sel.size.is_none_or(|(w, h, off)| near(e.bounds.w(), w, off) && near(e.bounds.h(), h, off))
@@ -477,10 +539,150 @@ fn in_line(a: (i32, i32), b: (i32, i32)) -> bool {
     (a.1.min(b.1) - a.0.max(b.0)) * 2 >= (a.1 - a.0).min(b.1 - b.0)
 }
 
+/// Where `e` is in the list it was taken from.
+fn index_in(e: &Element, els: &[Element]) -> Option<usize> {
+    els.iter().position(|x| std::ptr::eq(x, e))
+}
+
+/// How deep in the tree the innermost thing is that holds both elements (0: nothing says that they belong together).
+fn shared(els: &[Element], a: usize, b: usize) -> usize {
+    els.get(a.min(b) + 1..=a.max(b)).into_iter().flatten().map(|e| e.joins).min().unwrap_or(usize::MAX)
+}
+
+/// The elements that share more with the one at `i` than `depth`: the card or row of a list that it is in.
+fn part_of(els: &[Element], i: usize, depth: usize) -> std::ops::RangeInclusive<usize> {
+    let first = (0..i).rev().take_while(|k| els[k + 1].joins > depth).last().unwrap_or(i);
+    let last = (i + 1..els.len()).take_while(|k| els[*k].joins > depth).last().unwrap_or(i);
+    first..=last
+}
+
+/// Does the element at `e` belong to another item of the list that the one at `anchor` is in: another card, made like its
+/// card, with a name in the same place? (Not the button beside a value under its caption: those two rows are made
+/// differently.) `several`: is there such an element in more than one of them?
+fn anothers(els: &[Element], anchor: usize, e: usize, several: bool) -> bool {
+    let depth = shared(els, anchor, e);
+    let mine = part_of(els, anchor, depth);
+    let theirs = part_of(els, e, depth);
+    if depth == 0 || mine.contains(&e) {
+        return false;
+    }
+    let peer = theirs.start() + (anchor - mine.start());
+    let named = theirs.contains(&peer) && peer != e && els[peer].class == els[anchor].class && els[peer].depth == els[anchor].depth;
+    let alike = mine.clone().zip(theirs).all(|(a, b)| els[a].class == els[b].class);
+    named && !els[peer].label().is_empty() && alike && (mine.end() > mine.start() || several)
+}
+
+/// The same where the tree says nothing (iOS lists everything flat): names and buttons in turn down the screen, a name
+/// first, are cards, and a button belongs to the name above it.
+fn stacked(cands: &[&Element], anchor: &Element, els: &[Element], screen: (i32, i32)) -> Option<Rect> {
+    let a = anchor.bounds;
+    let peer = |e: &&Element| {
+        let b = e.bounds;
+        visible(e, screen)
+            && e.class == anchor.class
+            && !e.label().is_empty()
+            && (b.x1 - a.x1).abs() <= 2
+            && (b.h() - a.h()).abs() <= 4
+            && !cands.iter().any(|c| std::ptr::eq(*c, *e))
+    };
+    let mut names: Vec<Rect> = els.iter().filter(peer).map(|e| e.bounds).collect();
+    names.sort_by_key(|b| b.y1);
+    names.dedup();
+    let in_a_row = |c: &&Element| names.iter().any(|n| in_line((c.bounds.y1, c.bounds.y2), (n.y1, n.y2)));
+    let between = |from: i32, to: i32| cands.iter().any(|c| c.bounds.center().1 > from && c.bounds.center().1 < to);
+    let first = names.first()?.y1;
+    if names.len() < 2 || cands.iter().any(in_a_row) || between(i32::MIN, first) || !names.windows(2).all(|w| between(w[0].y2, w[1].y1)) {
+        return None;
+    }
+    let next = names.iter().map(|b| b.y1).find(|y| *y > a.y1).unwrap_or(i32::MAX);
+    Some(Rect { x1: i32::MIN, y1: a.y2, x2: i32::MAX, y2: next })
+}
+
+/// What is next to the element `other` names, the closest first: what is in the same card or row by the tree, and of those
+/// (or where the tree does not say) the nearest. When the closest one is not on the screen, or all that are there belong
+/// to other cards, there is nothing: pressing the button of another product is worse than finding none.
+fn beside<'a>(out: Vec<&'a Element>, other: &Selector, sel: &Selector, els: &'a [Element], screen: (i32, i32)) -> Vec<&'a Element> {
+    let anchors = find_all(els, other, screen);
+    // (The name itself, or a card that has both in it, is not beside it.)
+    let apart_from_it = |e: &&Element| !anchors.iter().any(|a| a.bounds == e.bounds || e.bounds.contains(&a.bounds));
+    let mut out: Vec<&Element> = out.into_iter().filter(apart_from_it).collect();
+    let (Some(first), false) = (out.first().copied(), anchors.is_empty()) else { return vec![] };
+    let bare = Selector { next_to: None, index: None, says: None, ..sel.clone() };
+    let here = out.len();
+    // What it could also be, out of view.
+    let shown = |e: &Element| Element { bounds: Rect { x1: 0, y1: 0, x2: 1, y2: 1 }, ..e.clone() };
+    let away = |e: &&Element| {
+        !visible(e, screen)
+            && e.bounds.w() > 0
+            && e.bounds.h() > 0
+            && (e.clickable || e.editable) == (first.clickable || first.editable)
+            && exact(e, &bare) == exact(first, &bare)
+            && find(&[shown(e)], &bare, screen).is_some()
+    };
+    out.extend(els.iter().filter(away).filter(apart_from_it));
+    // (Something that lies over it puts it far to the left: see `web::COVERED`.)
+    let place = |b: &Rect| match b.x2 < crate::device::web::COVERED {
+        true => Rect { x1: b.x1 + 100_000, x2: b.x2 + 100_000, ..*b },
+        false => *b,
+    };
+    let at = |e: &Element| index_in(e, els).unwrap_or(0);
+    // For each: its nearest name, by the tree and then by distance.
+    type Near = (std::cmp::Reverse<usize>, (i64, i64));
+    let near = |e: &Element| -> Option<(Near, &Element)> {
+        let by = |a: &&'a Element| (std::cmp::Reverse(shared(els, at(a), at(e))), apart(&place(&e.bounds), &a.bounds));
+        anchors.iter().map(|a| (by(a), *a)).min_by_key(|(n, _)| *n)
+    };
+    let mut all: Vec<(Near, &Element, &Element, bool)> =
+        out.iter().enumerate().filter_map(|(i, e)| near(e).map(|(n, a)| (n, *e, a, i < here))).collect();
+    all.sort_by_key(|(n, ..)| *n);
+    let Some(&(closest, _, anchor, _)) = all.first() else { return vec![] };
+    if closest.0.0 == 0 {
+        let cands: Vec<&Element> = all.iter().map(|(_, e, ..)| *e).collect();
+        if let Some(card) = stacked(&cands, anchor, els, screen) {
+            all.retain(|(_, e, ..)| (card.y1..card.y2).contains(&e.bounds.center().1));
+        }
+    } else {
+        let level: Vec<&Element> = all.iter().filter(|(n, ..)| n.0 == closest.0).map(|(_, e, ..)| *e).collect();
+        if level.iter().all(|e| anothers(els, at(anchor), at(e), level.len() > 1)) {
+            return vec![];
+        }
+    }
+    if !all.first().is_some_and(|(.., seen)| *seen) {
+        return vec![];
+    }
+    all.into_iter().filter(|(.., seen)| *seen).map(|(_, e, ..)| e).collect()
+}
+
+/// For a step that found nothing, when the reason is not that it is missing.
+pub fn why_not(els: &[Element], sel: &Selector, screen: (i32, i32)) -> Option<String> {
+    if belongs_elsewhere(els, sel, screen) {
+        let name = sel.next_to.as_ref().map(|n| n.describe()).unwrap_or_default();
+        return Some(format!(
+            "it is there, but beside something else, and not beside {name} (its own may be further down the screen: `scroll_to` it first)"
+        ));
+    }
+    let named = Selector { checked: None, ..sel.clone() };
+    let there = find_all(els, &named, screen);
+    let stateless = sel.checked.is_some() && !there.is_empty() && there.iter().all(|e| e.checked.is_none());
+    stateless.then(|| {
+        "it is there, but nothing says whether it is on or off: the check names a text that is no switch or check box, or the \
+         app does not tell (accessibility) its state"
+            .into()
+    })
+}
+
+/// Is there what the selector names, and the element it should be next to, but it belongs to something else?
+pub fn belongs_elsewhere(els: &[Element], sel: &Selector, screen: (i32, i32)) -> bool {
+    let without = Selector { next_to: None, ..sel.clone() };
+    sel.next_to.as_ref().is_some_and(|o| find(els, o, screen).is_some())
+        && find(els, &without, screen).is_some()
+        && find(els, sel, screen).is_none()
+}
+
 /// Keep what is above, below or beside the elements the selector names, the nearest first. Beside is in the same
 /// row: the check box left of a text, not a wide button further up whose middle happens to be nearer. Above and below
 /// prefer the same column.
-fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &[Element], screen: (i32, i32)) -> Vec<&'a Element> {
+fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &'a [Element], screen: (i32, i32)) -> Vec<&'a Element> {
     let mut out: Vec<(bool, i64, &Element)> = out.into_iter().map(|e| (false, 0, e)).collect();
     type Beside = fn(&Rect, &Rect) -> bool;
     let sides: [(&Option<Box<Selector>>, Beside); 4] = [
@@ -492,12 +694,11 @@ fn by_place<'a>(out: Vec<&'a Element>, sel: &Selector, els: &[Element], screen: 
     let mut placed = false;
     if let Some(other) = &sel.next_to {
         placed = true;
-        let anchors = find_all(els, other, screen);
-        // (The name itself, or a card that has both in it, is not beside it.)
-        out.retain(|(_, _, e)| !anchors.iter().any(|a| a.bounds == e.bounds || e.bounds.contains(&a.bounds)));
-        out.retain(|_| !anchors.is_empty());
-        out.sort_by_key(|(_, _, e)| anchors.iter().map(|a| apart(&e.bounds, &a.bounds)).min());
-        out.iter_mut().enumerate().for_each(|(i, o)| o.1 = i as i64);
+        out = beside(out.into_iter().map(|(_, _, e)| e).collect(), other, sel, els, screen)
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| (false, i as i64, e))
+            .collect();
     }
     for (i, other, beside) in sides.iter().enumerate().filter_map(|(i, (o, f))| o.as_ref().map(|o| (i, o, f))) {
         placed = true;
@@ -558,7 +759,10 @@ pub fn find_all<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -> V
             .copied()
             .filter(|e| text.as_ref().is_none_or(|p| p.hit(&e.text) || p.hit(&e.desc)))
             .filter(|e| id.as_ref().is_none_or(|p| p.hit(&e.id) || p.hit(e.short_id())))
-            .filter(|e| sel.text.as_ref().is_none_or(|t| eq_ci(&e.text, t)))
+            // (A switch or check box is known by its label.)
+            .filter(|e| {
+                sel.text.as_ref().is_none_or(|t| eq_ci(&e.text, t) || sel.checked.is_some() && e.checked.is_some() && eq_ci(&e.desc, t))
+            })
             .filter(|e| sel.id.as_ref().is_none_or(|t| id_matches(&e.id, t)))
             .filter(|e| sel.desc.as_ref().is_none_or(|t| eq_ci(&e.desc, t)))
             .filter(|e| sel.class.as_ref().is_none_or(|t| e.class.ends_with(t.as_str())))
@@ -647,6 +851,14 @@ pub fn find_beyond<'a>(els: &'a [Element], sel: &Selector, screen: (i32, i32)) -
         let h = e.bounds.h().min(screen.1 - 2);
         Element { bounds: Rect { y1: 1, y2: 1 + h, ..e.bounds }, ..e.clone() }
     };
+    // (What is next to or below something is only found among the others: all of them, moved to where they are in view.)
+    if sel.has_place() {
+        let top = els.iter().map(|e| e.bounds.y1).min().unwrap_or(0).min(0);
+        let down = |e: &Element| Element { bounds: Rect { y1: e.bounds.y1 - top, y2: e.bounds.y2 - top, ..e.bounds }, ..e.clone() };
+        let all: Vec<Element> = els.iter().map(down).collect();
+        let hit = find(&all, sel, (screen.0, i32::MAX))?;
+        return index_in(hit, &all).map(|i| &els[i]).filter(beyond);
+    }
     let found: Vec<&Element> = els.iter().filter(beyond).filter(|e| find(&[on_screen(e)], sel, screen).is_some()).collect();
     // An exact match over one that merely contains the text.
     found.iter().copied().find(|e| exact(e, sel)).or_else(|| found.first().copied())
@@ -662,10 +874,14 @@ pub fn find_anywhere<'a>(els: &'a [Element], sel: &Selector) -> Option<&'a Eleme
         let back = if aside { 100_000 } else { 0 };
         let far = some.iter().map(|i| &els[*i].bounds);
         let (left, top) = far.fold((0, 0), |(l, t), b| (l.min(b.x1 + back), t.min(b.y1)));
+        let mut from = 0;
         let shifted: Vec<Element> = some
             .iter()
             .map(|i| {
                 let (mut e, dx) = (els[*i].clone(), back - left);
+                // (What was left out in between may have joined them less closely.)
+                e.joins = els[from..=*i].iter().map(|e| e.joins).min().unwrap_or(0);
+                from = i + 1;
                 let b = e.bounds;
                 e.bounds = Rect { x1: b.x1 + dx, y1: b.y1 - top, x2: b.x2 + dx, y2: b.y2 - top };
                 e
@@ -976,5 +1192,75 @@ mod tests {
             assert_eq!(find(total(value)).is_some(), shown, "{value}");
         }
         assert!(other_value(&els, &total("12"), screen).is_some_and(|v| v.contains("$24.00")));
+    }
+
+    #[test]
+    fn next_to_stays_in_the_same_card() {
+        let at = |text: &str, class: &str, y1: i32, h: i32, depth: usize, joins: usize| Element {
+            class: class.into(),
+            bounds: Rect { x1: 20, y1, x2: 200, y2: y1 + h },
+            depth,
+            joins,
+            ..el(text, "", class == "Button")
+        };
+        // Cards below one another: a name, a price, a button. `button` says how far down in its card the button is.
+        let cards = |names: &[&str], button: i32, tree: bool| -> Vec<Element> {
+            let d = |n: usize| if tree { n } else { 0 };
+            let card = |(i, n): (usize, &&str)| {
+                let y = 100 + i as i32 * 240;
+                [at(n, "Text", y, 30, 3, d(1)), at("$5", "Text", y + 32, 18, 4, d(2)), at("Add", "Button", y + button, 40, 3, d(2))]
+            };
+            names.iter().enumerate().flat_map(card).collect()
+        };
+        let add = |to: &str| Selector { next_to: Some(Box::new(Selector::any(to))), ..Selector::any("Add") };
+        let y = |els: &[Element], to: &str, h: i32| find(els, &add(to), (400, h)).map(|e| e.bounds.y1);
+        for tree in [true, false] {
+            // All in view, the button at the far end of its card: nearer to the name of the next one.
+            let far = cards(&["Lamp", "Rug", "Mug"], 190, tree);
+            assert_eq!(y(&far, "Rug", 2000), Some(530), "tree: {tree}");
+            assert_eq!(y(&far, "Mug", 2000), Some(770), "tree: {tree}");
+            // The mug's own button is below the edge of the screen: not the rug's instead.
+            assert_eq!(y(&far, "Mug", 700), None, "tree: {tree}");
+            assert_eq!(find_beyond(&far, &add("Mug"), (400, 700)).map(|e| e.bounds.y1), Some(770), "tree: {tree}");
+            assert_eq!(find_anywhere(&far, &add("Mug")).map(|e| e.bounds.y1), Some(770), "tree: {tree}");
+            // Nor when it is not even listed (Android lists only what is on the screen).
+            let cut = &far[..far.len() - 1];
+            assert_eq!(y(cut, "Mug", 2000), None, "tree: {tree}");
+            assert!(belongs_elsewhere(cut, &add("Mug"), (400, 2000)));
+            assert!(!belongs_elsewhere(cut, &add("Rug"), (400, 2000)));
+        }
+        // One that is sold out has another button.
+        let mut sold = cards(&["Lamp", "Rug", "Mug"], 60, true);
+        sold[5].text = "Sold out".into();
+        assert_eq!(y(&sold, "Rug", 2000), None);
+        assert_eq!(y(&sold, "Mug", 2000), Some(640));
+        // A caption with its value and button in the row under it: made differently, so it is its button.
+        let form = [at("Email", "Text", 100, 20, 3, 1), at("a@example.com", "Text", 125, 20, 3, 1), at("Change", "Button", 125, 20, 3, 2)];
+        let change = Selector { next_to: Some(Box::new(Selector::any("Email"))), ..Selector::any("Change") };
+        assert_eq!(find(&form, &change, (400, 800)).map(|e| e.text.as_str()), Some("Change"));
+    }
+
+    #[test]
+    fn on_or_off_is_said_by_the_control_and_not_by_its_label() {
+        let screen = (400, 800);
+        let label = Element { class: "Text".into(), ..el("News", "", false) };
+        let mut on = Element { class: "CheckBox".into(), desc: "News".into(), checked: Some(true), ..el("", "", true) };
+        on.bounds = Rect { x1: 200, y1: 0, x2: 220, y2: 20 };
+        let is = |els: &[Element], yaml: &str| find(els, &serde_yaml::from_str(yaml).unwrap(), screen).is_some();
+        for ios in [false, true] {
+            // (An iOS switch has "1" for its text.)
+            let on = Element { text: if ios { "1".into() } else { String::new() }, ..on.clone() };
+            let off = Element { checked: Some(false), ..on.clone() };
+            for name in ["text: News", "any: News", "contains: New", "desc: News"] {
+                assert!(is(&[label.clone(), on.clone()], &format!("{{ {name}, checked: true }}")), "{name}");
+                assert!(!is(&[label.clone(), on.clone()], &format!("{{ {name}, checked: false }}")), "{name}");
+                assert!(is(&[label.clone(), off.clone()], &format!("{{ {name}, checked: false }}")), "{name}");
+                assert!(!is(&[label.clone(), off.clone()], &format!("{{ {name}, checked: true }}")), "{name}");
+            }
+        }
+        // A text alone is neither, except to Maestro.
+        assert!(!is(std::slice::from_ref(&label), "{ text: News, checked: false }"));
+        let theirs = Selector { matches: Some("News".into()), checked: Some(false), by_distance: true, ..Default::default() };
+        assert!(find(&[label], &theirs, screen).is_some());
     }
 }

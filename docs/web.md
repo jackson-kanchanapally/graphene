@@ -62,12 +62,15 @@ steps:
 - Fields are found by their label, placeholder or accessible name, also when the label is not tied to the field.
 - graphene scrolls to what is further down the page, waits for a button that is still disabled, and says what covers an element that cannot be clicked.
 - Between steps graphene waits until the page is done: loaded, nothing moving, no request on its way. If a page changes later than that and a step comes too early, set `timeouts.stable_ms` above 500, and that time is always waited.
+- A check after a tap is about the page as it is once the server has answered: "refused is not shown" waits for the answer. A call that is never answered is waited for once.
 - Frames (of other sites too), shadow DOM, `alert`/`confirm`/`prompt` windows and new tabs need no special steps.
 - API calls are captured by the browser itself, without a proxy. `network: offline`, `slow` and `{ fail: "/api/cart", status: 503 }` work too.
 
 ## What it reports
 
 Besides failed steps and server errors: JavaScript errors, missing files (404), images that do not load, pages wider than the window (the usual bug on phones), controls without a name, small touch targets, overlapping or cut-off text, and secrets in addresses.
+
+Crash, click and timing reports to other companies (Sentry, Google Analytics and the like) are left out. When a host that is not on the page's own site and is named for it (`telemetry.…`, `logs.…`) does not take a report, that is one low finding. Name your own hosts in `network.backend_hosts` if one of them is yours.
 
 ## In CI
 

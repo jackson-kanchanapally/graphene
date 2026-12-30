@@ -230,7 +230,7 @@ fn to_action(d: &Value) -> Option<Action> {
             "right" => Dir::Left,
             _ => Dir::Up,
         }),
-        "scroll_to" => Action::ScrollTo { target: Selector::any(&text), dir: Dir::Up, max: 10 },
+        "scroll_to" => Action::ScrollTo { target: Selector::any(&text), dir: Dir::Up, max: crate::flow::SCROLLS },
         "back" => Action::Press(crate::device::Key::Back),
         "home" => Action::Press(crate::device::Key::Home),
         "enter" => Action::Press(crate::device::Key::Enter),

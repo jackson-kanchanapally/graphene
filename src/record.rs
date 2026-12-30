@@ -332,7 +332,7 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
                 d => dir_name(*d),
             };
             let mut pairs = vec![("target", selector_value(target)), ("direction", s(content))];
-            if *max != 10 {
+            if *max != crate::flow::SCROLLS {
                 pairs.push(("max", Value::Number((*max as u64).into())));
             }
             map(vec![("scroll_to", map(pairs))])

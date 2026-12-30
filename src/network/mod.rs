@@ -39,6 +39,9 @@ pub struct Exchange {
     pub resp_body: String,
     pub error: Option<String>,
     pub source: String,
+    /// The address of the web page that asked (empty: not a browser).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page: String,
     /// Answered by graphene itself to simulate a failure (`network: { fail: … }`, offline): never a finding.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub injected: bool,
@@ -92,6 +95,63 @@ pub fn is_relevant(ex: &Exchange, cfg: &NetworkConfig) -> bool {
     cfg.backend_hosts.is_empty() || cfg.backend_hosts.iter().any(|h| host.ends_with(&h.to_lowercase()))
 }
 
+/// The part of a host that one owner has: `shop.example.com` → `example.com`, `me.github.io` as it is. The names of this
+/// computer and network are all one.
+fn site(host: &str) -> String {
+    let host = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h).to_lowercase();
+    let ip = host.starts_with('[') || host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let labels: Vec<&str> = host.split('.').collect();
+    if ip || labels.len() < 2 || ["local", "localhost", "test", "internal"].contains(&labels[labels.len() - 1]) {
+        return "here".into();
+    }
+    // Where everybody has a name of their own under another's.
+    const SHARED: [&str; 12] = [
+        "github.io",
+        "gitlab.io",
+        "vercel.app",
+        "netlify.app",
+        "pages.dev",
+        "workers.dev",
+        "web.app",
+        "firebaseapp.com",
+        "herokuapp.com",
+        "azurewebsites.net",
+        "onrender.com",
+        "fly.dev",
+    ];
+    let two = labels[labels.len() - 2..].join(".");
+    let country =
+        labels[labels.len() - 1].len() == 2 && ["co", "com", "org", "net", "gov", "ac", "edu"].contains(&labels[labels.len() - 2]);
+    if labels.len() > 2 && (country || SHARED.contains(&two.as_str())) { labels[labels.len() - 3..].join(".") } else { two }
+}
+
+/// Does a page only tell another company's service something with this call: a crash, a click, how fast it was? Nothing on
+/// the page depends on the answer. Known by its host, which is not on the page's own site and says what it is for. (What
+/// a path says is not enough: "/events" may well be the app's own.) `network.backend_hosts` says which hosts are the app's.
+pub fn is_report_elsewhere(ex: &Exchange, cfg: &NetworkConfig) -> bool {
+    const FOR: [&str; 14] = [
+        "log",
+        "logs",
+        "analytics",
+        "telemetry",
+        "metrics",
+        "rum",
+        "beacon",
+        "collector",
+        "collect",
+        "ingest",
+        "pixel",
+        "errors",
+        "crash",
+        "crashes",
+    ];
+    let page = Exchange { url: ex.page.clone(), ..Default::default() };
+    if ex.page.is_empty() || site(page.host()) == site(ex.host()) || !cfg.backend_hosts.is_empty() {
+        return false;
+    }
+    ex.host().to_lowercase().split(['.', '-', '_']).any(|w| FOR.contains(&w))
+}
+
 /// Decide whether an exchange is a problem, and whose, reading the bodies for the reason. What it says about it is
 /// without secrets and personal data (`network.redact_fields`).
 pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
@@ -103,6 +163,26 @@ pub fn classify(ex: &Exchange, cfg: &NetworkConfig) -> Option<ApiVerdict> {
     }
     redact::learn(ex, cfg);
     let found = by_status(ex, cfg, &diagnose::diagnose(ex))?;
+    if is_report_elsewhere(ex, cfg) {
+        // (How long it took made nobody wait.)
+        return (found.category != Category::Performance).then(|| ApiVerdict {
+            category: Category::Api,
+            severity: Severity::Low,
+            owner: Owner::Unknown,
+            title: format!(
+                "Another company's service did not take a report: {} {}{} ({})",
+                ex.method,
+                ex.host(),
+                ex.path().split('?').next().unwrap_or("/"),
+                if ex.status == 0 { "no answer".into() } else { ex.status.to_string() }
+            ),
+            reason: "The page reports crashes, clicks or timings to this service, which is not on the app's own site: nothing on the \
+                     page depends on it. Its key or address may be out of date. If it is part of your app, name your hosts in \
+                     network.backend_hosts; to leave it out, add it to network.ignore_hosts."
+                .into(),
+            diagnosis: Default::default(),
+        });
+    }
     let shown = redact::clean(ex, cfg);
     let d = diagnose::diagnose(&shown);
     // (Judged by the call as it was; only worded without the values.)
@@ -696,6 +776,51 @@ mod tests {
         assert_ne!(got, port);
         assert!(got > port && u32::from(got) < u32::from(port) + 40);
         h.stop();
+    }
+
+    #[test]
+    fn a_report_to_another_company_is_told_from_a_call_of_the_app() {
+        let cfg = NetworkConfig::default();
+        let call = |page: &str, method: &str, url: &str| Exchange {
+            method: method.into(),
+            url: url.into(),
+            page: page.into(),
+            status: 401,
+            ..Default::default()
+        };
+        let shop = "https://www.shop.example/cart";
+        let report = call(shop, "POST", "https://telemetry.watcher.example/v1/submit?token=abc");
+        let v = classify(&report, &cfg).unwrap();
+        assert_eq!((v.severity, v.owner), (Severity::Low, Owner::Unknown));
+        assert!(v.title.starts_with("Another company's service") && !v.title.contains("token"), "{}", v.title);
+        // The app's own: on the page's site, by what `backend_hosts` says, or with a name that says nothing of reports.
+        for own in [
+            call(shop, "POST", "https://telemetry.shop.example/v1/submit"),
+            call(shop, "POST", "https://api.payments.example/v1/events"),
+            call("http://localhost:3000/", "POST", "https://api.shop.example/logs"),
+            call("http://localhost:3000/", "POST", "http://127.0.0.1:4000/metrics"),
+            call("", "POST", "https://telemetry.watcher.example/v1/submit"),
+        ] {
+            assert!(!is_report_elsewhere(&own, &cfg), "{} from {}", own.url, own.page);
+            assert_ne!(classify(&own, &cfg).unwrap().severity, Severity::Low, "{}", own.url);
+        }
+        let named = NetworkConfig { backend_hosts: vec!["watcher.example".into()], ..Default::default() };
+        assert!(!is_report_elsewhere(&report, &named));
+        // One that only took long made nobody wait.
+        assert!(classify(&Exchange { status: 200, duration_ms: 60_000, ..report }, &cfg).is_none());
+    }
+
+    #[test]
+    fn a_site_is_the_part_of_a_host_with_one_owner() {
+        for (a, b, same) in [
+            ("www.shop.example", "api.shop.example:8443", true),
+            ("www.shop.co.uk", "www.bank.co.uk", false),
+            ("me.github.io", "you.github.io", false),
+            ("localhost:3000", "127.0.0.1:4000", true),
+            ("localhost:3000", "shop.example", false),
+        ] {
+            assert_eq!(site(a) == site(b), same, "{a} and {b}");
+        }
     }
 
     #[test]

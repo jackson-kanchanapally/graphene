@@ -549,7 +549,7 @@ fn step(raw: &Value, scope: &Scope, rt: Option<&Live>) -> Result<Vec<Action>> {
                 Dir::Left => Dir::Right,
                 Dir::Right => Dir::Left,
             },
-            max: 40,
+            max: crate::flow::SCROLLS,
         },
         "assertVisible" => Action::AssertVisible { target: selector(&val)?, timeout: timeout.or(Some(CHECK_MS)) },
         "assertNotVisible" => Action::AssertNotVisible { target: selector(&val)?, timeout: timeout.or(Some(CHECK_MS)) },

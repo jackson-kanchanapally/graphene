@@ -1203,3 +1203,225 @@ fn maestro_web_tests_split_without_a_configuration() {
         assert_eq!(text.matches("▶ one").count(), times, "{more:?}: {text}");
     }
 }
+
+/// A web server for one test: what it answers to a path, and after how long.
+fn serve(answer: fn(&str) -> (String, u64)) -> String {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in server.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut buf = [0; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (body, ms) = answer(head.split(' ').nth(1).unwrap_or("/"));
+                std::thread::sleep(Duration::from_millis(ms));
+                let len = body.len();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n{body}"
+                );
+            });
+        }
+    });
+    address
+}
+
+const PAGE: &str = "<!doctype html><meta name=viewport content='width=device-width'><style>button{padding:14px}</style>";
+
+/// Runs these steps on a page, after `launch`.
+fn steps(dir: &Path, device: &str, address: &str, steps: &str) -> (i32, String) {
+    std::fs::write(dir.join("flows/one.yaml"), format!("name: One\nsteps:\n  - launch\n{steps}")).unwrap();
+    graphene(dir, &["run", "flows/one.yaml", "-d", device, "--app", address])
+}
+
+/// What a tap asked the server for is still on its way: a check right after it is about what the answer makes of the page.
+#[test]
+fn a_check_is_about_the_page_after_the_server_answered() {
+    let Some(dir) = page("answers", "") else { return };
+    let address = serve(|path| match path {
+        "/pay" => ("no".into(), 1500),
+        "/news" => (String::new(), 600_000),
+        p => {
+            let news = if p == "/news-page" { "fetch('/news');" } else { "" };
+            let page = "<title>Order</title><h1>Order</h1><button onclick=pay()>Pay</button><p id=said>All good</p>";
+            (
+                format!(
+                    "{PAGE}{page}<script>function pay() {{ {news} said.textContent = 'Paying…';
+                     fetch('/pay').then(() => said.textContent = 'Payment refused') }}</script>"
+                ),
+                0,
+            )
+        }
+    });
+    let run = |page: &str, more: &str| steps(&dir, "chrome", &(address.clone() + page), &format!("  - tap: Pay\n{more}"));
+    let (code, text) = run("/", "  - assert_not_visible: Payment refused\n");
+    assert!(code == 1 && text.contains("Payment refused"), "{text}");
+    let (code, text) = run("/", "  - assert_visible: Payment refused\n  - assert_not_visible: Paying…\n");
+    assert_eq!(code, 0, "{text}");
+    // What only shows until the answer comes is seen, and a call that is never answered is not waited for again and again.
+    let begun = std::time::Instant::now();
+    let checks = "  - assert_visible: Paying…\n".to_string() + &"  - assert_not_visible: Paid\n".repeat(4);
+    let (code, text) = run("/news-page", &checks);
+    assert_eq!(code, 0, "{text}");
+    assert!(begun.elapsed() < Duration::from_secs(45), "{:?}: {text}", begun.elapsed());
+}
+
+/// "The button next to Pot" is Pot's own, also when it is below the edge of the window and another card's is in view.
+#[test]
+fn a_button_next_to_something_is_the_one_of_the_same_card() {
+    let cards: String = ["Lamp", "Rug", "Mug", "Pot", "Clock"]
+        .iter()
+        .map(|n| {
+            let buy = if *n == "Rug" {
+                "<b>Sold out</b>".into()
+            } else {
+                format!("<button onclick=\"said.textContent='Added {n}'\">Add</button>")
+            };
+            format!("<div style='height:215px;border:1px solid;padding:10px'><h2>{n}</h2><p>Good</p>{buy}</div>")
+        })
+        .collect();
+    let html = format!(
+        "<style>button{{padding:14px}}</style><title>Shop</title><p id=said style='position:fixed;top:0;right:9px;background:#fff'>Nothing yet</p>{cards}"
+    );
+    let Some(dir) = page("cards", &html) else { return };
+    for device in ["chrome", "chrome-phone"] {
+        for n in ["Lamp", "Mug", "Pot", "Clock"] {
+            let own = format!("  - launch\n  - tap: {{ text: Add, next_to: {n} }}\n  - assert_visible: Added {n}\n");
+            std::fs::write(dir.join(format!("flows/{n}.yaml")), format!("name: {n}\nsteps:\n{own}")).unwrap();
+        }
+        let (code, text) = graphene(&dir, &["run", "flows/", "-d", device]);
+        assert_eq!(code, 0, "{device}: {text}");
+    }
+    // One that is sold out has none: nobody else's is pressed.
+    for f in ["Lamp", "Mug", "Pot", "Clock"] {
+        std::fs::remove_file(dir.join(format!("flows/{f}.yaml"))).unwrap();
+    }
+    let sold =
+        "name: Rug\ncontinue_on_failure: true\nsteps:\n  - launch\n  - tap: { text: Add, next_to: Rug }\n  - assert_visible: Nothing yet\n";
+    std::fs::write(dir.join("flows/rug.yaml"), sold).unwrap();
+    let (code, text) = graphene(&dir, &["run", "flows/rug.yaml", "-d", "chrome"]);
+    assert_eq!((code, text.matches('✗').count()), (1, 1), "{text}");
+}
+
+/// A check box is on or off, not both, however its label is written.
+#[test]
+fn on_and_off_are_told_apart_for_every_kind_of_check_box() {
+    let html = |on: &str, aria: &str| {
+        format!(
+            "<title>Settings</title><h1>Settings</h1><label><input type=checkbox {on}> Around it</label><br>
+             <input type=checkbox id=b {on}><label for=b>Tied to it</label><br>
+             <button role=switch aria-checked={aria} style=padding:14px>A switch</button><br>
+             <span id=n>Named elsewhere</span><button role=switch aria-checked={aria} aria-labelledby=n style='width:60px;height:40px'></button><br>
+             <div role=checkbox aria-checked={aria} tabindex=0 style=padding:14px>Home-made</div>"
+        )
+    };
+    for (on, aria) in [("checked", "true"), ("", "false")] {
+        let Some(dir) = page("checked", &html(on, aria)) else { return };
+        let name = ["Around it", "Tied to it", "A switch", "Named elsewhere", "Home-made"];
+        let all = |state: bool| -> String {
+            name.iter().map(|n| format!("  - assert_visible: {{ text: {n}, checked: {state}, timeout: 1s }}\n")).collect()
+        };
+        let write = |steps: &str| {
+            std::fs::write(dir.join("flows/c.yaml"), format!("name: C\ncontinue_on_failure: true\nsteps:\n  - launch\n{steps}")).unwrap()
+        };
+        write(&all(on == "checked"));
+        let (code, text) = graphene(&dir, &["run", "flows/c.yaml", "-d", "chrome"]);
+        assert_eq!(code, 0, "{on}: {text}");
+        write(&all(on != "checked"));
+        let (code, text) = graphene(&dir, &["run", "flows/c.yaml", "-d", "chrome"]);
+        assert_eq!((code, text.matches('✗').count()), (1, name.len()), "{on}: {text}");
+    }
+}
+
+/// Scrolling goes on while a list loads more, and into a list that scrolls by itself inside the page.
+#[test]
+fn scrolling_goes_on_while_a_list_loads_more_and_into_a_list_within() {
+    let Some(dir) = page("endless", "") else { return };
+    let address = serve(|path| {
+        match path {
+        "/more" => ("ok".into(), 1400),
+        // (One that keeps only the rows in view, as long lists do.)
+        "/within" => (
+            format!(
+                "{PAGE}<style>#v{{height:220px;overflow:auto}}#rows{{position:relative;height:4800px}}#rows p{{position:absolute;margin:0}}</style>
+                 <title>Files</title><h1>Files</h1><div id=v><div id=rows></div></div><p>The end</p><script>
+                 const draw = () => {{ rows.innerHTML = ''; const f = Math.floor(v.scrollTop / 40);
+                   for (let i = f; i < Math.min(120, f + 7); i++) rows.innerHTML += `<p style=top:${{i * 40}}px>File number ${{i + 1}}</p>` }};
+                 v.onscroll = draw; draw()</script>"
+            ),
+            0,
+        ),
+        _ => (
+            format!(
+                "{PAGE}<title>Feed</title><h1>Feed</h1><div id=rows></div><script>let k = 0, busy;
+                 const put = () => {{ for (let i = 0; i < 40; i++) rows.append(Object.assign(document.createElement('p'), {{ textContent: 'Story number ' + ++k }})); busy = false }};
+                 put(); onscroll = () => {{ if (!busy && k < 120 && innerHeight + scrollY > document.body.scrollHeight - 60) {{ busy = true; fetch('/more').then(put) }} }}</script>"
+            ),
+            0,
+        ),
+    }
+    });
+    for device in ["chrome", "chrome-phone"] {
+        for (page, row) in [("/", "Story number 113"), ("/within", "File number 63")] {
+            let (code, text) =
+                steps(&dir, device, &(address.clone() + page), &format!("  - scroll_to: {row}\n  - assert_visible: {row}\n"));
+            assert_eq!(code, 0, "{device} {page}: {text}");
+        }
+    }
+    // The end of a list is the end.
+    let (code, text) = steps(&dir, "chrome", &(address + "/within"), "  - scroll_to: File number 999\n");
+    assert!(code == 1 && text.contains("never appeared"), "{text}");
+}
+
+/// A misspelled key would be a check of something else, or of nothing.
+#[test]
+fn a_misspelled_key_stops_the_test_before_it_starts() {
+    let Some(dir) = page("keys", "<title>Shop</title><h1>Shop</h1><p>Lamp</p>") else { return };
+    let run = |steps: &str| {
+        std::fs::write(dir.join("flows/k.yaml"), format!("name: K\nsteps:\n  - launch\n{steps}")).unwrap();
+        graphene(&dir, &["run", "flows/k.yaml", "-d", "chrome"])
+    };
+    let (code, text) = run("  - assert_visible: { txt: Unicorn }\n");
+    assert!(code == 2 && text.contains("did you mean `text`?"), "{text}");
+    let (code, text) = run("  - assert_visible: { any: Unicorn, timeout: 1s }\n");
+    assert_eq!(code, 1, "{text}");
+    let (code, text) = run("  - assert_visible: { any: Lamp }\n");
+    assert_eq!(code, 0, "{text}");
+}
+
+/// An AI tool whose app was not running fixes that and starts again: no session holds the browser meanwhile.
+#[test]
+fn a_session_that_could_not_open_the_app_leaves_nothing_behind() {
+    use std::io::{BufRead, Write};
+    let Some(dir) = page("mcp-start", "") else { return };
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphene"));
+    cmd.arg("mcp").current_dir(&dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = cmd.stderr(std::process::Stdio::null()).spawn().unwrap();
+    let (mut to, from) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let (tx, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(from).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut call = |id: u32, tool: &str, args: serde_json::Value| {
+        let ask = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        writeln!(to, "{ask}").unwrap();
+        answers.recv_timeout(Duration::from_secs(60)).expect("an answer")
+    };
+    let start = |address: &str| serde_json::json!({"app": address, "device": "chrome", "name": "try"});
+    let said = call(1, "graphene_start", start(&format!("http://127.0.0.1:{port}")));
+    assert!(said.contains("nothing answers at") && said.contains("No session was started"), "{said}");
+    let said = call(2, "graphene_finish", serde_json::json!({}));
+    assert!(said.contains("no active session"), "{said}");
+    let address = serve(|_| (format!("{PAGE}<title>Shop</title><h1>Shop</h1><button>Pay</button>"), 0));
+    let said = call(3, "graphene_start", start(&address));
+    assert!(said.contains("Session started") && said.contains("Pay"), "{said}");
+    let said = call(4, "graphene_finish", serde_json::json!({}));
+    assert!(said.contains("Status: passed"), "{said}");
+    drop(to);
+    let _ = child.wait();
+}

@@ -513,7 +513,7 @@ fn rules() -> &'static Vec<Rule> {
             r(r"(?:search\s+for)\s+(.+)", |c| Some(Action::Input { target: None, text: unquote(&c[1]), clear: false, enter: true, secret: false, given: None })),
             r(r"scroll\s+(?:down\s+|up\s+)?(?:to|until)\s+(?:you\s+see\s+)?(.+?)(?:\s+(?:is\s+)?(?:visible|shown|appears))?", |c| {
                 let dir = if c[0].to_lowercase().contains(" up ") { Dir::Down } else { Dir::Up };
-                Some(Action::ScrollTo { target: selector(&c[1])?, dir, max: 12 })
+                Some(Action::ScrollTo { target: selector(&c[1])?, dir, max: crate::flow::SCROLLS })
             }),
             r(r"scroll\s+(up|down|left|right)(?:\s+(?:a bit|once|the (?:page|list|screen)))?", |c| Some(Action::Swipe(match c[1].to_lowercase().as_str() { "down" => Dir::Up, "up" => Dir::Down, "left" => Dir::Right, _ => Dir::Left }))),
             r(r"swipe\s+(up|down|left|right)(?:\s+on\s+(?:the\s+)?(?:screen|page))?", |c| Some(Action::Swipe(Dir::parse(&c[1]).ok()?))),

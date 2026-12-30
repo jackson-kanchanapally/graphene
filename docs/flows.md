@@ -53,9 +53,11 @@ Anywhere a step targets an element:
 | `{ point: "50%,80%" }` | screen coordinates (absolute or %). Only for what has no element: see [Fixed positions](#fixed-positions) |
 | `{ matches: "Order \\d+" }` | a regular expression that the whole text or description matches (`id_matches` for the id) |
 | `{ text: "Delete", right_of: { text: "Order 7" } }` | the nearest one `above`, `below`, `left_of` or `right_of` another element, or inside it (`child_of`). `left_of` and `right_of` are in the same row: `{ class: Button, left_of: { contains: "Remind me" } }` is the check box beside that text. The other element can be plain text, as a step takes it: `{ text: "$50", below: "Gift card" }` |
-| `{ any: "Add to cart", next_to: "Mug" }` | the one nearest to another element, such as the button of one row of a list |
+| `{ any: "Add to cart", next_to: "Mug" }` | the one in the same card or row as another element. A card without one (sold out) has none: the step fails, and the next card's button is not pressed |
 | `{ any: "Total", says: "$24.00" }` | an element with this value, in its own text or beside its name. `24` is the same as `$24.00`, and not the same as `$24.50`. When it has another value the error says which, and the issue is the app's |
 | `{ text: "Pay", enabled: true }` | only in that state: `enabled`, `checked`, `selected`, `focused` |
+
+Quotes match however they are written: `"It's here"` finds “It’s here”. A key graphene does not know (`txt` for `text`) stops the test before it starts, with the closest one that exists. So does a `timeout` that is no time.
 
 ## Steps
 
@@ -66,11 +68,11 @@ Anywhere a step targets an element:
 | install | `- install: app/build/app.apk` |
 | tap | `- tap: "Sign in"` |
 | long_press | `- long_press: { id: message }` |
-| input / type | `- type: "hello"` (the focused field, else the only field on the screen) · `- input: { into: "Email", text: "a@b.c", clear: true, enter: false }` · `secret: true` masks the text |
+| input / type | `- type: "hello"` (the focused field, else the only field on the screen) · `- input: { into: "Email", text: "a@b.c", clear: true, enter: false }` · `secret: true` masks the text. On an iPhone simulator, text no key has (`é`, `ß`, `नमस्ते`, 😀) is pasted, and the clipboard is put back; a physical iPhone can't take it |
 | keypad | `- keypad: "${APP_PIN}"` taps each key on an on-screen keypad (PIN pads, calculators). `- keypad: { keys: "${APP_PIN}", submit: true }` then taps the pad's submit key, the labelled key right of "0" (DONE, CHECK, PAY…) |
 | swipe | `- swipe: up` (finger direction) · `- swipe: { from: "50%,80%", to: "50%,20%", duration: 300 }` |
 | scroll | `- scroll: down` (content direction) |
-| scroll_to | `- scroll_to: "Privacy policy"` · `{ target: …, direction: down, max: 10 }` |
+| scroll_to | `- scroll_to: "Privacy policy"` · `{ target: …, direction: down, max: 40 }`. Goes on while a list loads more, and into lists that scroll by themselves inside the screen. `max` is how often it scrolls at the most |
 | back / home / enter | `- back` |
 | press | `- press: delete` · `tab` · `lock` · `volume up` (Android) |
 | wait | `- wait: 2s` · `- wait: 500ms` |

@@ -2,7 +2,7 @@
 //! functions over the hierarchy) so they run on every step.
 
 use crate::config::ChecksConfig;
-use crate::device::{Element, Platform};
+use crate::device::{Element, Platform, Rect};
 use crate::findings::{Category, Severity};
 
 #[derive(Debug, Clone)]
@@ -235,10 +235,18 @@ impl Checker {
             let backdrop = |e: &Element| name(e).trim().to_lowercase().starts_with("dismiss");
             let clickable: Vec<&&Element> =
                 vis.iter().filter(|e| e.clickable && e.enabled && !whole(e) && !backdrop(e) && e.class != "web.Option").collect();
+            // The rows of a list show through the glass of an iPhone's title bar and tab bar as they pass under it.
+            let bars: Vec<Rect> = vis
+                .iter()
+                .filter(|e| platform == Platform::Ios && e.class == "Group" && e.bounds.w() * 2 > screen.0 && e.bounds.h() <= 200)
+                .filter(|e| e.bounds.y1 < screen.1 * 14 / 100 || e.bounds.y2 > screen.1 * 86 / 100)
+                .map(|e| e.bounds)
+                .collect();
+            let under = |a: &Element, b: &Element| bars.iter().any(|r| r.contains(&a.bounds) || r.contains(&b.bounds));
             let mut pairs = vec![];
             for (i, a) in clickable.iter().enumerate() {
                 for b in clickable.iter().skip(i + 1) {
-                    if a.bounds.contains(&b.bounds) || b.bounds.contains(&a.bounds) {
+                    if a.bounds.contains(&b.bounds) || b.bounds.contains(&a.bounds) || under(a, b) {
                         continue;
                     }
                     let inter = a.bounds.intersection(&b.bounds);
@@ -283,6 +291,11 @@ impl Checker {
             for (i, a) in texts.iter().enumerate() {
                 for b in texts.iter().skip(i + 1) {
                     if a.bounds.contains(&b.bounds) || b.bounds.contains(&a.bounds) || a.text == b.text {
+                        continue;
+                    }
+                    // A label around its field, a line and a word of it: one text that is told twice.
+                    let (ta, tb) = (crate::ui::fold_ws(&a.text), crate::ui::fold_ws(&b.text));
+                    if ta.contains(&tb) || tb.contains(&ta) || under(a, b) {
                         continue;
                     }
                     // A row of a list that has scrolled under the (translucent) title bar.
@@ -450,7 +463,6 @@ fn sheet_grabber(e: &Element) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Rect;
 
     fn el(text: &str, b: Rect, clickable: bool) -> Element {
         Element { text: text.into(), class: "TextView".into(), bounds: b, clickable, enabled: true, ..Default::default() }
@@ -472,6 +484,31 @@ mod tests {
         assert!(titles.iter().any(|t| t.starts_with("Small touch target")), "{titles:?}");
         assert!(titles.iter().any(|t| t.starts_with("Unlabelled")), "{titles:?}");
         assert!(titles.iter().any(|t| t.starts_with("Content cut off")), "{titles:?}");
+    }
+
+    #[test]
+    fn a_label_around_its_field_and_a_row_under_a_glass_bar_do_not_overlap() {
+        let c = Checker::new(&ChecksConfig::default());
+        let r = |x1, y1, x2, y2| Rect { x1, y1, x2, y2 };
+        let overlaps = |els: &[Element], p: Platform| {
+            let all = c.analyze(els, (390, 844), 1.0, p, "com.x");
+            all.into_iter().filter(|i| i.title.starts_with("Overlapping")).map(|i| i.title).collect::<Vec<_>>()
+        };
+        // (The form's line is as high as its text, the label inside it a little higher.)
+        let form = [
+            el("User name Password Log in", r(8, 100, 380, 118), false),
+            el("User name", r(8, 98, 200, 122), false),
+            el("Password", r(200, 98, 380, 122), false),
+        ];
+        assert_eq!(overlaps(&form, Platform::Web), Vec::<String>::new());
+        let bar = Element { class: "Group".into(), ..el("Tab Bar", r(0, 761, 390, 844), false) };
+        let rows =
+            [bar, el("$22", r(20, 750, 60, 775), false), el("Add", r(300, 780, 344, 824), true), el("Cart", r(290, 765, 380, 819), true)];
+        assert_eq!(overlaps(&rows, Platform::Ios), Vec::<String>::new());
+        // Two texts that are drawn over each other still are.
+        let real = [el("Your balance", r(8, 100, 200, 124), false), el("Pay by card", r(20, 108, 210, 130), false)];
+        assert_eq!(overlaps(&real, Platform::Ios).len(), 1);
+        assert_eq!(overlaps(&real, Platform::Web).len(), 1);
     }
 
     #[test]

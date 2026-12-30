@@ -31,7 +31,7 @@ pub fn warm_up() {
             let Ok(bin) = helper() else { return };
             let mut png = std::io::Cursor::new(vec![]);
             if image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255])).write_to(&mut png, image::ImageFormat::Png).is_ok() {
-                let _ = run(&bin, png.get_ref(), &[]);
+                let _ = run(&bin, png.get_ref(), &["--warm"]);
             }
         });
     });
@@ -84,8 +84,21 @@ pub fn read_words(png: &[u8]) -> Result<Vec<(String, Rect)>> {
     lines(run(&helper()?, png, &["--fast"]))
 }
 
+/// The exit code of a helper that has given up: Vision did not answer.
+const GAVE_UP: i32 = 3;
+
+/// Has Vision hung in this run? Then it would again, for minutes each time.
+static STUCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_stuck() -> bool {
+    STUCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Every text line in a PNG screenshot with its bounds in pixels.
 pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
+    if is_stuck() {
+        bail!("macOS's text recognition does not answer (restart the computer if this goes on)");
+    }
     let bin = helper()?;
     // Vision sometimes fails outright when several processes read text at once (parallel runs), on the Neural
     // Engine ("e5rt … compute operation"): try again on the CPU, which has no such limit.
@@ -93,6 +106,10 @@ pub fn read_text(png: &[u8]) -> Result<Vec<(String, Rect)>> {
     let out = loop {
         tries += 1;
         match run(&bin, png, if tries > 1 { &["--cpu"] } else { &[] }) {
+            Ok(o) if o.status.code() == Some(GAVE_UP) => {
+                STUCK.store(true, std::sync::atomic::Ordering::Relaxed);
+                bail!("macOS's text recognition did not answer in 100 s");
+            }
             Ok(o) if !o.status.success() && tries < 3 => std::thread::sleep(std::time::Duration::from_millis(200 * tries)),
             o => break o,
         }
@@ -114,6 +131,16 @@ fn lines(out: std::io::Result<std::process::Output>) -> Result<Vec<(String, Rect
             (n.len() == 4 && !text.is_empty()).then(|| (text, Rect { x1: n[0], y1: n[1], x2: n[2], y2: n[3] }))
         })
         .collect())
+}
+
+/// Is a picture all of one colour, with nothing on it to read? Looks at points all over it.
+pub fn is_blank(png: &[u8]) -> bool {
+    let Ok(img) = image::load_from_memory(png).map(|i| i.to_rgb8()) else { return false };
+    let (w, h) = img.dimensions();
+    let first = img.get_pixel(0, 0);
+    // (Every third point, for thin letters.)
+    let mut all = (0..h).step_by(3).flat_map(|y| (y % 2..w).step_by(3).map(move |x| (x, y)));
+    all.all(|(x, y)| img.get_pixel(x, y).0.iter().zip(first.0).all(|(a, b)| a.abs_diff(b) < 8))
 }
 
 /// Where the submit key of a keypad is: the labelled key in the row of "0" (at `zero`), right of it. `row` is
@@ -246,5 +273,54 @@ mod tests {
         let keys = keypad_digits(&found);
         assert_eq!(keys.len(), 7, "only the recognised keys");
         assert_eq!(keys[&'7'], (235, 1994));
+    }
+
+    #[test]
+    fn an_empty_picture_has_nothing_to_read() {
+        let png = |img: &image::RgbImage| {
+            let mut out = std::io::Cursor::new(vec![]);
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let mut img = image::RgbImage::from_pixel(300, 200, image::Rgb([250, 250, 250]));
+        assert!(is_blank(&png(&img)));
+        // The bar of a letter, two pixels wide.
+        for y in 90..104 {
+            img.put_pixel(150, y, image::Rgb([20, 20, 20]));
+            img.put_pixel(151, y, image::Rgb([20, 20, 20]));
+        }
+        assert!(!is_blank(&png(&img)));
+        assert!(!is_blank(b"no picture"));
+    }
+
+    /// Vision can hang, and what hangs would stay after graphene has ended.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_helper_ends_with_the_one_that_started_it() {
+        let Ok(bin) = helper() else { return };
+        // A shell starts it, waiting for its picture, and is then killed.
+        let script = format!("exec 3<&0; '{}' --fast <&3 & echo $!; wait", bin.display());
+        let mut sh = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(sh.stdout.take().unwrap()), &mut line).unwrap();
+        let pid = line.trim().to_string();
+        let runs = || std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().unwrap().success();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(runs(), "waits for its picture");
+        // (Its input stays open: that is not what ends it.)
+        let open = sh.stdin.take();
+        sh.kill().unwrap();
+        let _ = sh.wait();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while runs() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!runs(), "ends when nobody is left to read for");
+        drop(open);
     }
 }

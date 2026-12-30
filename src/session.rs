@@ -308,6 +308,10 @@ pub struct Session {
     hung: Option<Duration>,
     /// The last tap, while nothing at all has come of it (see `tap_once_more`).
     unanswered: Option<Unanswered>,
+    /// When the last action that can change the screen was made, and what was on the screen before it (if that was read).
+    acted: Option<(Instant, Option<Vec<Element>>)>,
+    /// Calls that go on and on (a page waiting for news from its server): waited for once.
+    endless: std::collections::HashSet<String>,
     /// The screen's whole state before the tap being done.
     state_before: Option<u64>,
     /// A button tapped with no effect so far (see `check_quiet_tap`).
@@ -511,7 +515,8 @@ impl Session {
         };
         let checker = Checker::new(&cfg.checks);
         // Get exact text recognition ready for a PIN pad. (For flows, only when one of them has a PIN pad.)
-        if opts.mode != "flows" && std::env::var("GRAPHENE_OCR").map_or(true, |v| v != "0") {
+        // (A web page's keys are elements of the page.)
+        if opts.mode != "flows" && device.info().platform != Platform::Web && std::env::var("GRAPHENE_OCR").map_or(true, |v| v != "0") {
             device::ocr::warm_up();
         }
         Ok(Session {
@@ -535,6 +540,8 @@ impl Session {
             hung: None,
             launched: None,
             unanswered: None,
+            acted: None,
+            endless: Default::default(),
             state_before: None,
             quiet_tap: None,
             before_tap: None,
@@ -835,6 +842,39 @@ impl Session {
         Ok(last)
     }
 
+    /// Was this on the screen already before the last action?
+    fn was_shown(&mut self, sel: &Selector) -> bool {
+        let screen = self.screen_size().unwrap_or((i32::MAX, i32::MAX));
+        self.acted.as_ref().is_some_and(|(_, els)| {
+            els.as_ref().is_none_or(|els| ui::find(els, sel, screen).is_some() || ui::find_anywhere(els, sel).is_some())
+        })
+    }
+
+    /// Wait for the server to answer what the app has asked it since the last action, as far as the device can tell (web
+    /// pages can). `false`: there was nothing to wait for, and the screen is what it was.
+    fn wait_for_answers(&mut self, until: Instant) -> Result<bool> {
+        let Some(since) = self.acted.as_ref().map(|(t, _)| *t).filter(|_| self.is_web()) else { return Ok(false) };
+        let mut waited = false;
+        loop {
+            let open: Vec<String> = self.device.unanswered(since).into_iter().filter(|c| !self.endless.contains(c)).collect();
+            if open.is_empty() {
+                return Ok(waited);
+            }
+            waited = true;
+            let was = layout(&self.hierarchy()?);
+            while !util::stopping() && Instant::now() < until && self.device.unanswered(since).iter().any(|c| open.contains(c)) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if Instant::now() >= until {
+                self.endless.extend(self.device.unanswered(since));
+                self.invalidate();
+                return Ok(true);
+            }
+            // (What the page makes of the answer, which may be to ask for more.)
+            self.settle(Some(was))?;
+        }
+    }
+
     /// Does the app say that it is done with what it was doing (web pages can)? Never when `stable_ms` was raised: then
     /// it is waited for in full.
     fn at_rest(&mut self, els: &[Element]) -> bool {
@@ -876,14 +916,16 @@ impl Session {
         }
         let started = Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
-        let read_text = sel.text.is_some() || sel.any.is_some() || sel.contains.is_some() || sel.matches.is_some();
+        // (A picture shows the text of a check box, and not whether it is ticked.)
+        let state = [sel.enabled, sel.checked, sel.selected, sel.focused].iter().any(Option::is_some);
+        let read_text = !state && (sel.text.is_some() || sel.any.is_some() || sel.contains.is_some() || sel.matches.is_some());
         // Screens (fingerprints) already looked for the text in a screenshot.
         let mut read: Vec<u64> = vec![];
         // Digits on their own are only read by the recogniser that may have to load its model first.
         let digits = [&sel.text, &sel.any, &sel.contains, &sel.matches]
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| t.trim().chars().count() <= 2 && t.chars().any(|c| c.is_ascii_digit())));
-        let mut worth_waiting = digits;
+        let mut worth_waiting = digits && !web;
         // A read of the screen that fails now and then (the device is busy) is tried again.
         let mut misread = 0;
         // The read in progress: the screen it is of, and where its result arrives.
@@ -904,6 +946,7 @@ impl Session {
         };
         let before = self.known_key.as_ref().filter(|_| self.healable).and_then(|k| self.known.of(k)).cloned();
         let mut keyboard_up = true;
+        let (mut brought, mut told) = (0, false);
         // (Something may load for ever: then the check is made all the same.)
         let loaded = started + Duration::from_millis((timeout_ms / 2).min(10_000));
         loop {
@@ -987,6 +1030,16 @@ impl Session {
                     return Ok((Some(e.clone()), sel.touch_point(&e)));
                 }
             }
+            // Its button is below the edge of the screen: bring the rest of the card or row into view.
+            if touch && !web && found.is_none() && steady && brought < 2 && ui::belongs_elsewhere(&els, sel, screen) {
+                brought += 1;
+                let name = sel.next_to.as_ref().and_then(|n| ui::find(&els, n, screen)).map_or(0, |e| e.bounds.center().1);
+                if name > screen.1 / 3 {
+                    self.drag_list((name - screen.1 / 4).min(screen.1 * 6 / 10))?;
+                    self.settle(None)?;
+                    continue;
+                }
+            }
             if found.is_none() && self.tap_once_more(&els)? {
                 may_heal = self.healable && self.replaying.is_some() && self.cfg.flows.heal;
                 continue;
@@ -1013,7 +1066,8 @@ impl Session {
             match reading.as_ref().map(|(of, rx)| (*of, rx.try_recv())) {
                 Some((of, Ok(Ok(r)))) => {
                     // (A second, exact read of the same screen may follow: waited for only where this one saw nothing.)
-                    worth_waiting |= r.is_empty();
+                    // (Not for a web page, whose texts are elements, but for what is painted on a canvas.)
+                    worth_waiting |= r.is_empty() && !web;
                     // (What was read of a screen that has changed since is out of date.)
                     // (A part of the label of something that is known to be another element, as for what is found in the tree.)
                     let another = |e: &Element| {
@@ -1062,8 +1116,16 @@ impl Session {
                 }
             }
             // (A read of this very screen still in progress may yet find it.)
-            let pending =
-                worth_waiting && reading.as_ref().is_some_and(|(of, _)| *of == sig) && started.elapsed() < deadline - started + OCR_LOAD;
+            let pending = worth_waiting
+                && !device::ocr::is_stuck()
+                && reading.as_ref().is_some_and(|(of, _)| *of == sig)
+                && started.elapsed() < deadline - started + OCR_LOAD;
+            if pending && !told && Instant::now() >= deadline {
+                told = true;
+                self.log(
+                    "       (macOS is loading its text reader, to look for it in a picture of the screen: up to a minute the first time)",
+                );
+            }
             if Instant::now() >= deadline && !pending {
                 if !covered.is_empty() {
                     bail!("{} is covered by \"{}\" and stayed so for {timeout_ms} ms", sel.describe(), util::short(&covered, 60));
@@ -1076,6 +1138,9 @@ impl Session {
                     format!("{} {v}", Selector { says: None, enabled: None, checked: None, selected: None, ..sel.clone() }.describe())
                 });
                 let other = other.or_else(|| record::with_other_numbers(&els, sel, screen).map(|l| format!("\"{l}\"")));
+                if let Some(why) = ui::why_not(&els, sel, screen) {
+                    bail!("{}{NOT_FOUND_WITHIN}{timeout_ms} ms: {why}. Visible: {}", sel.describe(), visible(&els));
+                }
                 let near = if other.is_some() { vec![] } else { record::closest(&els, sel, screen) };
                 let near = match near.as_slice() {
                     [] if other.is_some() => format!(" {OTHER_VALUE}{}.", other.unwrap_or_default()),
@@ -1466,7 +1531,7 @@ impl Session {
         use std::sync::mpsc::RecvTimeoutError::Timeout;
         let (rx, mut last, mut told) = (self.start_reading()?, None, false);
         loop {
-            match rx.recv_timeout(if told { OCR_LOAD * 10 } else { Duration::from_secs(4) }) {
+            match rx.recv_timeout(if told { OCR_LOAD * 2 } else { Duration::from_secs(4) }) {
                 Ok(r) => last = Some(r),
                 Err(Timeout) if !told => {
                     told = true;
@@ -1487,6 +1552,9 @@ impl Session {
             bail!("text recognition is off (GRAPHENE_OCR=0)");
         }
         let png = self.device.screenshot()?;
+        if device::ocr::is_blank(&png) {
+            bail!("nothing is drawn on the screen");
+        }
         let scale = self.device.screenshot_scale().max(0.01);
         let element = move |(text, r): (String, Rect)| Element {
             text,
@@ -1734,6 +1802,46 @@ impl Session {
         self.device.swipe(from, to, 300)
     }
 
+    /// Scroll a list that is only a part of the screen.
+    fn swipe_in(&mut self, list: Rect, d: Dir) -> Result<()> {
+        let (w, h) = self.screen_size()?;
+        let r = Rect { x1: list.x1.max(0), y1: list.y1.max(0), x2: list.x2.min(w), y2: list.y2.min(h) };
+        let ((x, y), (dx, dy)) = (r.center(), (r.w() * 4 / 10, r.h() * 4 / 10));
+        let (from, to) = match d {
+            Dir::Up => ((x, y + dy), (x, y - dy)),
+            Dir::Down => ((x, y - dy), (x, y + dy)),
+            Dir::Left => ((x + dx, y), (x - dx, y)),
+            Dir::Right => ((x - dx, y), (x + dx, y)),
+        };
+        self.invalidate();
+        if self.device.drag(from, to)? { Ok(()) } else { self.device.swipe(from, to, 300) }
+    }
+
+    /// Wait for what a list loads when its end is reached: a moment, or for as long as something is on its way (up to
+    /// `until`). `false` when the screen stayed as it was in `before`.
+    fn more_comes(&mut self, before: &[Element], since: Instant, until: Instant) -> Result<bool> {
+        let brief = Instant::now() + MORE;
+        let before = ui::signature(before) + &texts(before);
+        loop {
+            std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms.min(150)));
+            self.invalidate();
+            let els = self.hierarchy()?;
+            if ui::signature(&els) + &texts(&els) != before {
+                self.settle(None)?;
+                return Ok(true);
+            }
+            let coming = els.iter().any(Element::is_loading) || self.device.unanswered(since).iter().any(|c| !self.endless.contains(c));
+            if Instant::now() >= until {
+                // (A call that never ends, such as one that waits for news, is not waited for again.)
+                self.endless.extend(self.device.unanswered(since));
+                return Ok(false);
+            }
+            if util::stopping() || !coming && Instant::now() >= brief {
+                return Ok(false);
+            }
+        }
+    }
+
     /// Execute the action itself. Returns the rect acted on (for annotation).
     fn exec(&mut self, a: &Action) -> Result<Option<Rect>> {
         let el_timeout = self.patience.unwrap_or(0).max(self.cfg.timeouts.element_ms);
@@ -1955,7 +2063,13 @@ impl Session {
                 // Is the list one that moves with the swipes made for a target whose place is known?
                 let mut glides = true;
                 // A screen on which nothing moves may have nothing on it yet: it gets the time other steps give it.
-                let (mut moved, deadline) = (false, Instant::now() + Duration::from_millis(el_timeout));
+                let (began, mut moved) = (Instant::now(), false);
+                let deadline = began + Duration::from_millis(el_timeout);
+                // A list whose end was reached may be about to load more. And when the screen goes no further, there are
+                // the lists inside it: those left to scroll, the largest one last, and the one being scrolled.
+                let mut rested = false;
+                let mut lists: Option<Vec<Element>> = None;
+                let mut inside: Option<Rect> = None;
                 while swipes <= *max {
                     let els = self.hierarchy()?;
                     if let Some(e) = ui::find(&els, target, screen) {
@@ -1984,7 +2098,7 @@ impl Session {
                         continue;
                     }
                     // Its place further down or up is known: go there in one go.
-                    if let Some(e) = ui::find_beyond(&els, target, screen).filter(|_| vertical && glides) {
+                    if let Some(e) = ui::find_beyond(&els, target, screen).filter(|_| vertical && glides && inside.is_none()) {
                         let y = e.bounds.center().1;
                         let after = if self.drag_exactly(y - screen.1 / 2)? {
                             self.hierarchy()?
@@ -1997,9 +2111,11 @@ impl Session {
                         glides = now.is_some_and(|e| (e.bounds.center().1 - y).abs() > 20);
                         continue;
                     }
-                    let before = ui::signature(&els) + &texts(&els);
+                    let before = in_sight(&els, screen);
                     let on = if matches!(dir, Dir::Up) { 1 } else { -1 };
-                    if back {
+                    if let Some(list) = inside {
+                        self.swipe_in(list, *dir)?;
+                    } else if back {
                         self.drag_list(-on * screen.1 * 3 / 10)?;
                     } else if !(vertical && self.drag_exactly(on * screen.1 * 6 / 10)?) {
                         self.swipe_dir(*dir)?;
@@ -2007,15 +2123,34 @@ impl Session {
                     let after = self.settle(Some(layout(&els)))?;
                     swipes += 1;
                     overshot |= !back && vertical && !rows_in_common(&els, &after, (top, bottom));
-                    if ui::signature(&after) + &texts(&after) == before {
+                    if in_sight(&after, screen) == before {
                         unchanged += 1;
+                        if unchanged >= 2 && moved && !rested {
+                            rested = true;
+                            if self.more_comes(&after, began, Instant::now() + Duration::from_millis(el_timeout))? {
+                                unchanged = 0;
+                            }
+                            continue;
+                        }
                         if unchanged >= 2 {
-                            let mut more = false;
+                            if lists.is_none() && !back {
+                                lists = Some(lists_in(&after, screen, vertical));
+                            }
+                            if let Some(list) = lists.as_mut().and_then(Vec::pop) {
+                                // (On a web page, one that is further up or down than what is in view.)
+                                let shown = if self.is_web() { self.device.reveal(&list)?.map(|r| r.bounds) } else { None };
+                                self.invalidate();
+                                inside = Some(shown.unwrap_or(list.bounds));
+                                (unchanged, rested) = (0, false);
+                                continue;
+                            }
+                            inside = None;
+                            let (mut more, all) = (false, ui::signature(&after) + &texts(&after));
                             while !moved && !more && Instant::now() < deadline {
                                 std::thread::sleep(Duration::from_millis(self.cfg.timeouts.poll_ms));
                                 self.invalidate();
                                 let now = self.hierarchy()?;
-                                more = ui::signature(&now) + &texts(&now) != before;
+                                more = ui::signature(&now) + &texts(&now) != all;
                             }
                             if more {
                                 (unchanged, swipes) = (0, 0);
@@ -2027,7 +2162,7 @@ impl Session {
                             (back, unchanged, swipes) = (true, 0, 0);
                         }
                     } else {
-                        moved = true;
+                        (moved, unchanged, rested) = (true, 0, false);
                     }
                 }
                 let els = self.hierarchy()?;
@@ -2035,7 +2170,8 @@ impl Session {
                     return Ok(Some(e.bounds));
                 }
                 let there = self.on_screen(&els, screen);
-                bail!("scrolled but {}{NEVER_APPEARED}{there}{}", target.describe(), self.after_unanswered())
+                let limit = if swipes > *max { format!(" (It stopped after {max} swipes: `max` allows more.)") } else { String::new() };
+                bail!("scrolled but {}{NEVER_APPEARED}{there}{}{limit}", target.describe(), self.after_unanswered())
             }
             Action::Press(Key::Reload) if !self.is_web() => self.swipe_dir(Dir::Down).map(|_| None),
             Action::Press(k) => self.device.press(*k).map(|_| None),
@@ -2048,12 +2184,19 @@ impl Session {
                 Ok(None)
             }
             Action::WaitFor { target, timeout } | Action::AssertVisible { target, timeout } => {
-                let (el, _) = self.resolve(target, timeout.unwrap_or(el_timeout), false)?;
+                let patience = timeout.unwrap_or(el_timeout);
+                let until = Instant::now() + Duration::from_millis(patience);
+                let (mut el, _) = self.resolve(target, patience, false)?;
+                // (What was there before the last action says nothing of what came of it, until the server has answered.)
+                if self.was_shown(target) && self.wait_for_answers(until)? {
+                    (el, _) = self.resolve(target, patience, false)?;
+                }
                 Ok(el.map(|e| e.bounds))
             }
             Action::AssertNotVisible { target, timeout } => {
                 let screen = self.screen_size()?;
                 let deadline = Instant::now() + Duration::from_millis(timeout.unwrap_or(el_timeout));
+                let (mut waited, mut still) = (false, "still ");
                 loop {
                     self.invalidate();
                     let els = self.hierarchy()?;
@@ -2062,6 +2205,14 @@ impl Session {
                     match ui::find(&els, target, screen).or(below.filter(|e| e.bounds.x2 > device::web::COVERED)) {
                         // (A screen of which nothing can be read, as while the app is busy, does not show that it is gone.)
                         None if Instant::now() < deadline && ui::interesting(&els, screen).is_empty() => {}
+                        // (An error the server is about to answer with is not on the screen yet.)
+                        None if !waited => {
+                            waited = true;
+                            if !self.wait_for_answers(deadline)? {
+                                return Ok(None);
+                            }
+                            still = "";
+                        }
                         None => return Ok(None),
                         Some(e) if Instant::now() >= deadline => {
                             let r = e.bounds;
@@ -2073,7 +2224,7 @@ impl Session {
                                 .map(|e| format!("\"{}\"", util::short(&e.text, 60)))
                                 .collect();
                             bail!(
-                                "{} is still visible (at [{},{}][{},{}]). Visible: {}",
+                                "{} is {still}visible (at [{},{}][{},{}]). Visible: {}",
                                 target.describe(),
                                 r.x1,
                                 r.y1,
@@ -2331,6 +2482,9 @@ impl Session {
         // What the screen looked like before, if it was read recently: tells settle() whether the action did anything.
         let before = self.cache.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_millis(2000)).map(|(_, els)| layout(els));
         if action.mutates() {
+            let opens = matches!(*action, Action::Launch { .. } | Action::OpenLink(_));
+            let shown = if opens { Some(vec![]) } else { self.cache.as_ref().map(|(_, els)| els.clone()) };
+            self.acted = Some((t0, shown));
             self.check_quiet_tap(false);
             self.invalidate();
         }
@@ -3127,7 +3281,8 @@ impl Session {
         // Figma could not be read, or the step is on another screen: the test's setup, not the app.
         let unread = err.contains(DESIGN_UNREAD);
         let elsewhere = err.contains(NOT_THE_DESIGN);
-        let owner = if unread || elsewhere {
+        let untyped = err.contains(device::CANT_TYPE);
+        let owner = if unread || elsewhere || untyped {
             Owner::Unknown
         } else if backend.is_some() {
             Owner::Backend
@@ -3142,6 +3297,8 @@ impl Session {
         if unread {
             description
                 .push_str("\n\ngraphene could not read the design from Figma, so the screen was not compared: not a problem of the app.");
+        } else if untyped {
+            description.push_str("\n\nThis is a limit of graphene, not a problem of the app: the text was never typed.");
         } else if elsewhere {
             description.push_str(
                 "\n\nEither the step is on another screen than the design (or links to another frame), or the app shows \
@@ -3898,7 +4055,9 @@ impl Session {
             }
             let exs: Vec<Exchange> = self.net.all();
             // Without the calls of other companies' SDKs and of the system (network.ignore_hosts).
-            let own: Vec<Exchange> = exs.iter().filter(|e| network::is_relevant(e, &self.cfg.network)).cloned().collect();
+            // (The key of a page for such a service is public: every visitor gets it.)
+            let ours = |e: &&Exchange| network::is_relevant(e, &self.cfg.network) && !network::is_report_elsewhere(e, &self.cfg.network);
+            let own: Vec<Exchange> = exs.iter().filter(ours).cloned().collect();
             let mut hosts: Vec<(&str, &Exchange)> = vec![];
             for e in crate::security::plain_http(&own) {
                 if !hosts.iter().any(|(h, _)| *h == e.host()) {
@@ -4373,6 +4532,27 @@ fn rows_in_common(before: &[Element], after: &[Element], area: (i32, i32)) -> bo
     };
     !rows(before).is_disjoint(&rows(after))
 }
+
+/// The lists that are only a part of the screen and can be scrolled for themselves, the largest one last.
+fn lists_in(els: &[Element], screen: (i32, i32), vertical: bool) -> Vec<Element> {
+    // (Where a swipe over the screen begins and ends: a list that is there has been scrolled by it.)
+    let (w, h) = screen;
+    let ends = if vertical { [(w / 2, h * 22 / 100), (w / 2, h * 82 / 100)] } else { [(w * 2 / 10, h / 2), (w * 8 / 10, h / 2)] };
+    let part = |b: &Rect| b.w() > 40 && b.h() > 40 && !ends.iter().all(|(x, y)| (b.x1..b.x2).contains(x) && (b.y1..b.y2).contains(y));
+    let mut lists: Vec<Element> = els.iter().filter(|e| e.scrollable && part(&e.bounds)).cloned().collect();
+    lists.sort_by_key(|e| e.bounds.area());
+    lists.drain(..lists.len().saturating_sub(5));
+    lists
+}
+
+/// What is in view, to tell whether a swipe moved it. (A web page lists what is further down as well.)
+fn in_sight(els: &[Element], screen: (i32, i32)) -> String {
+    let shown: Vec<Element> = els.iter().filter(|e| ui::in_view(e, screen)).cloned().collect();
+    ui::signature(&shown) + &texts(&shown)
+}
+
+/// How long a list that was scrolled to its end gets to show more, when nothing says that more is coming.
+const MORE: Duration = Duration::from_millis(1200);
 
 /// How long a screen stays the same, at the least, before the app is asked whether it is done.
 const BRIEFLY: Duration = Duration::from_millis(100);

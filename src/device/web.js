@@ -1,5 +1,5 @@
 // What is on a web page, as a list of elements like those of a phone's screen. Evaluated in each frame by web.rs.
-// Returns rows of [text, id, desc, class, x1, y1, x2, y2, flags, depth, checked] in CSS pixels of the frame.
+// Returns rows of [text, id, desc, class, x1, y1, x2, y2, flags, depth, checked, joins] in CSS pixels of the frame.
 (() => {
   const KEY = '__graphene';
   if (!window[KEY]) Object.defineProperty(window, KEY, { value: {}, enumerable: false, configurable: true });
@@ -156,6 +156,8 @@
     return false;
   };
 
+  // How deep the innermost element is that holds both what is listed next and what was listed before it.
+  let joins = 0;
   const add = (el, node, cls, text, desc, raw, s, flags, checked) => {
     if (out.length >= MAX) return false;
     let r = cut(raw, s.clip);
@@ -167,7 +169,8 @@
       r = { x1: r.x1 - ASIDE, y1: r.y1, x2: r.x2 - ASIDE, y2: r.y2 };
     }
     out.push([text, cls === 'web.BrokenImage' ? el.currentSrc.replace(/^\w+:\/\/[^/]*/, '').split(/[?#]/)[0] : node === el ? idOf(el) : '', desc, cls, Math.round(r.x1), Math.round(r.y1), Math.round(r.x2), Math.round(r.y2),
-      flags | (s.inner ? IN_SCROLL : 0), s.depth, checked === undefined ? null : checked]);
+      flags | (s.inner ? IN_SCROLL : 0), s.depth, checked === undefined ? null : checked, Math.min(joins, s.depth)]);
+    joins = Infinity;
     nodes.push(node);
     return true;
   };
@@ -202,6 +205,7 @@
         watch(doc);
         const dx = raw.x1 + el.clientLeft, dy = raw.y1 + el.clientTop;
         const clip = cut(raw, s.clip);
+        joins = Math.min(joins, s.depth);
         if (!empty(clip)) walk(doc.documentElement, { ...s, doc, dx, dy, clip, scroll: true, inner: true, depth: s.depth + 1 });
       }
       return;
@@ -298,12 +302,13 @@
       }
       if (direct) {
         for (const c of el.querySelectorAll('a[href],button,input,select,textarea,[role],[onclick],img,svg')) {
-          if (!c.parentElement.closest('a[href],button') || c.parentElement.closest('a[href],button') === el) walk(c, inner);
+          if (!c.parentElement.closest('a[href],button') || c.parentElement.closest('a[href],button') === el) { joins = Math.min(joins, s.depth); walk(c, inner); }
         }
         return;
       }
     }
     for (const n of kids(el)) {
+      joins = Math.min(joins, s.depth);
       if (n.nodeType === 1) walk(n, inner);
       else if (n.nodeType === 3 && !hidden && n.data.trim() && !line) {
         const text = clean(n.data);

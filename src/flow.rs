@@ -20,6 +20,9 @@ use crate::device::Key;
 use crate::term::Paint;
 use crate::ui::Selector;
 
+/// How often `scroll_to` scrolls at the most, unless the step says otherwise. (It stops earlier at the end of the list.)
+pub const SCROLLS: usize = 40;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
     Up,
@@ -587,14 +590,27 @@ pub fn get_bool(v: &Value, k: &str) -> Option<bool> {
     get(v, k).and_then(Value::as_bool)
 }
 
-fn target_of(v: &Value) -> Result<Selector> {
+/// What any step can have besides its own keys: see [`parse_steps`]. (`timeout`: only some wait, and it does no harm.)
+const EVERY_STEP: [&str; 3] = ["optional", "label", "timeout"];
+
+/// Refuse what a step does not know, rather than do something else than what is meant.
+fn only(v: &Value, known: &[&str]) -> Result<()> {
+    crate::ui::only_keys(v, &[known, &EVERY_STEP].concat())
+}
+
+/// The element of a step, which has `own` keys besides.
+fn target_of(v: &Value, own: &[&str]) -> Result<Selector> {
     // Either the value itself is a selector, or it nests one under target/into/element.
-    for k in ["target", "into", "element", "on"] {
+    const NESTED: [&str; 4] = ["target", "into", "element", "on"];
+    for k in NESTED {
         if let Some(t) = get(v, k) {
+            only(v, &[own, &NESTED].concat())?;
             return Selector::from_yaml(t);
         }
     }
-    Selector::from_yaml(v)
+    let Value::Mapping(m) = v else { return Selector::from_yaml(v) };
+    let of_step = |k: &Value| k.as_str().is_some_and(|k| own.contains(&k) || EVERY_STEP.contains(&k));
+    Selector::from_yaml(&Value::Mapping(m.iter().filter(|(k, _)| !of_step(k)).map(|(k, v)| (k.clone(), v.clone())).collect()))
 }
 
 /// Expand `${VAR}` in every string of a YAML value.
@@ -623,6 +639,16 @@ pub fn select(from: Selector, option: &str) -> Action {
     Action::Block(Box::new(Block { steps: vec![Action::Tap(from), Action::Tap(Selector::any(option))], label, ..Default::default() }))
 }
 
+/// What stands beside a step, on a line of its own: only what says something of the whole step.
+fn beside_step(step: &Value) -> Result<()> {
+    let extra = step.as_mapping().into_iter().flat_map(|m| m.keys().skip(1)).filter_map(Value::as_str);
+    let step = step.as_mapping().and_then(|m| m.keys().next()).and_then(Value::as_str).unwrap_or_default();
+    if let Some(k) = extra.into_iter().find(|k| !["optional", "label"].contains(k)) {
+        bail!("`{k}` beside `{step}` means nothing: indent it under `{step}:` (or start a step of its own with `- {k}`)");
+    }
+    Ok(())
+}
+
 pub fn parse_step(step: &Value) -> Result<Action> {
     let (key, val) = match step {
         Value::String(s) => (s.trim().to_string(), Value::Null),
@@ -632,8 +658,32 @@ pub fn parse_step(step: &Value) -> Result<Action> {
         }
         o => bail!("invalid step: {o:?}"),
     };
+    beside_step(step)?;
     let key = key.to_ascii_lowercase().replace([' ', '-'], "_");
-    let timeout = get(&val, "timeout").and_then(parse_ms);
+    let timeout = get(&val, "timeout").map(|t| parse_ms(t).context("`timeout` is a time: 5s, 500ms")).transpose()?;
+    // (Steps with an element check theirs in `target_of`; `permissions` and `arguments` take any name.)
+    let known: Option<&[&str]> = match key.as_str() {
+        "launch" | "launch_app" | "open_app" | "start" => Some(&["clear_state", "app", "arguments"]),
+        "select" | "choose" | "select_option" => Some(&["option", "value", "text", "from", "in", "target", "field"]),
+        "input" | "type" | "enter_text" | "fill" => {
+            Some(&["text", "value", "into", "target", "field", "element", "clear", "enter", "secret"])
+        }
+        "keypad" | "pin" | "enter_pin" | "tap_keys" => Some(&["keys", "text", "submit"]),
+        "location" => Some(&["latitude", "longitude"]),
+        "swipe" | "drag" => Some(&["direction", "from", "to", "duration"]),
+        "scroll" => Some(&["direction"]),
+        "compare_screenshot" | "assert_screenshot" => Some(&["path", "crop", "least"]),
+        "expect_api" | "assert_api" => Some(&["url_contains", "url", "method", "status"]),
+        "network" => Some(&["answer", "status", "body", "file", "fail", "latency", "kbps"]),
+        "device" | "device_settings" | "settings" => Some(&["appearance", "text_size", "orientation"]),
+        "match_design" | "compare_design" => {
+            Some(&["figma", "light", "dark", "ignore", "ignore_layers", "tolerance", "strict", "colour_tolerance"])
+        }
+        _ => None,
+    };
+    if let Some(known) = known {
+        only(&val, known)?;
+    }
     Ok(match key.as_str() {
         "launch" | "launch_app" | "open_app" | "start" => {
             let launch = Action::Launch { clear_state: get_bool(&val, "clear_state").or(val.as_bool()).unwrap_or(false) };
@@ -651,9 +701,9 @@ pub fn parse_step(step: &Value) -> Result<Action> {
         }
         "stop" | "stop_app" | "kill" | "close_app" => Action::Stop,
         "install" => Action::Install(val.as_str().context("install needs a path")?.into()),
-        "tap" | "click" | "press_on" => Action::Tap(target_of(&val)?),
-        "long_press" | "longpress" => Action::LongPress(target_of(&val)?),
-        "hover" | "hover_over" => Action::Hover(target_of(&val)?),
+        "tap" | "click" | "press_on" => Action::Tap(target_of(&val, &[])?),
+        "long_press" | "longpress" => Action::LongPress(target_of(&val, &[])?),
+        "hover" | "hover_over" => Action::Hover(target_of(&val, &[])?),
         "select" | "choose" | "select_option" => {
             let option = ["option", "value", "text"].iter().find_map(|k| get_str(&val, k));
             let from = ["from", "in", "target", "field"].iter().find_map(|k| get(&val, k));
@@ -688,7 +738,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
             },
             submit: get_bool(&val, "submit").unwrap_or(false),
         },
-        "double_tap" => Action::MultiTap { target: target_of(&val)?, times: 2, delay: 100 },
+        "double_tap" => Action::MultiTap { target: target_of(&val, &[])?, times: 2, delay: 100 },
         "hide_keyboard" => Action::HideKeyboard,
         "erase_text" => Action::EraseText(val.as_u64().unwrap_or(50) as usize),
         "wait_still" | "wait_for_animation" => Action::WaitStill(timeout.or_else(|| parse_ms(&val)).unwrap_or(15_000)),
@@ -724,17 +774,17 @@ pub fn parse_step(step: &Value) -> Result<Action> {
                 }
             }
         },
-        "scroll" => match &val {
+        "scroll" => match val.as_str().map(str::to_string).or_else(|| get_str(&val, "direction")) {
             // "scroll: down" = scroll content down = finger swipes up.
-            Value::String(s) => Action::Swipe(match Dir::parse(s)? {
+            Some(s) => Action::Swipe(match Dir::parse(&s)? {
                 Dir::Down => Dir::Up,
                 Dir::Up => Dir::Down,
                 d => d,
             }),
-            _ => Action::Swipe(Dir::Up),
+            None => Action::Swipe(Dir::Up),
         },
         "scroll_to" | "scroll_until_visible" => Action::ScrollTo {
-            target: target_of(&val)?,
+            target: target_of(&val, &["direction", "max"])?,
             dir: get_str(&val, "direction")
                 .map(|d| Dir::parse(&d))
                 .transpose()?
@@ -744,7 +794,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
                     x => x,
                 })
                 .unwrap_or(Dir::Up),
-            max: get(&val, "max").and_then(Value::as_u64).unwrap_or(10) as usize,
+            max: get(&val, "max").and_then(Value::as_u64).map_or(SCROLLS, |n| n as usize),
         },
         "back" => Action::Press(Key::Back),
         "home" => Action::Press(Key::Home),
@@ -759,9 +809,11 @@ pub fn parse_step(step: &Value) -> Result<Action> {
         },
         "match_design" | "compare_design" => Action::MatchDesign(Box::new(crate::design::Step::from_yaml(&val)?)),
         "wait" | "sleep" | "pause" => Action::Wait(parse_ms(&val).unwrap_or(1000)),
-        "wait_for" | "wait_until_visible" => Action::WaitFor { target: target_of(&val)?, timeout },
-        "assert_visible" | "assert" | "see" | "expect_visible" | "verify" => Action::AssertVisible { target: target_of(&val)?, timeout },
-        "assert_not_visible" | "dont_see" | "expect_not_visible" => Action::AssertNotVisible { target: target_of(&val)?, timeout },
+        "wait_for" | "wait_until_visible" => Action::WaitFor { target: target_of(&val, &[])?, timeout },
+        "assert_visible" | "assert" | "see" | "expect_visible" | "verify" => {
+            Action::AssertVisible { target: target_of(&val, &[])?, timeout }
+        }
+        "assert_not_visible" | "dont_see" | "expect_not_visible" => Action::AssertNotVisible { target: target_of(&val, &[])?, timeout },
         "screenshot" | "capture" => Action::Screenshot(val.as_str().map(str::to_string)),
         "open_link" | "deeplink" | "deep_link" | "open_url" => Action::OpenLink(val.as_str().context("open_link needs a URL")?.into()),
         "expect_api" | "assert_api" => Action::ExpectApi {
@@ -770,7 +822,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
                 .or_else(|| val.as_str().map(str::to_string))
                 .context("expect_api needs `url_contains`")?,
             method: get_str(&val, "method").map(|m| m.to_uppercase()),
-            status: get(&val, "status").and_then(Value::as_u64).map(|s| s as u16),
+            status: get_str(&val, "status").map(|s| s.trim().parse().context("`status` is a number: 200")).transpose()?,
             timeout,
         },
         "check_ui" | "check" | "assert_no_ui_issues" => Action::CheckUi,
@@ -902,7 +954,10 @@ fn parse_steps(list: &[Value], at: &Place) -> Result<Vec<Action>> {
                 *given = Some(text).filter(|t| t.contains("${"));
             }
         }
-        let (optional, label) = (get_bool(s, "optional").unwrap_or(false), get_str(s, "label"));
+        // (Beside the step, or inside its braces.)
+        let inside = s.as_mapping().and_then(|m| m.values().next()).filter(|v| v.is_mapping()).unwrap_or(&Value::Null);
+        let optional = get_bool(s, "optional").or_else(|| get_bool(inside, "optional")).unwrap_or(false);
+        let label = get_str(s, "label").or_else(|| get_str(inside, "label"));
         if optional || label.is_some() {
             action = Action::Block(Box::new(Block { steps: vec![action], optional, label, ..Default::default() }));
         }
@@ -955,7 +1010,21 @@ fn parse_block(step: &Value, at: &Place) -> Result<Option<Action>> {
     };
     let needed = || list("steps")?.context("`steps` is needed");
     let times = || get(val, "times").and_then(Value::as_u64).map(|n| n as u32);
-    let block = match key.to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+    const CONDS: [&str; 3] = ["visible", "not_visible", "platform"];
+    let kind = key.to_ascii_lowercase().replace([' ', '-'], "_");
+    let known: &[&str] = match kind.as_str() {
+        "if" | "when" => &[CONDS[0], CONDS[1], CONDS[2], "steps", "else"],
+        "repeat" => &["while", "times", "steps"],
+        "retry" => &["times", "steps"],
+        "run" | "run_flow" => &["file", "env"],
+        _ => return Ok(None),
+    };
+    only(val, known)?;
+    beside_step(step)?;
+    if let Some(w) = get(val, "while") {
+        crate::ui::only_keys(w, &CONDS)?;
+    }
+    let block = match kind.as_str() {
         "if" | "when" => Block { when: conds(val)?, steps: needed()?, otherwise: list("else")?.unwrap_or_default(), ..Default::default() },
         "repeat" => {
             let whilst = get(val, "while").map(conds).transpose()?.unwrap_or_default();
@@ -1698,5 +1767,50 @@ steps:
     #[test]
     fn rejects_unknown() {
         assert!(parse_flow("steps:\n  - fly: away\n", None).is_err());
+    }
+
+    #[test]
+    fn a_key_that_means_nothing_is_refused() {
+        let err = |step: &str| {
+            let flow = format!("steps:\n  - {step}\n");
+            format!("{:#}", parse_flow(&flow, None).map(|f| f.steps.len()).expect_err(step))
+        };
+        // Ignored, each of these would be a check that always passes, or a tap on anything at all.
+        assert!(err("assert_visible: { txt: Welcome }").contains("unknown key `txt`, did you mean `text`?"));
+        assert!(err("tap: { txt: Welcome, enabled: true }").contains("`txt`"));
+        assert!(err("tap: { text: Add, nextto: Mug }").contains("did you mean `next_to`?"));
+        assert!(err("tap: { text: Add, next_to: { txt: Mug } }").contains("`txt`"));
+        assert!(err("assert_visible: {}").contains("say which element"));
+        assert!(err("assert_visible: { timeout: 5s }").contains("say which element"));
+        assert!(err("wait_for: { target: Home, timout: 5s }").contains("did you mean `timeout`?"));
+        assert!(err("assert_visible: { text: Home, timeout: soon }").contains("`timeout` is a time"));
+        assert!(err("input: { into: Email, text: a, entr: true }").contains("did you mean `enter`?"));
+        assert!(err("expect_api: { url_contains: /pay, stauts: 200 }").contains("did you mean `status`?"));
+        assert!(err("expect_api: { url_contains: /pay, status: ok }").contains("`status` is a number"));
+        assert!(err("assert_visible: Home\n    timeout: 5s").contains("indent it under `assert_visible:`"));
+        assert!(err("if: { visibel: Home, steps: [back] }").contains("did you mean `visible`?"));
+        assert!(err("repeat: { while: { visibel: More }, steps: [back] }").contains("did you mean `visible`?"));
+        // What the docs show, and what goes with a step.
+        let steps = [
+            "tap: { any: Add to cart, next_to: Mug }",
+            "assert_visible: { any: Total, says: $24.00 }",
+            "assert_visible: { target: { id: home }, timeout: 2s }",
+            "scroll_to: { target: Terms, direction: down, max: 3 }",
+            "scroll_to: { text: Terms, max: 3 }",
+            "scroll: { direction: up }",
+            "expect_api: { url: /pay, status: \"201\" }",
+            "tap: { text: Skip, optional: true }",
+            "tap: Skip\n    optional: true\n    label: Skip the tour",
+        ];
+        for s in steps {
+            parse_flow(&format!("steps:\n  - {s}\n"), None).unwrap_or_else(|e| panic!("{s}: {e:#}"));
+        }
+        let flow = parse_flow("steps:\n  - tap: { text: Skip, optional: true }\n  - scroll: { direction: up }\n", None).unwrap();
+        assert!(matches!(&flow.steps[0], Action::Block(b) if b.optional), "optional inside the braces counts too");
+        assert!(matches!(flow.steps[1], Action::Swipe(Dir::Down)));
+        let Action::Tap(sel) = &parse_flow("steps: [{ tap: { any: Add, next_to: Mug } }]", None).unwrap().steps[0].clone() else {
+            panic!()
+        };
+        assert_eq!(sel.any.as_deref(), Some("Add"));
     }
 }

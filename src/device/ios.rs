@@ -24,6 +24,11 @@ fn prefs_file(data_copy: &std::path::Path) -> std::path::PathBuf {
     p.into()
 }
 
+/// Where an app's own settings (UserDefaults) are in its data folder, or in a copy of that.
+fn settings_file(data: &std::path::Path, app: &str) -> std::path::PathBuf {
+    data.join("Library/Preferences").join(format!("{app}.plist"))
+}
+
 /// The app's keychain items saved next to a copy of its data (SQL for the simulator's keychain database).
 fn keychain_file(data_copy: &std::path::Path) -> std::path::PathBuf {
     let mut p = data_copy.as_os_str().to_owned();
@@ -127,6 +132,23 @@ fn idb_command() -> Command {
 const IDB_SERVER: &str = include_str!("idb_server.py");
 
 /// An idb error that means its companion lost the simulator (it restarted since the companion started).
+/// Where to allow the paste, when iOS asks whether the app may ("… would like to paste from “CoreSimulatorBridge”", in
+/// whatever language): the last button.
+fn paste_question(els: &[Element]) -> Option<(i32, i32)> {
+    els.iter().find(|e| e.class == "StaticText" && e.text.contains("CoreSimulatorBridge"))?;
+    els.iter().rfind(|e| e.class == "Button").map(|e| e.bounds.center())
+}
+
+/// Does simctl say, asked for an app's folder, that there is no such app? (Its words for "no such file".)
+fn not_installed(err: &str) -> bool {
+    err.contains("NSPOSIXErrorDomain, code=2") || err.contains("No such file or directory")
+}
+
+/// Does idb have a key for it?
+fn typed_by_key(c: char) -> bool {
+    c == '\n' || matches!(c, ' '..='~')
+}
+
 fn stale_companion(err: &str) -> bool {
     err.contains("has been invalidated") || err.contains("Failed to connect to companion")
 }
@@ -436,6 +458,80 @@ impl Ios {
         Ok(Some(p))
     }
 
+    /// Put a text on the simulator's clipboard.
+    fn clipboard(&self, text: &str) -> Result<()> {
+        use std::io::Write;
+        // (Without a language, the text would be read as something else than UTF-8.)
+        let mut c = Command::new("xcrun")
+            .args(["simctl", "pbcopy", &self.info.id])
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to run xcrun simctl")?;
+        if let Some(mut to) = c.stdin.take() {
+            to.write_all(text.as_bytes())?;
+        }
+        if !c.wait()?.success() {
+            bail!("{} it: the simulator's clipboard can't be written", super::CANT_TYPE);
+        }
+        Ok(())
+    }
+
+    /// Paste what is on the clipboard into the field that has the focus, and wait until it is in.
+    fn paste(&mut self) -> Result<()> {
+        let was = self.idb(&["ui", "describe-all", "--json"])?;
+        // (Only the long-lived idb process knows this command. It runs since the line before.)
+        if !matches!(self.idb_server, Some(Some(_))) {
+            bail!("idb's own Python was not found");
+        }
+        self.idb(&["graphene-paste"])?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut asked = false;
+        while std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let now = self.idb(&["ui", "describe-all", "--json"])?;
+            match paste_question(&parse_describe_all(&now)?) {
+                Some((x, y)) if !asked => {
+                    self.tap(x, y)?;
+                    asked = true;
+                }
+                Some(_) => {}
+                None if now != was => return Ok(()),
+                None => {}
+            }
+        }
+        // (A field may well show nothing of what is in it.)
+        if asked { bail!("iOS asked whether the app may paste, and the question did not go away") } else { Ok(()) }
+    }
+
+    /// Run the simulator's own `defaults`, which speaks to its preferences daemon.
+    fn defaults(&self, verb: &str, args: &[&str]) -> bool {
+        let mut a = vec!["spawn", &self.info.id, "defaults", verb];
+        a.extend_from_slice(args);
+        self.simctl(&a).is_ok()
+    }
+
+    /// Drop what the preferences daemon remembers of an app's settings. They are in the app's own folder, and the
+    /// daemon knows them by their file (older simulators: by the app's name).
+    fn forget_settings(&self, app: &str, data: &std::path::Path) {
+        let own = settings_file(data, app);
+        let mut files: Vec<_> = std::fs::read_dir(own.parent().unwrap_or(data))
+            .map(|d| d.flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "plist")).collect())
+            .unwrap_or_default();
+        if !files.contains(&own) {
+            files.push(own);
+        }
+        let mut gone = false;
+        for f in &files {
+            gone |= self.defaults("delete", &[&f.to_string_lossy()]);
+        }
+        if !gone {
+            self.defaults("delete", &[app]);
+        }
+    }
+
     fn sim(&self) -> bool {
         self.info.kind == "simulator"
     }
@@ -509,7 +605,13 @@ fn empty_bars(json: &str, els: &[Element]) -> Vec<Rect> {
             y2: y + h,
         })
     };
-    all.iter().filter_map(bar).filter(|b| !els.iter().any(|e| in_bar(e, b))).collect()
+    // What a bar has is listed right after it. (What lies in its place and is listed elsewhere is a list's row, which
+    // shows through the bar.)
+    let filled = |b: &Rect| {
+        let after = els.iter().position(|e| e.class == "Group" && e.bounds == *b).map_or(0, |i| i + 1);
+        els[after..].iter().find(|e| e.class != "Group").is_some_and(|e| in_bar(e, b))
+    };
+    all.iter().filter_map(bar).filter(|b| !filled(b)).collect()
 }
 
 fn in_bar(e: &Element, bar: &Rect) -> bool {
@@ -522,9 +624,10 @@ fn in_bar(e: &Element, bar: &Rect) -> bool {
 
 /// Add what is in the `empty_bars`, by asking what is at points along them.
 fn fill_bars(json: &str, els: &mut Vec<Element>, mut ask: impl FnMut(i32, i32) -> Option<String>) {
+    let listed = els.len();
     for bar in empty_bars(json, els) {
         // (Two bars can share a place: the first one's buttons are the second one's.)
-        if els.iter().any(|e| in_bar(e, &bar)) {
+        if els[listed..].iter().any(|e| in_bar(e, &bar)) {
             continue;
         }
         // A bar with a large title has its buttons in a row above it.
@@ -638,6 +741,7 @@ pub fn parse_describe_all(json: &str) -> Result<Vec<Element>> {
             focused: false,
             in_scroll: false,
             depth: 0,
+            joins: 0,
         });
     }
     // idb returns a flat list; approximate depth/scroll ancestry from containment.
@@ -776,7 +880,17 @@ impl Device for Ios {
     }
 
     fn input_text(&mut self, text: &str) -> Result<()> {
-        self.idb(&["ui", "text", text]).map(|_| ())
+        // (idb presses the keys of an American keyboard: it has none for "é" or "नमस्ते".)
+        let Some(c) = text.chars().find(|c| !typed_by_key(*c)) else { return self.idb(&["ui", "text", text]).map(|_| ()) };
+        if !self.sim() {
+            bail!("{} \"{c}\" on a physical iPhone: use letters without accents, or test this on a simulator", super::CANT_TYPE);
+        }
+        // As a person does who has the text from somewhere else. What was on the simulator's clipboard is put back.
+        let kept = self.simctl(&["pbpaste", &self.info.id.clone()]).unwrap_or_default();
+        self.clipboard(text)?;
+        let pasted = self.paste().with_context(|| format!("{} \"{c}\" on this simulator", super::CANT_TYPE));
+        let _ = self.clipboard(&kept);
+        pasted
     }
 
     fn clear_text(&mut self, chars: usize) -> Result<()> {
@@ -810,7 +924,10 @@ impl Device for Ios {
 
     fn launch(&mut self, app: &str, clear_state: bool) -> Result<()> {
         if self.sim() {
+            let missing =
+                || super::NotRunning(format!("could not launch {app}: is it installed on this simulator, and is this its bundle id?"));
             if clear_state {
+                self.data_container(app).map_err(|e| if not_installed(&format!("{e:#}")) { missing().into() } else { e })?;
                 self.clear_data(app)?;
             }
             // The app's stdout/stderr go to a file per launch (a launch overwrites its file).
@@ -829,8 +946,7 @@ impl Device for Ios {
             cmd.extend(args.iter().map(String::as_str));
             let out = match self.simctl(&cmd) {
                 Err(e) if e.to_string().contains("FBSOpenApplicationServiceErrorDomain, code=4") => {
-                    let why = format!("could not launch {app}: is it installed on this simulator, and is this its bundle id?");
-                    return Err(super::NotRunning(why).into());
+                    return Err(missing().into());
                 }
                 r => r?,
             };
@@ -924,9 +1040,9 @@ impl Device for Ios {
             );
         };
         self.stop(app)?;
-        super::empty_dir(&data)?;
         // (Settings are cached by the simulator's preferences daemon: through it, or they come back.)
-        let _ = self.simctl(&["spawn", &self.info.id.clone(), "defaults", "delete", app]);
+        self.forget_settings(app, &data);
+        super::empty_dir(&data)?;
         Ok(())
     }
 
@@ -986,8 +1102,8 @@ impl Device for Ios {
         super::copy_tree(&data, to).with_context(|| format!("copying {}", data.display()))?;
         // Settings (UserDefaults) are cached by the simulator's preferences daemon, so they are saved through it.
         let prefs = prefs_file(to);
-        let id = self.info.id.clone();
-        if self.simctl(&["spawn", &id, "defaults", "export", app, &prefs.to_string_lossy()]).is_err() {
+        let kept = settings_file(&data, app).to_string_lossy().to_string();
+        if !self.defaults("export", &[&kept, &prefs.to_string_lossy()]) && !self.defaults("export", &[app, &prefs.to_string_lossy()]) {
             let _ = std::fs::remove_file(&prefs);
         }
         // Sign-in tokens usually live in the keychain, which is not in the data folder.
@@ -1004,14 +1120,15 @@ impl Device for Ios {
     fn restore_app_data(&mut self, app: &str, from: &std::path::Path) -> Result<bool> {
         let Some(data) = self.data_container(app)? else { return Ok(false) };
         self.stop(app)?;
+        self.forget_settings(app, &data);
         super::empty_dir(&data)?;
         super::copy_tree(from, &data).with_context(|| format!("restoring {}", data.display()))?;
-        let prefs = prefs_file(from);
         let id = self.info.id.clone();
-        if prefs.is_file() {
-            self.simctl(&["spawn", &id, "defaults", "import", app, &prefs.to_string_lossy()])?;
-        } else {
-            let _ = self.simctl(&["spawn", &id, "defaults", "delete", app]);
+        let kept = settings_file(&data, app).to_string_lossy().to_string();
+        if let Some(prefs) = [prefs_file(from), settings_file(from, app)].iter().find(|p| p.is_file()) {
+            if !self.defaults("import", &[&kept, &prefs.to_string_lossy()]) {
+                self.simctl(&["spawn", &id, "defaults", "import", app, &prefs.to_string_lossy()])?;
+            }
         }
         // The keychain as the setup left it (an earlier flow may have signed out). The simulator's security
         // daemon is restarted so it serves the restored items, not what it remembers; it starts again on demand.
@@ -1376,6 +1493,25 @@ mod tests {
     }
 
     #[test]
+    fn letters_no_key_has_are_not_sent_as_keys() {
+        assert!("Hello, it's 3 < 4 ~ \"yes\"\n".chars().all(typed_by_key));
+        for c in ['é', '’', 'न', '😀', '\t'] {
+            assert!(!typed_by_key(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_question_whether_an_app_may_paste_is_answered_in_any_language() {
+        let node = |ty: &str, label: &str, y: i32| serde_json::json!({ "type": ty, "AXLabel": label, "enabled": true, "frame": { "x": 57, "y": y, "width": 288, "height": 48 } });
+        let asked = |text: &str| {
+            let all = [node("StaticText", text, 341), node("Button", "Nicht erlauben", 464), node("Button", "Einsetzen erlauben", 520)];
+            paste_question(&parse_describe_all(&Value::Array(all.to_vec()).to_string()).unwrap())
+        };
+        assert_eq!(asked("„Shop“ möchte aus „CoreSimulatorBridge“ einsetzen"), Some((201, 544)));
+        assert_eq!(asked("„Shop“ möchte deinen Standort verwenden"), None);
+    }
+
+    #[test]
     fn buttons_a_bar_keeps_to_itself_are_asked_for() {
         let node = |ty: &str, label: &str, role: &str, f: [i32; 4]| {
             serde_json::json!({ "type": ty, "AXLabel": label, "role_description": role, "enabled": true, "traits": [],
@@ -1410,6 +1546,17 @@ mod tests {
         let found: Vec<String> = els.iter().skip(4).map(|e| e.label()).collect();
         assert_eq!(found, ["close", "New note", "Done"]);
         assert!(asked <= 11, "{asked}");
+        // A row that passes under the glass of a bar is not the bar's: its tabs are still asked for.
+        let row = |label: &str, y: i32| node("StaticText", label, "text", [20, y, 200, 20]);
+        let all = [node("Group", "", "Group", [0, 62, 402, 812]), row("Door mat", 700), row("$31", 810), row("Tea towel", 850)];
+        let json = Value::Array(all.into_iter().chain([node("Group", "Tab Bar", "Tab bar", [0, 791, 402, 83])]).collect()).to_string();
+        let mut els = parse_describe_all(&json).unwrap();
+        fill_bars(&json, &mut els, |x, _| {
+            let n = (x - 1) / 134;
+            Some(node("RadioButton", ["Shop", "Cart", "Settings"][n as usize], "tab", [n * 134 + 10, 795, 110, 54]).to_string())
+        });
+        let found: Vec<String> = els.iter().skip(5).map(|e| e.label()).collect();
+        assert_eq!(found, ["Shop", "Cart", "Settings"]);
         // A bar that lists its buttons is left alone.
         let json = screen(vec![inside[2].clone()]);
         assert!(empty_bars(&json, &parse_describe_all(&json).unwrap()).is_empty());

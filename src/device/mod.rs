@@ -149,6 +149,10 @@ pub struct Element {
     pub in_scroll: bool,
     #[serde(default)]
     pub depth: usize,
+    /// How deep in the tree the innermost thing is that holds both this element and the one listed before it
+    /// (0: not known). Tells which button belongs to which card: see [`crate::ui`].
+    #[serde(skip)]
+    pub joins: usize,
 }
 
 impl Element {
@@ -415,6 +419,9 @@ pub struct Revealed {
 #[derive(Debug)]
 pub struct NotRunning(pub String);
 
+/// Starts the error of a text that graphene has no way to type: its own limit, not a fault of the app.
+pub const CANT_TYPE: &str = "graphene can't type";
+
 impl std::fmt::Display for NotRunning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -460,6 +467,11 @@ pub trait Device: Send {
     /// does not, or can't tell (phones): then only time shows that a screen has settled.
     fn at_rest(&mut self) -> bool {
         false
+    }
+    /// The calls to the app's server made since then that have had no answer yet, by address without its parameters. Empty
+    /// where the device can't tell (phones).
+    fn unanswered(&mut self, _since: std::time::Instant) -> Vec<String> {
+        vec![]
     }
     /// The computed look (colours, font) of what is at each point, and the page's background. `None` where the
     /// device can't tell (phones: colours then come from a screenshot, fonts not at all).

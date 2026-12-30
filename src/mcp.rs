@@ -499,6 +499,13 @@ impl Server {
         if args.get("launch").and_then(Value::as_bool).unwrap_or(true) {
             let out = sess.perform(&Action::Launch { clear_state: args.get("clear_state").and_then(Value::as_bool).unwrap_or(false) });
             if let Some(e) = out.error {
+                // (Kept, the session would hold the device, and nobody would know that there is one to finish.)
+                if sess.unreachable.is_some() {
+                    sess.discard();
+                    drop(st);
+                    lock(&self.slots).retain(|x| !Arc::ptr_eq(x, &slot));
+                    bail!("{e}\nNo session was started, and the device is free. Put that right, then call graphene_start again.");
+                }
                 msg.push_str(&format!("Launch failed: {e}\n"));
             }
         }
@@ -757,7 +764,7 @@ impl Server {
                     "scroll_to" => Action::ScrollTo {
                         target: sel.or_else(|| (!txt.is_empty()).then(|| Selector::any(&txt))).context("target required")?,
                         dir: if dir == "up" { Dir::Down } else { Dir::Up },
-                        max: 10,
+                        max: crate::flow::SCROLLS,
                     },
                     "back" => Action::Press(Key::Back),
                     "home" => Action::Press(Key::Home),
