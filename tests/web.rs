@@ -276,16 +276,15 @@ fn cut_off(dir: &Path, args: &[&str], then: impl Fn(u32)) -> (Option<i32>, Strin
     (code, text, newest_run(dir))
 }
 
-#[cfg(unix)]
 fn newest_run(dir: &Path) -> serde_json::Value {
     serde_json::from_str(&newest_file(dir, "run.json")).unwrap()
 }
 
-/// The file `name` of the last run that has one.
-#[cfg(unix)]
+/// The file `name` of the last run that has one. (By its time: two runs that began in the same second sort by their names.)
 fn newest_file(dir: &Path, name: &str) -> String {
     let runs = std::fs::read_dir(dir.join(".graphene/runs")).unwrap().flatten().map(|e| e.path().join(name));
-    std::fs::read_to_string(runs.filter(|p| p.is_file()).max().expect("a run is saved")).unwrap()
+    std::fs::read_to_string(runs.filter(|p| p.is_file()).max_by_key(|p| p.metadata().unwrap().modified().unwrap()).expect("a run is saved"))
+        .unwrap()
 }
 
 /// A run that is stopped is saved as one that was stopped, never as one that passed.

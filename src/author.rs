@@ -337,11 +337,11 @@ impl Author<'_> {
         for action in compiled.actions() {
             let mut action = action.clone();
             // A password in the words is kept by a name, like one asked for.
-            if let Action::Input { text, .. } = &action
-                && !text.contains("${")
-                && self.s.types_password(&action)
-            {
-                let given = text.clone();
+            let password = match &action {
+                Action::Input { text, .. } if !text.contains("${") && self.s.types_password(&action) => Some(text.clone()),
+                _ => None,
+            };
+            if let Some(given) = password {
                 let Some((var, _)) = self.secret("That", Some(&given))? else { return self.say("Nothing was typed.") };
                 let name = format!("${{{var}}}");
                 if let Action::Input { text, .. } = &mut action {

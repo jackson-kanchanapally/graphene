@@ -51,10 +51,11 @@ pub fn private_dir(prefix: &str) -> Result<PathBuf> {
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}-{nanos:08x}", std::process::id()));
-        let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        match b.create(&dir) {
+        let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
+        #[cfg(not(unix))]
+        let made = std::fs::create_dir(&dir);
+        match made {
             Ok(()) => return Ok(dir),
             Err(e) => last = Some(e),
         }
