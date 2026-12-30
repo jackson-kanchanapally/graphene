@@ -15,7 +15,7 @@ inputs:
     description: The folder of the project that has graphene's config
     default: .
   version:
-    description: "graphene's version, such as v0.2.0 (default: the newest release)"
+    description: "graphene's version, such as v1.0.0 (default: the newest release)"
     default: ""
   artifact:
     description: "Name of the artifact with the reports and screenshots. Empty: none"

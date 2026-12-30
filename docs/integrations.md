@@ -80,7 +80,7 @@ jobs:
 | `tests` | `all` | One per line: a test's name, a feature, a tag, files and folders. Empty: only install graphene |
 | `options` | – | More options of `graphene run` |
 | `working-directory` | `.` | The folder with graphene's config |
-| `version` | newest | Such as `v0.2.0` |
+| `version` | newest | Such as `v1.0.0` |
 | `artifact` | `graphene-results` | Name of the artifact. Empty: none |
 
 For an Android app, start an emulator first, for example with [`reactivecircus/android-emulator-runner`](https://github.com/ReactiveCircus/android-emulator-runner), and run `graphene run all` in its script. For iOS, use a macOS runner, boot a simulator with `xcrun simctl boot` and install idb. The config and the tests must be in git: `git add -f .graphene/graphene.yaml .graphene/flows`.

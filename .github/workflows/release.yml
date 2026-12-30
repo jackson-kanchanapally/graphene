@@ -1,11 +1,13 @@
 name: Release
 
+# A tag `v1.2.3` is built for every system and released once all of them are. A branch `release-*` is only built.
 on:
   push:
     tags: ["v*"]
+    branches: ["release-*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,6 +34,8 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: target/${{ matrix.target }}/release/graphene --version
+        if: matrix.target != 'x86_64-apple-darwin'
 
       - name: Package (unix)
         if: runner.os != 'Windows'
@@ -53,10 +57,30 @@ jobs:
           Compress-Archive $name "$name.zip"
           (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
 
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: ${{ matrix.target }}
+          if-no-files-found: error
+          path: |
             graphene-*.tar.gz
             graphene-*.zip
             graphene-*.sha256
-          generate_release_notes: true
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      # (The text of the release is in docs/releases, under its version.)
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: files/*
+          fail_on_unmatched_files: true
+          body_path: docs/releases/${{ github.ref_name }}.md

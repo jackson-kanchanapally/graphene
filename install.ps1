@@ -3,7 +3,7 @@
 #
 #   irm https://raw.githubusercontent.com/jackson-kanchanapally/graphene/main/install.ps1 | iex
 #
-# $env:GRAPHENE_VERSION      a version, such as v0.2.0 (default: the newest release)
+# $env:GRAPHENE_VERSION      a version, such as v1.0.0 (default: the newest release)
 # $env:GRAPHENE_INSTALL_DIR  where to put it (default: %LOCALAPPDATA%\Programs\graphene)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

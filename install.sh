@@ -4,7 +4,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/jackson-kanchanapally/graphene/main/install.sh | sh
 #
-# GRAPHENE_VERSION      a version, such as v0.2.0 (default: the newest release)
+# GRAPHENE_VERSION      a version, such as v1.0.0 (default: the newest release)
 # GRAPHENE_INSTALL_DIR  where to put it (default: ~/.local/bin)
 set -eu
 
