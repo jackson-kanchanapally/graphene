@@ -254,10 +254,11 @@ fn start_server(app: &WebApp, root: &Path, url: &str) -> Result<Option<Group>> {
         return Ok(None);
     }
     let Some(start) = app.start.as_ref().filter(|s| !s.trim().is_empty()) else {
-        bail!(
+        return Err(super::NotRunning(format!(
             "nothing answers at {url}: start your web app first, or have graphene do it with `start: npm run dev` under app.web in \
              graphene.yaml"
-        );
+        ))
+        .into());
     };
     eprintln!("  starting your web app: {start}");
     // In the project's own folder, not the shared temporary one, where another user could set the name up first.
@@ -277,7 +278,7 @@ fn start_server(app: &WebApp, root: &Path, url: &str) -> Result<Option<Group>> {
             let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
             let last = lines[lines.len().saturating_sub(8)..].join("\n  ");
             let why = if ended { "ended".into() } else { format!("did not answer within {} s", app.start_timeout_s) };
-            bail!("`{start}` {why} before anything answered at {url}. It said:\n  {last}");
+            return Err(super::NotRunning(format!("`{start}` {why} before anything answered at {url}. It said:\n  {last}")).into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -6,10 +6,10 @@ graphene runs [Maestro](https://maestro.dev) flow files as they are. Nothing is 
 graphene run .maestro/                          # the folder's flows, as `maestro test .maestro/` picks them
 graphene run .maestro/login.yaml -d "iPhone 17"
 graphene run .maestro/ -e USERNAME=qa@example.com -e ENV=staging
-graphene run .maestro/ --split                  # share the flows between every booted device
+graphene run .maestro/ --split                  # share the flows between every booted device, or copies of a browser for a website
 ```
 
-No `graphene.yaml` is needed: the app is the flow's `appId` (`--app` overrides it). Every run also gets what graphene adds to any run: crash triage, API capture, UI, accessibility and security checks, screenshots as evidence, the results workbook and fix prompts.
+No `graphene.yaml` is needed: the app is the flow's `appId`, or the website its `url` (`--app` overrides it). Every run also gets what graphene adds to any run: crash triage, API capture, UI, accessibility and security checks, screenshots as evidence, the results workbook and fix prompts.
 
 Maestro and graphene flows can sit in the same project. A file is read as a Maestro flow when it has a header, a `---` line and a list of commands.
 

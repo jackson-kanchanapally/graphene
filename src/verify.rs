@@ -28,7 +28,9 @@ fn verdict(f: &Finding, before: &RunData, after: &RunData) -> (&'static str, Opt
         Some(f) if before.meta.mode == "devices" => Some(f.split_once(" · ").map_or(f.as_str(), |(_, t)| t).to_string()),
         f => f.clone(),
     };
-    let again = |b: &StepRecord, st: &StepRecord| st.status != StepStatus::Skipped && st.flow == named(&b.flow) && st.action == b.action;
+    let again = |b: &StepRecord, st: &StepRecord| {
+        st.status != StepStatus::Skipped && st.flow == named(&b.flow) && crate::compare::same_step(&st.action, &b.action)
+    };
     let reached = step.is_none_or(|b| after.steps.iter().any(|st| again(b, st)));
     if reached { ("verified", None) } else { ("not_reached", None) }
 }

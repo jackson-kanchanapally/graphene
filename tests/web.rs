@@ -1039,3 +1039,167 @@ fn a_split_run_starts_no_more_browsers_than_tests() {
     assert!(!text.contains(" 2]") && text.matches("▶ Gift").count() == 2, "{text}");
     let _ = std::fs::remove_file(dir.join("flows/gift.yaml"));
 }
+
+/// What is typed from a variable is not in the files of a run when the step was never reached, or its field never came or
+/// came late: until the field is there, nobody can say that it is not one for a password.
+#[cfg(unix)]
+#[test]
+fn a_typed_value_is_in_no_file_when_its_field_was_not_seen() {
+    let late = "<title>Shop</title><h1>Shop</h1><main></main><script>setTimeout(() => document.querySelector('main').innerHTML =\
+        '<label>Your word <input type=password></label><label>Email <input></label>', 900)</script>";
+    let Some(dir) = page("unseen", late) else { return };
+    let config = std::fs::read_to_string(dir.join("graphene.yaml")).unwrap();
+    std::fs::write(dir.join("graphene.yaml"), config + "\ntimeouts:\n  element_ms: 2500\n").unwrap();
+    let env = [("LOGIN_PW", "zebra-4711"), ("EMAIL", "asha@example.com")];
+    let type_all = "  - input: { into: Your word, text: \"${LOGIN_PW}\" }\n  - input: { into: Email, text: \"${EMAIL}\" }\n";
+    let run = |steps: &str| {
+        let _ = std::fs::remove_dir_all(dir.join(".graphene"));
+        std::fs::write(dir.join("flows/login.yaml"), format!("name: Login\nsteps:\n  - launch\n{steps}")).unwrap();
+        let (code, text) = graphene_with(&dir, &["run", "login", "-d", "chrome", "--pdf"], &env);
+        assert!(!text.contains("zebra"), "{text}");
+        for f in files_in(&dir) {
+            assert!(!std::fs::read(&f).unwrap().windows(5).any(|w| w == b"zebra"), "the password is in {}", f.display());
+        }
+        (code, text)
+    };
+    // The field comes late: the password is masked, and what is no password is shown as it was typed.
+    let (code, text) = run(type_all);
+    assert_eq!(code, 0, "{text}");
+    let steps = newest_run(&dir)["steps"].to_string();
+    assert!(steps.contains("asha@example.com") && !steps.contains("LOGIN_PW"), "{steps}");
+    // An earlier step fails: the others are listed by the names of their variables.
+    let (code, text) = run(&format!("  - assert_visible: {{ text: Nowhere, timeout: 500ms }}\n{type_all}"));
+    assert_eq!(code, 1, "{text}");
+    let steps = newest_run(&dir)["steps"].to_string();
+    assert!(steps.contains("Type \\\"${LOGIN_PW}\\\" into \\\"Your word\\\""), "{steps}");
+    // The field never comes. (Also in a step made of others.)
+    for step in [
+        "  - input: { into: Access phrase, text: \"${LOGIN_PW}\" }\n",
+        "  - retry:\n      steps:\n        - input: { into: Access phrase, text: \"${LOGIN_PW}\" }\n",
+    ] {
+        let (code, text) = run(step);
+        assert!(code == 1 && text.contains("Type \"${LOGIN_PW}\" into \"Access phrase\""), "{text}");
+    }
+}
+
+/// A test that is kept still means the row it was made for when another row comes on top, and two tests whose names begin
+/// alike are two files.
+#[test]
+fn a_kept_test_finds_its_row_and_replaces_no_other() {
+    let html = |rows: &str| {
+        format!(
+            "<title>Library</title><h1>Library</h1><p id=r>Nothing borrowed</p><ul>{}</ul>",
+            rows.split(',')
+                .map(|b| format!("<li>{b} <button style=padding:14px onclick=\"r.textContent='You have {b}'\">Borrow</button></li>"))
+                .collect::<String>()
+        )
+    };
+    let Some(dir) = page("rows", &html("Old Maps,Garden Birds")) else { return };
+    let words = "tap 'Borrow' next to 'Garden Birds', verify 'You have Garden Birds' is shown";
+    let (code, text) = graphene(&dir, &["test", words, "--save", "-d", "chrome"]);
+    assert_eq!(code, 0, "{text}");
+    let flows = || {
+        let mut l: Vec<PathBuf> = files_in(&dir.join("flows"));
+        l.sort();
+        l
+    };
+    let [first] = &flows()[..] else { panic!("{:?}", flows()) };
+    let saved = std::fs::read_to_string(first).unwrap();
+    assert!(saved.contains("next_to: \"Garden Birds\"") && !saved.contains("index"), "{saved}");
+
+    // The same words begin another test: it is saved too. The same test again is not.
+    let more = format!("{words}, tap 'Borrow' next to 'Old Maps', verify 'You have Old Maps' is shown");
+    let (code, text) = graphene(&dir, &["test", &more, "--save", "-d", "chrome"]);
+    assert!(code == 0 && text.contains("-2.yaml") && text.contains("--name"), "{text}");
+    assert_eq!(flows().len(), 2, "{text}");
+    assert_eq!(std::fs::read_to_string(first).unwrap(), saved);
+    let (code, text) = graphene(&dir, &["test", &more, "--save", "-d", "chrome"]);
+    assert!(code == 0 && text.contains("saved already") && flows().len() == 2, "{text}");
+
+    let index = dir.join("index.html");
+    std::fs::write(&index, format!("<!doctype html>{}", html("The Lighthouse,Old Maps,Garden Birds"))).unwrap();
+    let (code, text) = graphene(&dir, &["run", "all", "-d", "chrome"]);
+    assert_eq!(code, 0, "{text}");
+    // The book is gone: no other is borrowed in its place.
+    std::fs::write(&index, format!("<!doctype html>{}", html("The Lighthouse"))).unwrap();
+    let (code, text) = graphene(&dir, &["run", first.to_str().unwrap(), "-d", "chrome"]);
+    assert!(code == 1 && !text.contains("Healed"), "{text}");
+}
+
+/// The app was not started: nothing was tested, and nobody is told that the app has a bug.
+#[cfg(unix)]
+#[test]
+fn an_app_that_is_not_running_is_no_failed_test() {
+    let Some(dir) = page("down", "<title>Shop</title><h1>Shop</h1>") else { return };
+    // (A port that was free a moment ago: nothing answers there.)
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let config = |more: &str| {
+        std::fs::write(dir.join("graphene.yaml"), format!("app:\n  web:\n    url: http://127.0.0.1:{port}\n{more}flows:\n  dir: flows\n"))
+            .unwrap();
+    };
+    config("");
+    std::fs::create_dir_all(dir.join("flows/setup")).unwrap();
+    std::fs::write(dir.join("flows/setup/ready.yaml"), "name: Ready\nsteps:\n  - launch\n  - assert_visible: Shop\n").unwrap();
+    let test = |file: &str, text: &str| std::fs::write(dir.join(format!("flows/{file}.yaml")), text).unwrap();
+    test(
+        "a",
+        "name: Look around\ncontinue_on_failure: true\nsteps:\n  - stop\n  - launch\n  - assert_visible: Shop\nfinally:\n  - tap: Shop\n",
+    );
+    test("b", "name: Look again\nsetup: ready\nsteps:\n  - launch\n  - assert_visible: Shop\n");
+    let not_tested = |args: &[&str], tests: usize| {
+        let (code, text) = graphene(&dir, args);
+        assert_eq!(code, 2, "{args:?}: {text}");
+        assert!(text.contains("nothing answers at") && !text.contains("FAILED") && !text.contains("Step failed"), "{args:?}: {text}");
+        let run = newest_run(&dir);
+        assert_eq!((&run["meta"]["status"], run["findings"].as_array().unwrap().len()), (&"error".into(), 0), "{args:?}: {run}");
+        assert_eq!(run["steps"].as_array().unwrap().len(), 0, "{args:?}: {run}");
+        assert_eq!(run["meta"]["not_started"].as_array().map_or(0, Vec::len), tests, "{args:?}: {run}");
+        let junit = newest_file(&dir, "junit.xml");
+        assert!(junit.contains("<error ") && !junit.contains("<failure"), "{args:?}: {junit}");
+        text
+    };
+    let text = not_tested(&["run", "all", "-d", "chrome"], 2);
+    assert!(text.contains("Could not be run (2)") && text.contains("Look around: "), "{text}");
+    not_tested(&["test", "verify 'Shop' is shown", "-d", "chrome"], 0);
+    not_tested(&["smoke", "-d", "chrome"], 0);
+    not_tested(&["explore", "--max-actions", "3", "-d", "chrome"], 0);
+    // The tests that could not be run are the ones to run again, once the app is there.
+    config("    start: exit 3\n");
+    let (code, text) = graphene(&dir, &["run", "--failed", "-d", "chrome"]);
+    assert!(code == 2 && text.contains("a  could not be run") && text.contains("`exit 3` ended before anything answered"), "{text}");
+    // (Started by hand meanwhile.)
+    let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut c in server.incoming().flatten() {
+            let body = "<!doctype html><title>Shop</title><h1>Shop</h1><button style=padding:14px>Pay</button>";
+            let _ = c.read(&mut [0; 4096]);
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let (code, text) = graphene(&dir, &["run", "--failed", "-d", "chrome"]);
+    assert_eq!(code, 0, "{text}");
+}
+
+/// Maestro files name their site themselves: they run split, and on several browsers, without a graphene.yaml.
+#[test]
+fn maestro_web_tests_split_without_a_configuration() {
+    let Some(dir) = page("maestro", "<title>Shop</title><h1>Shop</h1><button style=padding:14px>Pay</button>") else { return };
+    std::fs::remove_file(dir.join("graphene.yaml")).unwrap();
+    std::fs::create_dir_all(dir.join(".maestro")).unwrap();
+    let site = format!("file://{}", dir.join("index.html").display());
+    for name in ["one", "two"] {
+        let flow = format!("url: {site}\ntags: [quick]\n---\n- launchApp\n- assertVisible: Pay\n");
+        std::fs::write(dir.join(format!(".maestro/{name}.yaml")), flow).unwrap();
+    }
+    for more in [&["--split"][..], &["--split", "-p", "web"], &["--split", "--app", &site], &["-d", "chrome,chrome-phone"]] {
+        let (code, text) = graphene(&dir, &[&["run", ".maestro/", "--tags", "quick"], more].concat());
+        assert_eq!(code, 0, "{more:?}: {text}");
+        let times = if more[0] == "-d" { 2 } else { 1 };
+        assert_eq!(text.matches("▶ one").count(), times, "{more:?}: {text}");
+    }
+}

@@ -213,6 +213,10 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
         let out = run_step(s, a, None);
         s.record = record;
         ran += 1;
+        if s.unreachable.is_some() {
+            failed = Some(out.action);
+            break;
+        }
         if !out.ok && failed.is_none() {
             failed = Some(out.action.clone());
             // An element that is gone and could not be healed: noted with the screen it was looked for on, so the
@@ -221,7 +225,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
                 !compound && out.error.as_deref().is_some_and(|e| e.contains("not found within") || e.contains(crate::session::MOVED));
             if let (true, Some(path), Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. }) = (lost, &f.source, a)
             {
-                s.pending_heal = Some((path.clone(), i, a.describe(), out.index));
+                s.pending_heal = Some((path.clone(), i, a.unseen().describe(), out.index));
                 let (screen, elements) = s.screen_listing();
                 s.meta.stuck.push(StuckStep {
                     flow: f.name.clone(),
@@ -238,7 +242,7 @@ pub fn run_flow_from(s: &mut Session, f: &Flow, start: usize) -> FlowResult {
     }
     s.replaying = Some((None, f.steps.len()));
     let record = std::mem::replace(&mut s.record, false);
-    for a in &f.finally {
+    for a in f.finally.iter().filter(|_| s.unreachable.is_none()).collect::<Vec<_>>() {
         let out = run_step(s, a, None);
         ran += 1;
         if !out.ok {
@@ -435,7 +439,10 @@ pub fn run_scenario(s: &mut Session, name: &str, feature: Option<String>, text: 
     }
     // Start from the app's launch screen unless the scenario handles it.
     if !matches!(compiled.clauses.first().and_then(|c| c.action.clone()), Some(Action::Launch { .. })) {
-        s.perform(&Action::Launch { clear_state: false });
+        let out = s.perform(&Action::Launch { clear_state: false });
+        if s.unreachable.is_some() {
+            return Ok(FlowResult { name: name.into(), passed: false, steps: 0, failed_step: Some(out.action), mode: NOT_RUN.into() });
+        }
     }
     let r = crate::agent::run(s, text, Some(&compiled.plan()))?;
     Ok(FlowResult {
@@ -458,8 +465,16 @@ pub fn run_file_from(s: &mut Session, path: &Path, force_ai: bool, start: usize)
     let (t0, first_step) = (std::time::Instant::now(), s.steps.len() + 1);
     // (A feature the file names is that file's: the next one without a feature must not get it.)
     let feature = s.feature.clone();
-    let ran = run_file_inner(s, path, force_ai, start);
+    s.unreachable = None;
+    let mut ran = run_file_inner(s, path, force_ai, start);
     s.feature = feature;
+    // The app is not there: the test could not be run, and has neither passed nor failed.
+    if let Some(why) = s.unreachable.clone() {
+        s.steps.truncate(first_step - 1);
+        // (It may be there for the next one.)
+        s.states.retain(|_, st| !matches!(st, SetupState::Failed(_)));
+        ran = Err(anyhow::anyhow!(why));
+    }
     let test = flow::read_saved(path.to_path_buf());
     s.not_passed.retain(|t| t.path != test.path);
     if !ran.as_ref().is_ok_and(|(r, _)| r.passed) {

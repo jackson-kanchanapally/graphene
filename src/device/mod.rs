@@ -410,6 +410,19 @@ pub struct Revealed {
 
 /// Everything graphene needs from a device. Coordinates are in the same unit
 /// space as [`Element::bounds`] (pixels on Android, points on iOS, CSS pixels on the web).
+/// The app could not be opened because it is not there: its server is not running, or it is not installed. That says nothing
+/// about the app: it was not tested.
+#[derive(Debug)]
+pub struct NotRunning(pub String);
+
+impl std::fmt::Display for NotRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotRunning {}
+
 pub trait Device: Send {
     fn info(&self) -> &DeviceInfo;
     fn platform(&self) -> Platform {

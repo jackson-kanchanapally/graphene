@@ -134,6 +134,9 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
 
     s.perform(&Action::Launch { clear_state: false });
     let reason = loop {
+        if let Some(why) = &s.unreachable {
+            break why.clone();
+        }
         if crate::util::stopping() {
             break crate::util::STOPPED.to_string();
         }
@@ -235,7 +238,14 @@ fn explore_inner(s: &mut Session, o: ExploreOptions) -> ExploreResult {
                         };
                         s.aimed = Some(e.clone());
                         s.perform_labeled(
-                            &Action::Input { target: Some(point), text: text.clone(), clear: false, enter: false, secret: false },
+                            &Action::Input {
+                                target: Some(point),
+                                text: text.clone(),
+                                clear: false,
+                                enter: false,
+                                secret: false,
+                                given: None,
+                            },
                             Some(format!(
                                 "Type \"{}\" into \"{}\"",
                                 if e.password { "••••" } else { &text },

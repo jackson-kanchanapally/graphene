@@ -59,6 +59,8 @@ pub enum Action {
         enter: bool,
         /// Masked in step names, reports and logs (passwords, OTPs).
         secret: bool,
+        /// The text as the test has it when a variable is in it: `${LOGIN_PW}`.
+        given: Option<String>,
     },
     /// Tap each character on an on-screen keypad (PIN pads, calculators), found through accessibility or,
     /// when the keypad hides its keys from it, text recognition. Always masked: it is usually a PIN.
@@ -328,6 +330,46 @@ impl Action {
         }
     }
 
+    /// The step with the text as the test has it, whatever the variable in it holds this time.
+    pub fn as_given(&self) -> Action {
+        let mut a = self.clone();
+        if let Action::Input { text, secret, given: Some(raw), .. } = &mut a {
+            *text = raw.clone();
+            *secret = false;
+        }
+        a
+    }
+
+    /// What it types is a password: it is kept nowhere.
+    pub fn mask(&mut self) {
+        if let Action::Input { secret, .. } = self {
+            *secret = true;
+        }
+    }
+
+    /// What this step, as it is shown, has in the place of the text it types; nothing when it shows the text.
+    pub fn hides(&self, typed: &str) -> Option<String> {
+        match self {
+            Action::Input { secret: true, .. } => Some(MASK.into()),
+            Action::Input { text, .. } if text != typed => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// The step as it may be shown when its field was not on the screen: nobody can say then that it is not one for a
+    /// password. What came from a variable is shown by its name, and what goes into a field named like one is masked.
+    pub fn unseen(&self) -> Action {
+        let mut a = self.clone();
+        if let Action::Input { target, text, secret: secret @ false, given, .. } = &mut a {
+            if let Some(raw) = given {
+                *text = raw.clone();
+            } else if !text.is_empty() && target.as_ref().is_some_and(Selector::names_password) {
+                *secret = true;
+            }
+        }
+        a
+    }
+
     /// Does this action change device state (so the screen must settle)?
     pub fn mutates(&self) -> bool {
         !matches!(
@@ -384,8 +426,9 @@ impl Action {
     /// one named like a secret is masked. Returns each text as it is now and as it was, for a recording to keep the name.
     pub fn give_values(&mut self) -> Result<Vec<(String, String)>> {
         let none = HashMap::new();
-        if let Action::Input { text, secret, .. } = self {
+        if let Action::Input { text, secret, given, .. } = self {
             *secret |= crate::util::mentions_secret_var(text);
+            *given = Some(text.clone()).filter(|t| t.contains("${"));
         }
         let mut put = vec![];
         for t in self.texts_mut().into_iter().filter(|t| t.contains("${")) {
@@ -425,7 +468,7 @@ impl Block {
         }
         let all = |c: &[Cond]| c.iter().map(Cond::describe).collect::<Vec<_>>().join(" and ");
         let what = match self.steps.as_slice() {
-            [one] => one.describe(),
+            [one] => one.unseen().describe(),
             s => format!("{} steps", s.len()),
         };
         match (self.when.is_empty(), self.whilst.is_empty(), self.times) {
@@ -620,7 +663,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
             select(Selector::from_yaml(from)?, &option)
         }
         "input" | "type" | "enter_text" | "fill" => match &val {
-            Value::String(s) => Action::Input { target: None, text: s.clone(), clear: false, enter: false, secret: false },
+            Value::String(s) => Action::Input { target: None, text: s.clone(), clear: false, enter: false, secret: false, given: None },
             _ => {
                 let text = get_str(&val, "text").or_else(|| get_str(&val, "value")).context("input needs `text`")?;
                 let target =
@@ -629,6 +672,7 @@ pub fn parse_step(step: &Value) -> Result<Action> {
                     clear: get_bool(&val, "clear").unwrap_or(target.is_some()),
                     enter: get_bool(&val, "enter").unwrap_or(false),
                     secret: get_bool(&val, "secret").unwrap_or(false),
+                    given: None,
                     target,
                     text,
                 }
@@ -852,8 +896,11 @@ fn parse_steps(list: &[Value], at: &Place) -> Result<Vec<Action>> {
             d.token = Some(crate::design::Token(t.clone()));
         }
         // Typing a variable named like a secret (`${APP_PASSWORD}`, `${OTP}`) is masked automatically.
-        if let Action::Input { secret, .. } = &mut action {
+        if let Action::Input { secret, given, .. } = &mut action {
             *secret |= serde_yaml::to_string(s).is_ok_and(|raw| crate::util::mentions_secret_var(&raw));
+            if let Ok(Action::Input { text, .. }) = parse_step(s) {
+                *given = Some(text).filter(|t| t.contains("${"));
+            }
         }
         let (optional, label) = (get_bool(s, "optional").unwrap_or(false), get_str(s, "label"));
         if optional || label.is_some() {

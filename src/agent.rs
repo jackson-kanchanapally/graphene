@@ -223,7 +223,7 @@ fn to_action(d: &Value) -> Option<Action> {
         "tap" => Action::Tap(sel()),
         "long_press" => Action::LongPress(sel()),
         "hover" => Action::Hover(sel()),
-        "type" => Action::Input { target: (el >= 0).then(sel), text, clear: el >= 0, enter: false, secret: false },
+        "type" => Action::Input { target: (el >= 0).then(sel), text, clear: el >= 0, enter: false, secret: false, given: None },
         "scroll" => Action::Swipe(match d["direction"].as_str().unwrap_or("down") {
             "up" => Dir::Down,
             "left" => Dir::Right,

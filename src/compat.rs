@@ -687,7 +687,8 @@ fn wrap(steps: Vec<Action>, val: &Value, block: bool) -> Vec<Action> {
 /// Text to type, masked when it comes from a variable named like a secret.
 fn typed(text: String, raw: &Value) -> Action {
     let secret = serde_yaml::to_string(raw).is_ok_and(|r| crate::util::mentions_secret_var(&r));
-    Action::Input { target: None, text, clear: false, enter: false, secret }
+    let given = raw.as_str().map(str::to_string).or_else(|| get_str(raw, "text")).filter(|t| t.contains("${"));
+    Action::Input { target: None, text, clear: false, enter: false, secret, given }
 }
 
 /// `inputRandomEmail` and the like.

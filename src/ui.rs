@@ -137,6 +137,45 @@ impl Selector {
         }
     }
 
+    /// Does it say where the element is by another one: next to, below, inside it?
+    pub fn has_place(&self) -> bool {
+        let by = [&self.above, &self.below, &self.left_of, &self.right_of, &self.child_of, &self.next_to];
+        by.into_iter().any(Option::is_some) || !self.has.is_empty()
+    }
+
+    /// Are the elements on the screen that say where this one is?
+    pub fn place_is_there(&self, els: &[Element], screen: (i32, i32)) -> bool {
+        let by = [&self.above, &self.below, &self.left_of, &self.right_of, &self.child_of, &self.next_to];
+        by.into_iter().flatten().map(|b| &**b).chain(&self.has).all(|s| find(els, s, screen).is_some())
+    }
+
+    /// The same element, in the place that `other` says.
+    pub fn placed_as(self, other: &Selector) -> Selector {
+        let o = other.clone();
+        Selector {
+            above: o.above,
+            below: o.below,
+            left_of: o.left_of,
+            right_of: o.right_of,
+            child_of: o.child_of,
+            next_to: o.next_to,
+            has: o.has,
+            by_distance: o.by_distance,
+            ..self
+        }
+    }
+
+    /// Does it say anything of the element itself, and not only where it is?
+    pub fn names_itself(&self) -> bool {
+        self.text.is_some() || self.id.is_some() || self.desc.is_some() || self.any.is_some() || self.class.is_some()
+    }
+
+    /// Does it name a field for a password?
+    pub fn names_password(&self) -> bool {
+        let named = [&self.any, &self.text, &self.id, &self.desc, &self.contains, &self.matches, &self.id_matches];
+        named.into_iter().flatten().any(|n| crate::util::is_password_name(n))
+    }
+
     pub fn describe(&self) -> String {
         let mut parts = vec![];
         if let Some(a) = &self.any {

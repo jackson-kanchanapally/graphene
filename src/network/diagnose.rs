@@ -136,10 +136,11 @@ pub fn diagnose(ex: &Exchange) -> Diagnosis {
         for word in m.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).filter(|w| w.len() >= 3) {
             let w = word.trim_matches('.');
             let known = sent.iter().any(|(k, _)| leaf(k).eq_ignore_ascii_case(w) || k.eq_ignore_ascii_case(w));
-            // Unknown words count only when they look like identifiers (camelCase or snake_case).
+            // Unknown words count only when they look like identifiers (camelCase or snake_case), and the server says that
+            // it lacks them: "worker_pool is exhausted" names a part of the server.
             let ident =
                 w.contains('_') || (w.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && w.chars().any(|c| c.is_ascii_uppercase()));
-            if known || ident {
+            if known || ident && lacks(m, w) {
                 named.push(w.to_string());
             }
         }
@@ -172,6 +173,19 @@ pub fn diagnose(ex: &Exchange) -> Diagnosis {
         });
     }
     d
+}
+
+/// Does the message say that the request lacks `name`, or has a wrong value for it?
+fn lacks(message: &str, name: &str) -> bool {
+    // (Not by the name's own words: `invalid_grant`.)
+    let rest = message.replace(name, " ").to_lowercase();
+    let says = |list: &[&str]| list.iter().any(|w| rest.contains(w));
+    says(&["required", "mandatory", "missing", "invalid", "not valid", "malformed", "not provided", "not supplied", "not specified"])
+        || says(&["not present", "not-null", "not null", "be null", "is null", "be blank", "be empty", "is empty", "is undefined"])
+        || says(&["must be", "must have", "must contain", "should be", " expected", "unknown field", "unrecognized field", "default value"])
+        || says(&["parameter"])
+        // (The same in other languages.)
+        || says(&["obligatori", "obrigat", "requerid", "falta", "requis", "manquant", "erforderlich", "fehlt", "pflichtfeld"])
 }
 
 fn empty(sent: &str) -> bool {
@@ -401,6 +415,33 @@ mod tests {
         assert!(d.bad_input());
         let rails = diagnose(&ex(422, r#"{"user": {"name": ""}}"#, r#"{"errors": {"email": ["can't be blank"]}}"#));
         assert!(rails.fields.iter().any(|f| f.name == "email" && f.sent.is_none()));
+    }
+
+    /// A name in the message is not always a field: tables, pools and queues are the server's own.
+    #[test]
+    fn a_part_of_the_server_is_not_a_field_the_app_left_out() {
+        let says = |m: &str| diagnose(&ex(500, r#"{"item": 4}"#, &serde_json::json!({"error": m}).to_string()));
+        for m in [
+            "orders_table is locked",
+            "worker_pool is exhausted",
+            "could not connect to orderStore",
+            "relation orders_v2 does not exist",
+            "job_queue is full",
+            "Unexpected error in orderService",
+            "Cannot read property 'userId' of undefined",
+        ] {
+            assert!(!says(m).bad_input() && says(m).fields.is_empty(), "{m}: {:?}", says(m).fields);
+        }
+        for m in [
+            "user_id is required",
+            "Missing parameter: userId",
+            "null value in column \"user_id\" violates not-null constraint",
+            "user_id cannot be empty",
+            "Field 'user_id' doesn't have a default value",
+            "user_id es obligatorio",
+        ] {
+            assert!(says(m).bad_input(), "{m}");
+        }
     }
 
     #[test]

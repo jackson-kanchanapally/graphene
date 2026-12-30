@@ -328,6 +328,13 @@ fn keyed(data: &RunData) -> Vec<(StepKey, &crate::session::StepRecord)> {
         .collect()
 }
 
+/// Is it the same step? One that types a variable shows what it typed once its field was there, and the variable's name
+/// when it never was.
+pub fn same_step(a: &str, b: &str) -> bool {
+    let typed = |s: &str| s.strip_prefix("Type \"")?.rsplit_once("\" into ").map(|(t, field)| (t.contains("${"), field.to_string()));
+    a == b || typed(a).zip(typed(b)).is_some_and(|((x, one), (y, other))| x != y && one == other)
+}
+
 pub fn compare(base: &RunData, base_dir: &Path, cur: &RunData, base_api: &[ApiCall], cur_api: &[ApiCall]) -> Changes {
     let mut c = Changes { baseline_run: base.meta.run_id.clone(), baseline_dir: base_dir.display().to_string(), ..Default::default() };
 
@@ -360,7 +367,8 @@ pub fn compare(base: &RunData, base_dir: &Path, cur: &RunData, base_api: &[ApiCa
         cur.steps.iter().filter(|s| s.status != StepStatus::Skipped).map(|s| (s.flow.clone(), s.action.clone())).collect();
     for f in &base.findings {
         let Some(gone) = only(f, &cur_fp) else { continue };
-        let reached = f.step.and_then(|i| base.steps.get(i - 1)).is_none_or(|s| ran.contains(&(s.flow.clone(), s.action.clone())));
+        let reached =
+            f.step.and_then(|i| base.steps.get(i - 1)).is_none_or(|s| ran.iter().any(|(f, a)| *f == s.flow && same_step(a, &s.action)));
         if reached {
             c.fixed_findings.push(gone);
         }
@@ -368,7 +376,8 @@ pub fn compare(base: &RunData, base_dir: &Path, cur: &RunData, base_api: &[ApiCa
 
     let base_steps: HashMap<_, _> = keyed(base).into_iter().collect();
     for (k, s) in keyed(cur) {
-        let Some(b) = base_steps.get(&k) else { continue };
+        let alike = || base_steps.iter().find(|((f, a, n), _)| *f == k.0 && *n == k.2 && same_step(a, &k.1)).map(|(_, b)| b);
+        let Some(b) = base_steps.get(&k).or_else(alike) else { continue };
         let change = || StepChange { flow: s.flow.clone(), action: s.action.clone(), detail: None };
         match (b.status, s.status) {
             (StepStatus::Passed, StepStatus::Failed) => c.now_failing.push(StepChange { detail: s.error.clone(), ..change() }),

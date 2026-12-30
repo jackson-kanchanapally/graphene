@@ -744,6 +744,7 @@ impl Server {
                         text: txt,
                         enter: false,
                         secret,
+                        given: Some(raw.clone()).filter(|t| t.contains("${")),
                     },
                     "keypad" => Action::Keypad { keys: txt, submit: args.get("submit").and_then(Value::as_bool).unwrap_or(false) },
                     "scroll" => Action::Swipe(match dir.as_str() {

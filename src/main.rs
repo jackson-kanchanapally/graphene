@@ -536,6 +536,31 @@ fn finish(cfg: &Config, mut s: Session, o: &RunOpts, flows: Vec<serde_json::Valu
     Ok(rules::exit_code(&data, code))
 }
 
+/// The project with the app that `--app` or the flows name, and the platform that is on. Maestro flows say which app they
+/// test: no graphene.yaml is needed to run them, on one device or on several.
+fn app_of_flows(mut cfg: Config, opts: &RunOpts, files: &[PathBuf]) -> (Config, Option<Platform>) {
+    if let Some(app) = &opts.app {
+        let web = device::web::is_address(app);
+        if web || cfg.app.is_empty() {
+            cfg.app.set_both(Some(app.clone()));
+        }
+        return (cfg, opts.platform.or(web.then_some(Platform::Web)));
+    }
+    if cfg.app.web.is_some() {
+        return (cfg, opts.platform);
+    }
+    let app = files.iter().find_map(|f| flow::parse_flow(&std::fs::read_to_string(f).ok()?, Some(f)).ok()?.app);
+    let web = app.as_deref().is_some_and(device::web::is_address);
+    // (`-p` for a phone says more than an address in one of the flows.)
+    if web && opts.platform.is_some_and(|p| p != Platform::Web) {
+        return (cfg, opts.platform);
+    }
+    if web || cfg.app.is_empty() {
+        cfg.app.set_both(app);
+    }
+    (cfg, opts.platform.or(web.then_some(Platform::Web)))
+}
+
 /// Run flows from a split run's queue until it is empty. A flow that fails is put back once for another device.
 fn run_queue(
     cfg: &Config,
@@ -799,6 +824,8 @@ fn flow_notes(data: &RunData) -> Vec<String> {
         .iter()
         .filter(|n| {
             n.starts_with("Saved this session")
+                || n.starts_with("This test is saved already")
+                || n.starts_with("The password or PIN typed")
                 || n.starts_with("Healed")
                 || n.starts_with("Updated step")
                 || n.contains("recorded-flow.yaml")
@@ -1091,9 +1118,10 @@ fn real_main(mut cli: Cli) -> Result<i32> {
     }
     if let Cmd::Run { split: true, opts, paths, variants, tags, exclude_tags, .. } = &cli.cmd {
         if std::env::var_os(queue::ENV).is_none() {
-            let devices = matrix::for_split(&cfg, opts.device.as_deref(), opts.platform)?;
+            let files = flow::with_tags(flow::collect_files(paths), tags, exclude_tags);
+            let (cfg, platform) = app_of_flows(cfg.clone(), opts, &files);
+            let devices = matrix::for_split(&cfg, opts.device.as_deref(), platform)?;
             if devices.len() > 1 {
-                let files = flow::with_tags(flow::collect_files(paths), tags, exclude_tags);
                 if files.is_empty() {
                     anyhow::bail!("no flow/scenario files found in {:?}", paths);
                 }
@@ -1223,10 +1251,15 @@ fn real_main(mut cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Run { opts, .. } | Cmd::Test { opts, .. } | Cmd::Smoke { opts } | Cmd::Explore { opts, .. }
+        Cmd::Run { ref opts, .. } | Cmd::Test { ref opts, .. } | Cmd::Smoke { ref opts } | Cmd::Explore { ref opts, .. }
             if matrix::is_multi(opts.device.as_deref()) =>
         {
-            let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or_default(), opts.platform)?;
+            let files = match &cli.cmd {
+                Cmd::Run { paths, tags, exclude_tags, .. } => flow::with_tags(flow::collect_files(paths), tags, exclude_tags),
+                _ => vec![],
+            };
+            let (cfg, platform) = app_of_flows(cfg, opts, &files);
+            let devices = matrix::resolve(&cfg, opts.device.as_deref().unwrap_or_default(), platform)?;
             matrix::run(&cfg, devices, opts.json, opts.pdf, None)
         }
         Cmd::Run { paths, ai, variants, opts, tags, exclude_tags, .. } => {
@@ -1235,17 +1268,8 @@ fn real_main(mut cli: Cli) -> Result<i32> {
                 anyhow::bail!("no flow/scenario files found in {:?}", paths);
             }
             let files = coverage::in_order(&cfg, files, one_name)?;
-            // Maestro flows say which app they test: no graphene.yaml is needed to run them.
-            let mut cfg = cfg;
-            let mut opts = opts;
-            if opts.app.is_none() && opts.platform.is_none() && cfg.app.web.is_none() {
-                let app = files.iter().find_map(|f| flow::parse_flow(&std::fs::read_to_string(f).ok()?, Some(f)).ok()?.app);
-                let web = app.as_deref().is_some_and(device::web::is_address);
-                if web || cfg.app.is_empty() {
-                    cfg.app.set_both(app);
-                }
-                opts.platform = web.then_some(Platform::Web);
-            }
+            let (cfg, platform) = app_of_flows(cfg, &opts, &files);
+            let opts = RunOpts { platform, ..opts };
             // Named after the whole set, so every device's part of a split run has the same name.
             let default_name = flow::set_name(&cfg.resolve(&cfg.flows.dir), &files);
             // Check the variant names before starting.

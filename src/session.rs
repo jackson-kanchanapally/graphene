@@ -408,6 +408,10 @@ pub struct Session {
     pub expected_failures: Vec<String>,
     /// The tests of this run that did not pass: those that need one of them are not run.
     pub not_passed: Vec<crate::flow::Saved>,
+    /// The app was opened in this run. (When it is gone after that, something happened to it.)
+    reached: bool,
+    /// Why the app could not be opened at all: it is not running, or not installed. Nothing was tested then.
+    pub unreachable: Option<String>,
     /// Lines held back while a sub-flow runs: one line says it passed, or all are shown when it did not (see runner.rs).
     folded: std::cell::RefCell<Option<Vec<String>>>,
     /// The step being done, when it is shown in a terminal.
@@ -585,8 +589,34 @@ impl Session {
             begun: std::cell::RefCell::new(None),
             expected_failures: vec![],
             not_passed: vec![],
+            reached: false,
+            unreachable: None,
             _claim: claim,
         })
+    }
+
+    /// The app was not there when it was opened: noted as such, and neither as a failed step nor as an issue of the app.
+    fn app_not_there(&mut self, action: String, started_ms: u64, why: String) -> StepOutcome {
+        self.step_ends('–');
+        let index = self.steps.len() + 1;
+        self.steps.push(StepRecord {
+            index,
+            flow: self.flow.clone(),
+            feature: self.feature.clone(),
+            action: action.clone(),
+            status: StepStatus::Skipped,
+            duration_ms: util::now_ms().saturating_sub(started_ms),
+            screenshot: None,
+            screen: None,
+            error: Some(why.clone()),
+            findings: vec![],
+            started_ms,
+            controls: vec![],
+            touched: vec![],
+        });
+        self.stopped = true;
+        self.unreachable = Some(why.clone());
+        StepOutcome { index, ok: false, action, error: Some(why), screenshot: None, new_findings: vec![] }
     }
 
     pub fn set_flow(&mut self, name: Option<String>, feature: Option<String>) {
@@ -831,7 +861,7 @@ impl Session {
                 .cloned()
                 .with_context(|| format!("{NO_ELEMENT}{n} in the last list of the screen: look at the screen again for its numbers"))?;
             let listing = self.listing.clone();
-            self.last_target = Some((el.clone(), record::stable_selector(&el, &listing, screen)));
+            self.last_target = Some((el.clone(), record::picked(&el, &listing, screen)));
             if touch {
                 self.note_touched(Some(&el), &listing, screen);
             }
@@ -947,7 +977,8 @@ impl Session {
                     && crate::known::element_at(&els, e.bounds.center(), screen).is_none()
                     && started.elapsed() < HEADING;
                 if (still && !heading && (steady || sure(e))) || Instant::now() >= deadline {
-                    self.last_target = Some((e.clone(), record::stable_selector(e, &els, screen)));
+                    let stable = record::stable_selector(e, &els, screen);
+                    self.last_target = Some((e.clone(), record::keep_place(sel, stable, e, &els, screen)));
                     let e = e.clone();
                     if self.healable && !sure(&e) {
                         self.log(&format!("       (\"{}\", which contains it)", util::short(&e.label(), 60)));
@@ -993,7 +1024,8 @@ impl Session {
                         if self.healable {
                             self.log(&format!("       (read from the screenshot: \"{}\")", util::short(&e.label(), 60)));
                         }
-                        self.last_target = Some((e.clone(), record::stable_selector(e, &r, screen)));
+                        let stable = record::stable_selector(e, &r, screen);
+                        self.last_target = Some((e.clone(), record::keep_place(sel, stable, e, &r, screen)));
                         return Ok((Some(e.clone()), sel.touch_point(e)));
                     }
                 }
@@ -1141,9 +1173,8 @@ impl Session {
             return self.unless_final(e, "graphene (the new button in its place since this flow last passed)".into());
         }
         // (Only a text can have been replaced in the code, and only one that says which element is meant.)
-        let placed = [&sel.above, &sel.below, &sel.left_of, &sel.right_of, &sel.child_of].iter().any(|p| p.is_some());
         let text = sel.any.as_ref().or(sel.text.as_ref()).or(sel.desc.as_ref()).or(sel.contains.as_ref())?.clone();
-        if placed || sel.index.is_some() {
+        if sel.has_place() || sel.index.is_some() {
             return None;
         }
         let changes = self.replaced.entry(text.clone()).or_insert_with(|| crate::known::replaced_in_code(&self.cfg, &text)).clone();
@@ -1271,9 +1302,14 @@ impl Session {
             Action::Tap(s) => Action::Tap(retarget(s)),
             Action::LongPress(s) => Action::LongPress(retarget(s)),
             Action::Hover(s) => Action::Hover(retarget(s)),
-            Action::Input { target: Some(s), text, clear, enter, secret } => {
-                Action::Input { target: Some(retarget(s)), text: text.clone(), clear: *clear, enter: *enter, secret: *secret }
-            }
+            Action::Input { target: Some(s), text, clear, enter, secret, given } => Action::Input {
+                target: Some(retarget(s)),
+                text: text.clone(),
+                clear: *clear,
+                enter: *enter,
+                secret: *secret,
+                given: given.clone(),
+            },
             a @ (Action::WaitFor { target, .. } | Action::AssertVisible { target, .. } | Action::AssertNotVisible { target, .. })
                 if target.element.is_some() =>
             {
@@ -1353,7 +1389,8 @@ impl Session {
         }
         let dir = self.cfg.resolve(&self.cfg.flows.dir);
         self.cfg.ensure_workspace();
-        let path = dir.join(format!("{}.yaml", util::slug(&name)));
+        // (Another test may have the name already, as names are cut short: this one gets a number, unless it is that test.)
+        let (path, saved_already) = record::free_file(&dir, &name, &steps);
         let shown = path.strip_prefix(&self.cfg.root).map(Path::to_path_buf).unwrap_or(path.clone());
         let body = steps.iter().map(record::step_line).collect::<Vec<_>>().join("\n");
         let mut header = format!(
@@ -1364,10 +1401,16 @@ impl Session {
             self.meta.device,
             shown.display()
         );
-        for var in [record::PIN_PLACEHOLDER, record::SECRET_PLACEHOLDER] {
-            if body.contains(var) {
-                header.push_str(&format!("\nSet {} before replaying (environment, or the macOS Keychain: security add-generic-password -U -s graphene -a {} -w).", var.trim_start_matches("${").trim_end_matches('}'), var.trim_start_matches("${").trim_end_matches('}')));
-            }
+        // (What was typed without a variable has a name that graphene gave it, which nobody has set.)
+        let bare = |v: &str| v.trim_start_matches("${").trim_end_matches('}').to_string();
+        let mut named = util::var_names(&body);
+        named.retain(|n| n.starts_with(&bare(record::PIN_PLACEHOLDER)) || n.starts_with(&bare(record::SECRET_PLACEHOLDER)));
+        named.sort();
+        named.dedup();
+        for var in &named {
+            header.push_str(&format!(
+                "\nSet {var} before replaying (environment, or the macOS Keychain: security add-generic-password -U -s graphene -a {var} -w)."
+            ));
         }
         let text = record::flow_file(&name, self.meta.feature.as_deref().or(self.feature.as_deref()), &header, &steps);
         let _ = std::fs::write(self.dir.join("recorded-flow.yaml"), &text);
@@ -1396,20 +1439,22 @@ impl Session {
             ));
             return;
         }
-        if path.exists() {
-            self.meta.notes.push(format!(
-                "This session was recorded as {} (not saved to {}, which already exists).",
-                self.dir.join("recorded-flow.yaml").display(),
-                shown.display()
-            ));
+        if saved_already {
+            self.meta.notes.push(format!("This test is saved already: {} (graphene run {})", shown.display(), shown.display()));
+            self.saved_flow = Some(path);
             return;
         }
         if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &text)).is_ok() {
+            let numbered = path.file_stem().is_some_and(|s| s.to_string_lossy() != util::slug(&name));
+            let why = if numbered { ". Another test has that name: --name gives this one a name of its own" } else { "" };
             self.meta.notes.push(format!(
-                "Saved this session as a replayable flow: {} (graphene run {})",
+                "Saved this session as a replayable flow: {} (graphene run {}){why}",
                 shown.display(),
                 shown.display()
             ));
+            for var in util::missing_vars(&body, &Default::default()).iter().filter(|v| named.contains(v)) {
+                self.meta.notes.push(format!("The password or PIN typed is not in the saved test. {}", util::missing_var_help(var)));
+            }
             self.meta.replay = Some(std::fs::canonicalize(&path).unwrap_or(path.clone()).display().to_string());
             self.saved_flow = Some(path);
         }
@@ -1814,7 +1859,7 @@ impl Session {
                 }
                 Ok(None)
             }
-            Action::Input { target, text, clear, enter, secret } => {
+            Action::Input { target, text, clear, enter, secret, .. } => {
                 if text.is_empty() && !*clear {
                     bail!(
                         "there is no text to type: the variable is empty or not set for graphene. Pass it with `-e NAME=…`, set it in \
@@ -1822,13 +1867,11 @@ impl Session {
                         crate::util::KEYCHAIN_SERVICE
                     );
                 }
-                if *secret && !self.secrets.contains(text) {
-                    self.secrets.push(text.clone());
-                }
+                let mut secret = *secret;
                 let mut rect = None;
                 let target = match target {
                     Some(t) => Some(t.clone()),
-                    None => self.field_to_type_into(text, *secret)?,
+                    None => self.field_to_type_into(text, secret)?,
                 };
                 if let Some(t) = &target {
                     let (el, (x, y)) = self.resolve_uncovered(t, el_timeout)?;
@@ -1840,7 +1883,11 @@ impl Session {
                             self.device.clear_text(n + 2)?;
                         }
                     }
+                    secret |= el.as_ref().is_some_and(|e| e.password);
                     rect = el.map(|e| e.bounds);
+                }
+                if secret && !self.secrets.contains(text) {
+                    self.secrets.push(text.clone());
                 }
                 // (The keys go to the page itself when the field is gone, or never took the focus: a space would scroll it.)
                 if !text.is_empty() && self.last_target.as_ref().is_some_and(|(e, _)| e.editable) {
@@ -1855,7 +1902,7 @@ impl Session {
                 if !text.is_empty() {
                     self.device.input_text(text)?;
                 }
-                if !*secret {
+                if !secret {
                     if let Some(r) = rect {
                         self.check_typed_script(text, r)?;
                     }
@@ -2233,47 +2280,48 @@ impl Session {
     /// Does this step type a password that is not marked as one? By what the screen says of the field, or else by the
     /// field's name.
     pub fn types_password(&mut self, action: &Action) -> bool {
-        let Action::Input { target, text, secret: false, .. } = action else { return false };
+        self.field_is_password(action).unwrap_or_else(|| action.target().is_some_and(Selector::names_password))
+    }
+
+    /// The same, or nothing when the field is not on the screen (yet) and so nobody can say.
+    fn field_is_password(&mut self, action: &Action) -> Option<bool> {
+        let Action::Input { target, text, secret: false, .. } = action else { return Some(false) };
         if text.is_empty() {
-            return false;
+            return Some(false);
         }
         let screen = self.screen_size().unwrap_or((i32::MAX, i32::MAX));
         let els = self.hierarchy().unwrap_or_default();
         let Some(t) = target else {
             let fields: Vec<&Element> = ui::interesting(&els, screen).into_iter().filter(|e| e.editable && e.enabled).collect();
-            return match fields.iter().find(|e| e.focused) {
-                Some(e) => e.password,
-                None => fields.iter().any(|e| e.password) && fields.len() == 1,
+            return match (fields.iter().find(|e| e.focused), fields.as_slice()) {
+                (Some(e), _) => Some(e.password),
+                (None, []) => None,
+                (None, all) => Some(all.len() == 1 && all[0].password),
             };
         };
         if let Some(n) = t.element {
-            return self.listing.get(n).is_some_and(|e| e.password);
+            return self.listing.get(n).map(|e| e.password);
         }
-        let named = [&t.any, &t.text, &t.id, &t.desc, &t.contains, &t.matches, &t.id_matches];
         let found = ui::find_all(&els, t, screen);
         let field = found.iter().find(|e| e.editable).copied().or_else(|| ui::field_of(&els, found.first()?, screen));
-        match field {
-            // (A code or a hint next to a password is not one. An app that draws its own fields does not say.)
-            Some(e) if e.password => true,
-            _ => named.into_iter().flatten().any(|n| util::is_password_name(n)),
-        }
+        // (A code or a hint next to a password is not one. An app that draws its own fields does not say.)
+        field.map(|e| e.password || t.names_password())
     }
 
     pub fn perform_labeled(&mut self, action: &Action, label: Option<String>) -> StepOutcome {
         // A password is kept nowhere, also when the step does not say that it is one.
-        let covered = match action {
-            Action::Input { target, text, clear, enter, .. } if !util::stopping() && self.types_password(action) => Some((
-                Action::Input { target: target.clone(), text: text.clone(), clear: *clear, enter: *enter, secret: true },
-                label.as_ref().map(|l| l.replace(text.as_str(), crate::flow::MASK)),
-            )),
-            _ => None,
-        };
-        let (action, label) = match &covered {
-            Some((a, l)) => (a, l.clone()),
-            None => (action, label),
-        };
+        let mut action = std::borrow::Cow::Borrowed(action);
+        // Is the field still to come? Until it is there, nobody knows that it is not one for a password.
+        let mut unsure = false;
+        if matches!(*action, Action::Input { secret: false, .. }) && !util::stopping() {
+            let is = self.field_is_password(&action);
+            unsure = is.is_none();
+            if is.unwrap_or_else(|| action.target().is_some_and(Selector::names_password)) {
+                action.to_mut().mask();
+            }
+        }
         let index = self.steps.len() + 1;
-        let desc = label.unwrap_or_else(|| action.describe());
+        let mut desc = named(&label, &if unsure { action.unseen() } else { action.clone().into_owned() }, &action);
         if util::stopping() {
             return self.stopped_at(desc);
         }
@@ -2286,7 +2334,7 @@ impl Session {
             self.check_quiet_tap(false);
             self.invalidate();
         }
-        if matches!(action, Action::Stop) {
+        if matches!(*action, Action::Stop) {
             self.note_uncaptured();
         }
         let calls_before = self.net.all().len();
@@ -2294,18 +2342,46 @@ impl Session {
         self.state_before = None;
         self.last_target = None;
         self.touched.clear();
-        self.healable = matches!(action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
+        self.healable = matches!(*action, Action::Tap(_) | Action::LongPress(_) | Action::Input { target: Some(_), .. });
         self.hint.clear();
-        self.typing = matches!(action, Action::Input { .. });
-        self.known_key = (self.healable && self.replaying.is_some()).then(|| self.known.key(&action.describe()));
+        self.typing = matches!(*action, Action::Input { .. });
+        self.known_key = (self.healable && self.replaying.is_some()).then(|| self.known.key(&action.as_given().describe()));
         let profile = std::env::var_os("GRAPHENE_PROFILE").is_some();
         let mut marks: Vec<(&str, Instant)> = vec![("start", t0)];
         self.own_shot = None;
-        let mut res = self.exec(action);
+        let mut res = self.exec(&action);
+        if unsure {
+            // Now the field is known, or it never came.
+            let field = self.last_target.as_ref().map(|(e, _)| e.password);
+            if field == Some(true) {
+                action.to_mut().mask();
+            }
+            let shown = if field.is_some() { action.clone().into_owned() } else { action.unseen() };
+            desc = named(&label, &shown, &action);
+            if let Some(b) = self.begun.borrow_mut().as_mut() {
+                b.what = ui::plain_step(&desc);
+            }
+            if let (Err(e), Action::Input { text, .. }) = (&res, &*action) {
+                if let Some(hidden) = shown.hides(text).filter(|_| text.chars().count() > 2) {
+                    res = Err(anyhow::anyhow!(format!("{e:#}").replace(text.as_str(), &hidden)));
+                }
+            }
+        }
+        let action = &*action;
         // (What came of a step that was cut off says nothing about the app.)
         if util::stopping() {
             self.step_ends('–');
             return self.stopped_at(desc);
+        }
+        if matches!(action, Action::Launch { .. } | Action::OpenLink(_)) {
+            match &res {
+                Ok(_) => (self.reached, self.unreachable) = (true, None),
+                Err(e) if !self.reached && e.downcast_ref::<device::NotRunning>().is_some() => {
+                    let why = format!("{e:#}");
+                    return self.app_not_there(desc, started_ms, why);
+                }
+                Err(_) => {}
+            }
         }
         marks.push(("action", Instant::now()));
         match action {
@@ -2504,7 +2580,7 @@ impl Session {
             index: self.steps.len() + 1,
             flow: self.flow.clone(),
             feature: self.feature.clone(),
-            action: action.describe(),
+            action: action.unseen().describe(),
             status: StepStatus::Skipped,
             duration_ms: 0,
             screenshot: None,
@@ -4002,6 +4078,13 @@ impl Session {
         }
         self.note_cut_off();
         self.end_flow();
+        if let Some(why) = self.unreachable.take() {
+            self.meta.errors.push(why);
+            // (Without the app no step was done.)
+            if self.steps.iter().all(|s| s.status == StepStatus::Skipped || s.action == Action::Stop.describe()) {
+                self.steps.clear();
+            }
+        }
         self.poll_network(None);
         self.await_crash_report();
         self.report_uncaptured();
@@ -4081,6 +4164,7 @@ impl Session {
     /// Note a test that could not be run.
     pub fn could_not_run(&mut self, file: &Path, error: &str) {
         let test = crate::flow::read_saved(file.to_path_buf());
+        self.unreachable = None;
         self.meta.errors.push(format!("{}: {error}", file.display()));
         self.meta.not_started.push(NotStarted {
             name: if test.name.is_empty() { test.stem } else { test.name },
@@ -4355,6 +4439,15 @@ fn off_side_edge(els: &[Element], width: i32) -> bool {
 
 fn texts(els: &[Element]) -> String {
     els.iter().filter(|e| !e.text.is_empty()).map(|e| e.text.as_str()).collect::<Vec<_>>().join("\u{1}")
+}
+
+/// What a step is called: its label, or what it does. A text that must not be shown is in neither.
+fn named(label: &Option<String>, shown: &Action, action: &Action) -> String {
+    match (label, action) {
+        (Some(l), Action::Input { text, .. }) if !text.is_empty() => shown.hides(text).map_or(l.clone(), |h| l.replace(text.as_str(), &h)),
+        (Some(l), _) => l.clone(),
+        (None, _) => shown.describe(),
+    }
 }
 
 /// Is what was touched at `place` still there on the screen that followed?

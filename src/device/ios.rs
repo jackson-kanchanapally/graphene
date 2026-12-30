@@ -829,7 +829,8 @@ impl Device for Ios {
             cmd.extend(args.iter().map(String::as_str));
             let out = match self.simctl(&cmd) {
                 Err(e) if e.to_string().contains("FBSOpenApplicationServiceErrorDomain, code=4") => {
-                    bail!("could not launch {app}: is it installed on this simulator, and is this its bundle id?")
+                    let why = format!("could not launch {app}: is it installed on this simulator, and is this its bundle id?");
+                    return Err(super::NotRunning(why).into());
                 }
                 r => r?,
             };

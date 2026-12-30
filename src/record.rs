@@ -125,6 +125,74 @@ pub fn beside(el: &Element, els: &[Element], screen: (i32, i32)) -> Option<Selec
     })
 }
 
+/// The selector to keep for `el`, which a person named by where it is ("Add" next to "Mug"): with that, since a number in
+/// the order of the screen is another element once a row is added. Without a place in what was said, `stable` is it.
+pub fn keep_place(said: &Selector, stable: Selector, el: &Element, els: &[Element], screen: (i32, i32)) -> Selector {
+    if !said.has_place() {
+        return stable;
+    }
+    let here = |s: &Selector| ui::find(els, s, screen).is_some_and(|f| f.bounds == el.bounds);
+    // (By its own id and text, as far as it has them, and else as it was said.)
+    let mut own = Selector { index: said.index, point: None, class: said.class.clone(), ..stable };
+    // (`borrow-2` is as much a place in the list as a number is.)
+    if own.text.is_some() || own.desc.is_some() || said.any.is_some() {
+        own.id = own.id.filter(|id| numbers(id).is_empty());
+    }
+    if let Some(a) = own.any.take() {
+        if one_line(&el.text) == a { own.text = Some(a) } else { own.desc = Some(a) }
+    }
+    let own = own.placed_as(said);
+    if own.names_itself() && here(&own) { own } else { said.clone() }
+}
+
+/// An element that has a twin, by the text closest to it that only one place on the screen has: "Add" next to "Mug".
+fn by_neighbour(sel: &Selector, el: &Element, els: &[Element], screen: (i32, i32)) -> Option<Selector> {
+    let far = |e: &Element| {
+        let gap = |a1: i32, a2: i32, b1: i32, b2: i32| (b1 - a2).max(a1 - b2).max(0);
+        gap(e.bounds.x1, e.bounds.x2, el.bounds.x1, el.bounds.x2) + gap(e.bounds.y1, e.bounds.y2, el.bounds.y1, el.bounds.y2)
+    };
+    // (Amounts, counts and dates change.)
+    let lasting = |l: &str| l.chars().count() <= 60 && l.chars().filter(|c| c.is_alphabetic()).count() >= 3 && numbers(l).is_empty();
+    let mut near: Vec<(i32, String)> = ui::interesting(els, screen)
+        .into_iter()
+        .filter(|e| e.class != "Key" && !e.editable && e.bounds != el.bounds)
+        .map(|e| (far(e), one_line(&e.label())))
+        .filter(|(_, l)| lasting(l))
+        .collect();
+    near.sort();
+    near.into_iter().take(6).find_map(|(_, label)| {
+        let place = Selector { text: Some(label), ..Default::default() };
+        if ui::find_all(els, &place, screen).len() != 1 {
+            return None;
+        }
+        let s = Selector { index: None, next_to: Some(Box::new(place)), ..sel.clone() };
+        ui::find(els, &s, screen).is_some_and(|f| f.bounds == el.bounds).then_some(s)
+    })
+}
+
+/// The selector to keep for an element that was picked from a list of the screen by its number.
+pub fn picked(el: &Element, els: &[Element], screen: (i32, i32)) -> Selector {
+    let stable = stable_selector(el, els, screen);
+    if stable.index.is_none() { stable } else { by_neighbour(&stable, el, els, screen).unwrap_or(stable) }
+}
+
+/// The file for a new test called `name` in `dir`: with a number when that name is taken. `true` when the one that has it is
+/// the same test, step by step.
+pub fn free_file(dir: &std::path::Path, name: &str, steps: &[Value]) -> (std::path::PathBuf, bool) {
+    let slug = Some(crate::util::slug(name)).filter(|s| !s.is_empty()).unwrap_or_else(|| "test".into());
+    let mut file = dir.join(format!("{slug}.yaml"));
+    let mut n = 2;
+    while file.exists() {
+        let saved = std::fs::read_to_string(&file).ok().and_then(|t| serde_yaml::from_str::<Value>(&t).ok());
+        if saved.as_ref().and_then(|v| v.get("steps")).and_then(Value::as_sequence).is_some_and(|s| s == steps) {
+            return (file, true);
+        }
+        file = dir.join(format!("{slug}-{n}.yaml"));
+        n += 1;
+    }
+    (file, false)
+}
+
 fn with_index(mut sel: Selector, el: &Element, els: &[Element], screen: (i32, i32)) -> Selector {
     let all = ui::find_all(els, &sel, screen);
     if all.len() > 1 {
@@ -166,6 +234,9 @@ pub fn selector_value(sel: &Selector) -> Value {
         if let Some(v) = v {
             pairs.push((k, selector_value(v)));
         }
+    }
+    if !sel.has.is_empty() {
+        pairs.push(("has", Value::Sequence(sel.has.iter().map(selector_value).collect())));
     }
     if let Some(v) = &sel.says {
         pairs.push(("says", s(v)));
@@ -214,7 +285,7 @@ pub fn step_value(a: &Action, raw_text: Option<&str>) -> Option<Value> {
         Action::Tap(t) => map(vec![("tap", selector_value(t))]),
         Action::LongPress(t) => map(vec![("long_press", selector_value(t))]),
         Action::Hover(t) => map(vec![("hover", selector_value(t))]),
-        Action::Input { target, text, clear, enter, secret } => {
+        Action::Input { target, text, clear, enter, secret, .. } => {
             let text = match raw_text {
                 Some(raw) if raw.contains("${") => raw.to_string(),
                 _ if *secret => SECRET_PLACEHOLDER.to_string(),
@@ -411,6 +482,10 @@ pub fn flow_file(name: &str, feature: Option<&str>, header: &str, steps: &[Value
 /// (an id that stayed while the text changed, or the other way round), then a close text match. Only a single,
 /// clear candidate counts, and none that `another` knows to be something else.
 pub fn heal(els: &[Element], sel: &Selector, screen: (i32, i32), another: impl Fn(&Element) -> bool) -> Option<Element> {
+    // ("Add" next to "Mug" when there is no mug: the "Add" that is there is of something else.)
+    if !sel.place_is_there(els, screen) {
+        return None;
+    }
     let parts: Vec<Selector> = [
         sel.id.as_ref().map(|v| Selector { id: Some(v.clone()), ..Default::default() }),
         sel.text.as_ref().map(|v| Selector { text: Some(v.clone()), ..Default::default() }),
@@ -633,7 +708,14 @@ mod tests {
         let actions = vec![
             Action::Launch { clear_state: true },
             Action::Tap(Selector { id: Some("login".into()), text: Some("Log in".into()), ..Default::default() }),
-            Action::Input { target: Some(Selector::any("Email")), text: "qa@example.com".into(), clear: true, enter: true, secret: false },
+            Action::Input {
+                target: Some(Selector::any("Email")),
+                text: "qa@example.com".into(),
+                clear: true,
+                enter: true,
+                secret: false,
+                given: None,
+            },
             Action::ScrollTo { target: Selector::any("Terms"), dir: Dir::Up, max: 5 },
             Action::Swipe(Dir::Left),
             Action::Press(crate::device::Key::Back),
@@ -658,7 +740,14 @@ mod tests {
         assert_eq!(step_line(&pin), "keypad: \"${APP_PIN}\"");
         let pin = step_value(&Action::Keypad { keys: "246810".into(), submit: false }, None).unwrap();
         assert!(!step_line(&pin).contains("246810"));
-        let pw = Action::Input { target: Some(Selector::any("Password")), text: "hunter2".into(), clear: true, enter: false, secret: true };
+        let pw = Action::Input {
+            target: Some(Selector::any("Password")),
+            text: "hunter2".into(),
+            clear: true,
+            enter: false,
+            secret: true,
+            given: None,
+        };
         let line = step_line(&step_value(&pw, None).unwrap());
         assert!(!line.contains("hunter2") && line.contains(SECRET_PLACEHOLDER), "{line}");
         let line = step_line(&step_value(&pw, Some("${APP_PASSWORD}")).unwrap());
@@ -681,6 +770,66 @@ mod tests {
         let twins = vec![el("Add", "", 10, 10), el("Add", "", 10, 100)];
         let s = stable_selector(&twins[1], &twins, SCREEN);
         assert_eq!((s.text.as_deref(), s.index), (Some("Add"), Some(1)));
+    }
+
+    #[test]
+    fn a_test_whose_name_is_taken_gets_a_number() {
+        let dir = std::env::temp_dir().join(format!("graphene-free-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let steps = |t: &str| vec![s("launch"), map(vec![("tap", s(t))])];
+        let save = |name: &str, t: &str| {
+            let (file, same) = free_file(&dir, name, &steps(t));
+            if !same {
+                std::fs::write(&file, flow_file(name, None, "Recorded.", &steps(t))).unwrap();
+            }
+            (file.file_name().unwrap().to_string_lossy().to_string(), same)
+        };
+        assert_eq!(save("Add a lamp", "Lamp"), ("add-a-lamp.yaml".into(), false));
+        assert_eq!(save("Add a lamp", "Mug"), ("add-a-lamp-2.yaml".into(), false));
+        assert_eq!(save("Add a lamp", "Desk"), ("add-a-lamp-3.yaml".into(), false));
+        assert_eq!(save("Add a lamp", "Mug"), ("add-a-lamp-2.yaml".into(), true), "the same test is not saved twice");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A row is added on top: the step still means the button it was recorded on.
+    #[test]
+    fn a_button_in_a_row_is_kept_by_its_row() {
+        let list = |names: &[&str], id: &str| -> Vec<Element> {
+            let row = |(i, name): (usize, &&str)| {
+                let y = 10 + 60 * i as i32;
+                let id = if id.is_empty() { String::new() } else { format!("{id}{i}") };
+                [Element { clickable: false, class: "Text".into(), ..el(name, "", 10, y) }, el("Add", &id, 200, y)]
+            };
+            names.iter().enumerate().flat_map(row).collect()
+        };
+        let mug = Selector { next_to: Some(Box::new(Selector::any("Mug"))), ..Selector::any("Add") };
+        for id in ["", "add-"] {
+            let (before, after) = (list(&["Lamp", "Mug"], id), list(&["Desk", "Lamp", "Mug"], id));
+            let at = ui::find(&before, &mug, SCREEN).unwrap();
+            assert_eq!(at.bounds, before[3].bounds);
+            let kept = keep_place(&mug, stable_selector(at, &before, SCREEN), at, &before, SCREEN);
+            assert_eq!(inline(&selector_value(&kept)), "{ text: \"Add\", next_to: \"Mug\" }");
+            // As it reads back from the file.
+            let kept = Selector::from_yaml(&selector_value(&kept)).unwrap();
+            assert_eq!(ui::find(&after, &kept, SCREEN).unwrap().bounds, after[5].bounds);
+            // The mug is gone: the button of another row is not taken for it.
+            assert!(heal(&list(&["Lamp"], id), &kept, SCREEN, |_| false).is_none());
+        }
+
+        // Picked by its number, as an AI agent does: by the text of its row, and by a number where no text is its own.
+        let (before, after) = (list(&["Lamp", "Mug"], ""), list(&["Desk", "Lamp", "Mug"], ""));
+        let kept = picked(&before[3], &before, SCREEN);
+        assert_eq!(kept.index, None);
+        assert_eq!(ui::find(&after, &kept, SCREEN).unwrap().bounds, after[5].bounds);
+        let same = list(&["Mug", "Mug"], "");
+        assert_eq!(picked(&same[3], &same, SCREEN).index, Some(1));
+        // What was said without a place stays as it was.
+        let any = Selector::any("Add");
+        let kept = keep_place(&any, stable_selector(&same[1], &same, SCREEN), &same[1], &same, SCREEN);
+        assert_eq!(inline(&selector_value(&kept)), "\"Add\"");
+        // A selector by what is inside it reads back whole.
+        let has = Selector { class: Some("Row".into()), has: vec![Selector::any("Mug")], ..Default::default() };
+        assert_eq!(Selector::from_yaml(&selector_value(&has)).unwrap().has.len(), 1);
     }
 
     #[test]

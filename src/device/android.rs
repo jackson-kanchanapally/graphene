@@ -693,7 +693,7 @@ impl Device for Android {
         }
         let out = self.shell(&format!("monkey -p {app} -c android.intent.category.LAUNCHER 1"))?;
         if out.contains("No activities found") || out.contains("monkey aborted") {
-            bail!("could not launch {app}: is it installed? ({})", out.trim());
+            return Err(super::NotRunning(format!("could not launch {app}: is it installed? ({})", out.trim())).into());
         }
         self.note_pid(app);
         Ok(())

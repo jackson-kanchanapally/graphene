@@ -404,14 +404,14 @@ impl Author<'_> {
                 let Some((var, value)) = self.secret(&format!("\"{name}\""), None)? else { return self.say("Nothing was typed.") };
                 self.s.record_text = Some(format!("${{{var}}}"));
                 let says = format!("Type ${{{var}}} into \"{name}\"");
-                let a = Action::Input { target: Some(at), text: value, clear: true, enter: false, secret: true };
+                let a = Action::Input { target: Some(at), text: value, clear: true, enter: false, secret: true, given: None };
                 self.perform(&a, Some(says.clone()), &says, false)?
             }
             _ if el.editable => {
                 let Some(raw) = self.ask(&format!("Type into \"{name}\": "))?.filter(|t| !t.is_empty()) else {
                     return self.say("Nothing was typed.");
                 };
-                let a = Action::Input { target: Some(at), text: raw.clone(), clear: true, enter: false, secret: false };
+                let a = Action::Input { target: Some(at), text: raw.clone(), clear: true, enter: false, secret: false, given: None };
                 let a = match runner::with_values(self.s, vec![a]) {
                     Ok(mut l) => l.remove(0),
                     Err(e) => return self.say(&format!("Nothing was typed: {e:#}")),
@@ -512,14 +512,8 @@ impl Author<'_> {
         let dir = cfg.resolve(&cfg.flows.dir);
         cfg.ensure_workspace();
         std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
-        let slug = Some(util::slug(&name)).filter(|s| !s.is_empty()).unwrap_or_else(|| "test".into());
-        let mut file = dir.join(format!("{slug}.yaml"));
-        let mut n = 2;
-        while file.exists() {
-            file = dir.join(format!("{slug}-{n}.yaml"));
-            n += 1;
-        }
         let steps = self.recorded();
+        let (file, _) = record::free_file(&dir, &name, &steps);
         let header = format!("Written with `graphene new` on {}.", &util::now_rfc3339()[..10]);
         let text = record::flow_file(&name, feature.as_deref(), &header, &steps);
         std::fs::write(&file, &text).with_context(|| format!("writing {}", file.display()))?;
@@ -556,8 +550,8 @@ impl Author<'_> {
 fn again(a: &Action, recorded: &[serde_yaml::Value]) -> Action {
     let [one] = recorded else { return a.clone() };
     match (a, crate::flow::parse_step(one)) {
-        (Action::Input { text, clear, enter, secret, .. }, Ok(Action::Input { target, .. })) => {
-            Action::Input { target, text: text.clone(), clear: *clear, enter: *enter, secret: *secret }
+        (Action::Input { text, clear, enter, secret, given, .. }, Ok(Action::Input { target, .. })) => {
+            Action::Input { target, text: text.clone(), clear: *clear, enter: *enter, secret: *secret, given: given.clone() }
         }
         (Action::Tap(_) | Action::LongPress(_), Ok(b)) => b,
         _ => a.clone(),
