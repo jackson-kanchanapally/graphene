@@ -40,6 +40,12 @@ fn shop(name: &str) -> Option<PathBuf> {
     for f in ["index.html", "graphene.yaml", "flows/cart.yaml", "flows/checkout.yaml", "flows/search.md"] {
         std::fs::copy(from.join(f), dir.join(f)).unwrap();
     }
+    if name.starts_with("design") {
+        // The design is as wide as its texts are with a Mac's font. Other systems have wider or narrower ones.
+        let page = std::fs::read_to_string(dir.join("index.html")).unwrap();
+        let widths = "  #open-cart { width: 89px; padding-inline: 0 } .product button { width: 113px; padding-inline: 0 }\n</style>";
+        std::fs::write(dir.join("index.html"), page.replacen("</style>", widths, 1)).unwrap();
+    }
     let browser = graphene(&dir, &["devices"]).1.contains(" web ");
     if !browser && std::env::var_os("GRAPHENE_TEST_BROWSER").is_some() {
         panic!("no browser found");
