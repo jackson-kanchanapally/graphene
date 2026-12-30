@@ -59,6 +59,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `graphene run <feature>` runs all tests of the feature, also when one of them has the feature's name (`login.yaml` is that one alone), and a word of the feature's name is enough where only one feature has it.
 
 ### Fixed
+- Windows: `graphene_finish` answers. An AI agent waited for it for ever, as `git` was started with the input that the agent writes to.
 - graphene builds with Rust 1.85 again, the oldest version it promises to build with.
 - **A value typed from a variable stays out of the files when its field was never seen.** A step that was not reached because an earlier one failed, or whose field never came, was listed in `run.json`, `junit.xml` and the test's result file with the value itself, unless the variable had a name such as `APP_PASSWORD`. Now it is listed as `${LOGIN_PW}`. A password field that appears a moment late is masked like any other.
 - **A saved test keeps the row you named.** `tap 'Add' next to 'Mug'` was saved as "the second Add", which was another product's button once a row was added above it. An element an AI agent picks by its number is saved by the text beside it too, where only one place on the screen has that text. When the row is gone, the test says so and presses no other button.

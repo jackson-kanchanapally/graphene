@@ -62,6 +62,8 @@ fn keep_out_of_git(cfg: &Config, path: &Path) {
             .arg(&root)
             .args(args)
             .arg(&rel)
+            // (Not graphene's own input: the MCP server is waiting on it, and on Windows git would then never start.)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
