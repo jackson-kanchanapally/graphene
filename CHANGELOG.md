@@ -3,6 +3,8 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.0.1] - 2026-12-30
 ### Added
 - **A list of right and wrong steps that every version has to get right** (`tests/truth`): over a hundred, each run in a real browser, wide and as a phone. And an example app for iPhone and Android with planted bugs (`examples/phone`), which `tests/phones.rs` builds and tests on a simulator and an emulator.
 - A form for reporting a wrong result, and [a guide](docs/try-it.md) for trying graphene on your own app.

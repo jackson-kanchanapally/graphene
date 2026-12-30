@@ -1,6 +1,6 @@
 [package]
 name = "graphene"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Test web, Android and iOS apps from plain English or YAML, with or without AI: evidence, triage, coverage, PDF reports, MCP server."
 license = "MIT"
