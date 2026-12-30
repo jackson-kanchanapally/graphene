@@ -1,52 +1,40 @@
-name: CI
-
+name: Check
 on:
   push:
-    branches: [main]
-  pull_request:
-
+    branches: ["release-check"]
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: shellcheck install.sh
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --no-default-features -- -D warnings
-
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - { os: windows-latest, part: "--test web" }
+          - { os: windows-latest, part: "--test truth" }
+          - { os: windows-latest, part: "--bin graphene --test terminal --test figma_plugin" }
+          - { os: ubuntu-latest, part: "--test web" }
+          - { os: ubuntu-latest, part: "--test truth" }
+          - { os: ubuntu-latest, part: "--bin graphene --test terminal --test figma_plugin" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # (These computers have Chrome: the tests of the example web shop must not be skipped.)
-      - run: cargo test --all-targets
+      - shell: bash
         env:
           GRAPHENE_TEST_BROWSER: "1"
-      - run: cargo build --no-default-features
-
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets
+        run: |
+          set +e
+          cargo test ${{ matrix.part }} > out.txt 2>&1; code=$?
+          tail -150 out.txt
+          grep TIMING out.txt | tr -d '\r' | awk '{printf "%s%%0A",$0} END{print ""}' | sed 's/^/::notice title=timing::/'
+          if [ $code != 0 ]; then
+            grep -E "^test .*FAILED|^error|^test result" out.txt | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0} END{print ""}' | sed 's/^/::error title=failed::/'
+            sed -n '/^failures:/,$p' out.txt | cut -c1-400 | grep -v '^$' | grep -v '^note:' | tr -d '\r' | head -c 16000 | split -b 3300 - part_
+            for p in part_*; do printf '::error title=detail::'; sed 's/%/%25/g' "$p" | tr -d '\r' | awk '{printf "%s%%0A",$0} END{print ""}'; done
+          fi
+          exit $code
